@@ -127,6 +127,7 @@ from deepspeed.compile.backend import register_compile_pass, opt_passes
 from deepspeed.compile.passes import zero3_compile, prefetch, selective_gather, offload_adam_states
 from deepspeed.compile.init_z1 import init_z1
 from deepspeed.compile.init_z3 import init_z3
+from deepspeed.runtime.hs_offload.adapters.llama import LlamaAdapter
 
 MEMORY_OPT_ALLREDUCE_SIZE = 500000000
 
@@ -4497,3 +4498,59 @@ class DeepSpeedEngine(Module):
             DeepSpeedZeRoOffload), "Moving states across devices is not supported without an optimizer."
 
         self.optimizer.reload_states(non_blocking=non_blocking)
+
+    # Hidden-State Offload
+    def set_hidden_state_offload(self, enabled=True, config=None):
+        """啟用 Hidden-State Offload 並掛載 Adapter"""
+        if not enabled:
+            self.disable_hidden_state_offload()
+            return
+            
+        from deepspeed.runtime.hs_offload.config import HSOffloadConfig
+        from deepspeed.runtime.hs_offload.runtime import HSOffloadRuntime
+        
+        if config is None:
+            config = HSOffloadConfig()
+        if config.hidden_dim is None:
+            if hasattr(self.module, "config") and hasattr(self.module.config, "hidden_size"):
+                config.hidden_dim = self.module.config.hidden_size
+
+        self.hs_config = config
+        self.hs_runtime = HSOffloadRuntime(self.hs_config)
+
+        # Support Llama-family
+        self.hs_adapter = LlamaAdapter()
+        
+        if not self.hs_adapter.supports(self.module):
+            raise NotImplementedError("[HSOffload] Currently only Llama-family models are supported.")
+
+        # Patch
+        self.hs_adapter.patch_model(self.module, self.hs_runtime)
+
+    def disable_hidden_state_offload(self):
+        """關閉並清理 Hidden-State Offload 狀態"""
+        if hasattr(self, "hs_adapter") and self.hs_adapter is not None:
+            self.hs_adapter.unpatch_model(self.module)
+            self.hs_adapter = None
+            
+        if hasattr(self, "hs_runtime") and self.hs_runtime is not None:
+            self.hs_runtime.reset()
+            self.hs_runtime = None
+            
+        self.hs_config = None
+
+    def hs_offload_enabled(self):
+        return hasattr(self, "hs_runtime") and self.hs_runtime is not None
+
+    def hs_generate(self, input_ids, attention_mask=None, **kwargs):
+        """
+        Hidden-State Offload Generate()
+        """
+        from deepspeed.runtime.hs_offload.generation import hs_generate
+        
+        return hs_generate(
+            engine=self,
+            input_ids=input_ids,
+            attention_mask=attention_mask,
+            **kwargs
+        )
