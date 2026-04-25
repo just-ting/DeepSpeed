@@ -1,8 +1,31 @@
+import math
 import torch
+from dataclasses import dataclass
+from typing import Dict, Optional
 from deepspeed.utils import logger
 from .hidden_store import CPUHiddenStore
-from .staging import GPUStageManager
+from .staging import GPUStageManager, StagedRestore
 from .kv_rebuilder import KVRebuilder
+from .profiler import enabled as hs_profile_enabled
+from .profiler import nvtx_range
+
+
+@dataclass
+class HSAttentionRecomputeState:
+    query_states: Optional[torch.Tensor] = None
+    key_states: Optional[torch.Tensor] = None
+    value_states: Optional[torch.Tensor] = None
+    kv_seq_len: int = 0
+    attn_output: Optional[torch.Tensor] = None
+
+
+@dataclass
+class HSDecodeContext:
+    h_gpu_past: torch.Tensor
+    past_lens: torch.Tensor
+    restored_past_len: int
+    selected_backend: str
+
 
 class HSOffloadRuntime:
     def __init__(self, config):
@@ -10,34 +33,182 @@ class HSOffloadRuntime:
         self.store = CPUHiddenStore(config)
         self.staging = GPUStageManager(config)
         self.rebuilder = KVRebuilder(config)
+        self._default_triton_decode_enabled = bool(getattr(config, "use_triton_decode", True))
+        self.triton_decode_enabled = self._default_triton_decode_enabled
+        self.allow_batched_triton_decode = False
+        self.triton_chunk_size = int(getattr(config, "triton_chunk_size", 128))
+        self.short_context_exact_threshold = int(getattr(config, "short_context_exact_threshold", 16))
+        self.decode_backend_mode = "auto"
+        self._triton_decode_logged = False
+        self._triton_decode_disabled_logged = False
+        self._short_decode_logged = False
+        self._batched_decode_rebuild_logged = False
+        self._decode_observer = None
+        self._last_completed_decode_past_len = 0
+        self.reset_decode_backend_stats()
         
         # mode: "disabled", "prefill", "decode"
         self.mode = "disabled" 
-        self.current_step = 0
+        # decode_past_len / position_ids_history track the stored padded timeline
+        # that shared-control-plane HF generate sees. This intentionally follows
+        # HF-style EOS/pad continuation; it is not a packed effective-length
+        # decode timeline.
+        self.decode_past_len = 0
         self.position_ids_history = None # 記錄精準的 RoPE 位置
 
-        self.prefetched_h_past = None
+        self.prefetched_restores: Dict[int, StagedRestore] = {}
 
         self._rope_cache_key = None
         self._rope_cache = None  # (cos_2d, sin_2d)
+        self._prefill_forward_event_pairs = []
+        self._decode_forward_event_pairs = []
+        self._active_forward_event = None
+        self._prefill_forward_count = 0
+        self._decode_forward_count = 0
+
+    @staticmethod
+    def _timing_pair():
+        if not hs_profile_enabled():
+            return None
+        return torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
+
+    @staticmethod
+    def _event_pairs_time_seconds(event_pairs) -> float:
+        total_ms = 0.0
+        for start_event, end_event in event_pairs:
+            end_event.synchronize()
+            total_ms += float(start_event.elapsed_time(end_event))
+        return total_ms / 1000.0
+
+    @property
+    def current_step(self) -> int:
+        return self.decode_past_len
+
+    @current_step.setter
+    def current_step(self, value: int):
+        self.decode_past_len = int(value)
+
+    def _set_mode(self, mode: str, decode_past_len: int = 0):
+        self.mode = mode
+        self.decode_past_len = int(decode_past_len) if mode == "decode" else 0
+
+    def _clear_prefetched_restores(self):
+        self.prefetched_restores.clear()
+
+    def reset_decode_backend_stats(self):
+        self._decode_backend_stats = {
+            "fused_decode_calls": 0,
+            "triton_kernel_decode_calls": 0,
+            "batched_fused_decode_calls": 0,
+            "rebuild_decode_calls": 0,
+            "short_exact_decode_calls": 0,
+        }
+
+    def decode_backend_stats(self):
+        return dict(self._decode_backend_stats)
+
+    def set_decode_backend_policy(self, mode: str = "auto", short_context_exact_threshold: Optional[int] = None):
+        valid_modes = {"auto", "short_exact", "triton", "rebuild"}
+        if mode not in valid_modes:
+            raise ValueError(f"[HSOffload] Unknown decode backend policy mode: {mode}.")
+        self.decode_backend_mode = mode
+        if short_context_exact_threshold is not None:
+            self.short_context_exact_threshold = int(short_context_exact_threshold)
+
+    def decode_backend_policy(self):
+        return {
+            "mode": self.decode_backend_mode,
+            "short_context_exact_threshold": int(self.short_context_exact_threshold),
+            "triton_decode_enabled": bool(self.triton_decode_enabled),
+            "allow_batched_triton_decode": bool(self.allow_batched_triton_decode),
+        }
+
+    def set_decode_observer(self, observer):
+        self._decode_observer = observer
+        if observer is not None and hasattr(observer, "reset"):
+            observer.reset()
+
+    def clear_decode_observer(self):
+        self._decode_observer = None
+
+    def observe_decode_tensor(self, layer_idx: int, tensor_name: str, tensor: Optional[torch.Tensor]):
+        if self._decode_observer is None:
+            return
+        self._decode_observer.record_tensor(
+            decode_past_len=int(self.decode_past_len),
+            layer_idx=int(layer_idx),
+            tensor_name=tensor_name,
+            tensor=tensor,
+            mode=self.mode,
+        )
+
+    def observe_post_model_tensor(self, tensor_name: str, tensor: Optional[torch.Tensor]):
+        if self._decode_observer is None:
+            return
+        self._decode_observer.record_post_model_tensor(
+            decode_past_len=int(getattr(self, "_last_completed_decode_past_len", 0)),
+            tensor_name=tensor_name,
+            tensor=tensor,
+        )
 
     def begin_prefill(self):
         self.reset()
-        self.mode = "prefill"
+        self._set_mode("prefill")
         logger.info("[HSOffload] Begin Prefill Phase")
 
     def end_prefill(self):
-        self.mode = "disabled"
+        self._set_mode("disabled")
         logger.info(f"[HSOffload] End Prefill Phase. Initial seq_len: {self.store.seq_len()}")
 
     def begin_decode_step(self, step: int):
-        self.mode = "decode"
-        self.current_step = step
+        self._set_mode("decode", decode_past_len=step)
+        self._clear_prefetched_restores()
         self._issue_prefetch(layer_idx=0)
 
     def end_decode_step(self):
-        self.mode = "disabled"
-        self.prefetched_h_past = None
+        self._last_completed_decode_past_len = int(self.decode_past_len)
+        self._set_mode("disabled")
+        self._clear_prefetched_restores()
+
+    def on_model_forward_start(self, position_ids: torch.Tensor, past_key_values_length: int, is_decoding_stage: bool):
+        if position_ids is None:
+            raise ValueError("[HSOffload] position_ids must be available when HS offload is enabled.")
+
+        if hs_profile_enabled():
+            start_event, end_event = self._timing_pair()
+            start_event.record(torch.cuda.current_stream())
+            self._active_forward_event = (
+                "decode" if is_decoding_stage else "prefill",
+                start_event,
+                end_event,
+            )
+
+        position_ids = position_ids.detach().clone()
+        if is_decoding_stage:
+            self._decode_forward_count += 1
+            self.begin_decode_step(past_key_values_length)
+            if self.position_ids_history is None:
+                self.position_ids_history = position_ids
+            else:
+                self.position_ids_history = torch.cat([self.position_ids_history, position_ids], dim=1)
+        else:
+            self._prefill_forward_count += 1
+            self.begin_prefill()
+            self.position_ids_history = position_ids
+
+    def on_model_forward_end(self, is_decoding_stage: bool):
+        if self._active_forward_event is not None:
+            phase, start_event, end_event = self._active_forward_event
+            end_event.record(torch.cuda.current_stream())
+            if phase == "decode":
+                self._decode_forward_event_pairs.append((start_event, end_event))
+            else:
+                self._prefill_forward_event_pairs.append((start_event, end_event))
+            self._active_forward_event = None
+        if is_decoding_stage:
+            self.end_decode_step()
+        else:
+            self.end_prefill()
 
     def capture_prefill_hidden(self, layer_idx: int, h_norm: torch.Tensor):
         if self.mode != "prefill":
@@ -53,21 +224,19 @@ class HSOffloadRuntime:
         """
         Async prefetch hidden states of the layer.
         """
-        if layer_idx not in self.store.store:
-            return
-        
-        encoded_chunks, active_block, active_len = self.store.get_past_hiddens(layer_idx)
-        past_len = len(encoded_chunks) * self.store.block_size + active_len
+        if not self.store.has_layer(layer_idx):
+            return None
+        if layer_idx in self.prefetched_restores:
+            return self.prefetched_restores[layer_idx]
 
-        if past_len > 0:
-            self.prefetched_h_past = self.staging.async_restore_and_decode(
-                encoded_chunks,
-                active_block,
-                active_len,
-                self.store.codec,
-                layer_idx,
-                past_len
-            )
+        layer_past_hiddens = self.store.get_past_hiddens(layer_idx)
+        if layer_past_hiddens is None:
+            return None
+
+        with nvtx_range(f"HS_PREFETCH_SUBMIT_L{int(layer_idx)}"):
+            prefetched = self.staging.async_restore_and_decode(layer_past_hiddens, self.store.codec)
+        self.prefetched_restores[layer_idx] = prefetched
+        return prefetched
     
     def restore_past_hidden(self, layer_idx: int):
         """
@@ -76,22 +245,544 @@ class HSOffloadRuntime:
         if self.mode != "decode":
             return None
         
-        # Assure the hidden states of the layer in GPU
-        self.staging.sync_compute_stream()
-        h_gpu_past = self.prefetched_h_past
-
-        if h_gpu_past is None:
+        prefetched = self.prefetched_restores.pop(layer_idx, None)
+        if prefetched is None:
+            prefetched = self._issue_prefetch(layer_idx)
+        if prefetched is None:
             raise RuntimeError(f"[HSOffload] Prefetched tensor for Layer {layer_idx} is missing.")
+        if prefetched.layer_idx != layer_idx:
+            raise RuntimeError(
+                f"[HSOffload] Prefetched layer mismatch. Requested {layer_idx}, got {prefetched.layer_idx}."
+            )
+
+        # Assure the hidden states of the layer in GPU
+        with nvtx_range(f"HS_RESTORE_SYNC_L{int(layer_idx)}_S{int(prefetched.slot_idx)}"):
+            self.staging.sync_compute_stream(prefetched.slot_idx)
         
         self._issue_prefetch(layer_idx + 1)
         
-        return h_gpu_past
+        return prefetched
+
+    def _decode_kv_seq_len(self, bsz: int, q_len: int, attention_mask, past_lens: torch.Tensor) -> int:
+        expected_kv_seq_len = int(past_lens.max().item()) + q_len
+        if attention_mask is not None:
+            if attention_mask.dim() != 4:
+                raise ValueError(
+                    f"[HSOffload] attention_mask must be rank-4 during decode, got shape {tuple(attention_mask.shape)}."
+                )
+            expected_shape = (bsz, 1, q_len, expected_kv_seq_len)
+            if tuple(attention_mask.size()) != expected_shape:
+                raise RuntimeError(
+                    "[HSOffload] attention_mask shape does not match HS decode expectations: "
+                    f"{tuple(attention_mask.size())} != {expected_shape}."
+                )
+            if int(attention_mask.size(-1)) != expected_kv_seq_len:
+                raise RuntimeError(
+                    "[HSOffload] attention_mask source length does not match restored decode length: "
+                    f"{attention_mask.size(-1)} != {expected_kv_seq_len}."
+                )
+            return int(attention_mask.size(-1))
+        return expected_kv_seq_len
+
+    def _should_use_fused_decode(self, bsz: int, output_attentions: bool) -> bool:
+        if not self.triton_decode_enabled or output_attentions:
+            return False
+        if bsz == 1:
+            return True
+        if not self.allow_batched_triton_decode:
+            if not self._batched_decode_rebuild_logged:
+                logger.info(
+                    "[HSOffload] Falling back to KV-rebuild decode for batch>1. "
+                    "Batched Triton decode stays opt-in until the parity subset is explicitly requested."
+                )
+                self._batched_decode_rebuild_logged = True
+            return False
+        return True
+
+    def _select_decode_backend(self, bsz: int, past_lens: torch.Tensor, output_attentions: bool) -> str:
+        if self.decode_backend_mode == "rebuild":
+            return "rebuild"
+        if self.decode_backend_mode == "short_exact":
+            return "short_exact"
+        if self.decode_backend_mode == "triton":
+            if not self._should_use_fused_decode(bsz, output_attentions):
+                return "rebuild"
+            return "triton"
+        if not self._should_use_fused_decode(bsz, output_attentions):
+            return "rebuild"
+        if int(past_lens.max().item()) <= int(self.short_context_exact_threshold):
+            return "short_exact"
+        return "triton"
+
+    def _get_cached_rope(self, attn_module, rope_seq_len: int, device, dtype):
+        cos_2d, sin_2d = self.get_step_rope(attn_module.rotary_emb, rope_seq_len, device, dtype)
+        return cos_2d.unsqueeze(0).unsqueeze(0), sin_2d.unsqueeze(0).unsqueeze(0), cos_2d, sin_2d
+
+    @staticmethod
+    def _repeat_kv_like_llama(hidden_states: torch.Tensor, n_rep: int) -> torch.Tensor:
+        batch, num_key_value_heads, slen, head_dim = hidden_states.shape
+        if n_rep == 1:
+            return hidden_states
+        hidden_states = hidden_states[:, :, None, :, :].expand(batch, num_key_value_heads, n_rep, slen, head_dim)
+        return hidden_states.reshape(batch, num_key_value_heads * n_rep, slen, head_dim)
+
+    @staticmethod
+    def _has_zero_projection_params(attn_module) -> bool:
+        for proj_name in ("k_proj", "v_proj"):
+            proj = getattr(attn_module, proj_name, None)
+            param = getattr(proj, "weight", None)
+            if hasattr(param, "ds_id"):
+                return True
+        return False
+
+    def _project_past_kv_for_decode(
+        self,
+        attn_module,
+        h_gpu_past: torch.Tensor,
+        past_len: int,
+        target_dtype,
+        project_past_kv_fn=None,
+    ):
+        batch_size = h_gpu_past.size(0)
+        device = h_gpu_past.device
+        target_dtype = target_dtype or h_gpu_past.dtype
+        if past_len == 0:
+            empty_shape = (batch_size, attn_module.num_key_value_heads, 0, attn_module.head_dim)
+            return (
+                torch.empty(empty_shape, device=device, dtype=target_dtype),
+                torch.empty(empty_shape, device=device, dtype=target_dtype),
+            )
+
+        h_gpu_past = h_gpu_past[:, :past_len, :]
+        if project_past_kv_fn is None:
+            if self._has_zero_projection_params(attn_module):
+                raise RuntimeError(
+                    "[HSOffload] HS decode attempted to rebuild past K/V without the controlled projection callback "
+                    "while K/V projection parameters are ZeRO-partitioned."
+                )
+            return self.rebuilder.project_and_reshape_past_kv(
+                attn_module,
+                h_gpu_past,
+                target_dtype=target_dtype,
+            )
+
+        chunk_size = max(1, int(self.triton_chunk_size))
+        k_chunks = []
+        v_chunks = []
+        for start_idx in range(0, past_len, chunk_size):
+            end_idx = min(start_idx + chunk_size, past_len)
+            h_chunk = h_gpu_past[:, start_idx:end_idx, :]
+            if target_dtype is not None and h_chunk.dtype != target_dtype:
+                h_chunk = h_chunk.to(dtype=target_dtype)
+            k_chunk, v_chunk = project_past_kv_fn(h_chunk)
+            chunk_len = end_idx - start_idx
+            expected_shape = (batch_size, chunk_len, attn_module.num_key_value_heads * attn_module.head_dim)
+            if tuple(k_chunk.size()) != expected_shape or tuple(v_chunk.size()) != expected_shape:
+                raise RuntimeError(
+                    "[HSOffload] Projected past K/V chunk shape mismatch: "
+                    f"k={tuple(k_chunk.size())}, v={tuple(v_chunk.size())}, expected={expected_shape}."
+                )
+            k_chunks.append(
+                k_chunk.view(batch_size, chunk_len, attn_module.num_key_value_heads, attn_module.head_dim).transpose(1, 2)
+            )
+            v_chunks.append(
+                v_chunk.view(batch_size, chunk_len, attn_module.num_key_value_heads, attn_module.head_dim).transpose(1, 2)
+            )
+
+        return torch.cat(k_chunks, dim=2), torch.cat(v_chunks, dim=2)
+
+    def _prepare_decode_attention_short_exact(
+        self,
+        attn_module,
+        query_states,
+        key_states,
+        value_states,
+        position_ids,
+        attention_mask,
+        past_lens,
+        h_gpu_past,
+        rope_apply_fn,
+        project_past_kv_fn=None,
+        compute_dtype=None,
+    ):
+        past_len = int(past_lens.max().item())
+        kv_seq_len = self._decode_kv_seq_len(query_states.size(0), query_states.shape[2], attention_mask, past_lens)
+        rope_seq_len = int(self.position_ids_history.max().item()) + 1
+        cos, sin, _, _ = self._get_cached_rope(attn_module, rope_seq_len, value_states.device, value_states.dtype)
+        query_states, key_states = rope_apply_fn(query_states, key_states, cos, sin, position_ids)
+
+        layer_idx = int(attn_module.layer_idx)
+        with nvtx_range(f"HS_KV_ONLY_PROJ_L{layer_idx}"):
+            k_past, v_past = self._project_past_kv_for_decode(
+                attn_module,
+                h_gpu_past,
+                past_len,
+                compute_dtype or value_states.dtype,
+                project_past_kv_fn=project_past_kv_fn,
+            )
+        past_position_ids = self.position_ids_history[:, :past_len].to(query_states.device)
+        _, k_past = rope_apply_fn(k_past, k_past, cos, sin, past_position_ids)
+
+        full_k = torch.cat([k_past, key_states], dim=2)
+        full_v = torch.cat([v_past, value_states], dim=2)
+        full_k = self._repeat_kv_like_llama(full_k, attn_module.num_key_value_groups)
+        full_v = self._repeat_kv_like_llama(full_v, attn_module.num_key_value_groups)
+
+        attn_weights = torch.matmul(query_states, full_k.transpose(2, 3)) / math.sqrt(attn_module.head_dim)
+        if attention_mask is not None:
+            attn_weights = attn_weights + attention_mask
+        attn_weights = torch.softmax(attn_weights, dim=-1, dtype=torch.float32).to(query_states.dtype)
+        attn_output = torch.matmul(attn_weights, full_v)
+
+        self._decode_backend_stats["fused_decode_calls"] += 1
+        self._decode_backend_stats["short_exact_decode_calls"] += 1
+        if query_states.size(0) > 1:
+            self._decode_backend_stats["batched_fused_decode_calls"] += 1
+
+        self.observe_decode_tensor(layer_idx, "query_states_after_rope", query_states)
+        self.observe_decode_tensor(layer_idx, "key_states_after_rope", key_states)
+        self.observe_decode_tensor(layer_idx, "k_past", k_past)
+        self.observe_decode_tensor(layer_idx, "v_past", v_past)
+        self.observe_decode_tensor(layer_idx, "attn_output", attn_output)
+
+        return HSAttentionRecomputeState(attn_output=attn_output, kv_seq_len=kv_seq_len)
+
+    def _prepare_decode_attention_fused(
+        self,
+        attn_module,
+        query_states,
+        key_states,
+        value_states,
+        position_ids,
+        attention_mask,
+        past_lens,
+        h_gpu_past,
+        rope_apply_fn,
+        project_past_kv_fn=None,
+        compute_dtype=None,
+    ):
+        del attn_module, query_states, key_states, value_states, position_ids
+        del attention_mask, past_lens, h_gpu_past, rope_apply_fn
+        if not self._triton_decode_disabled_logged:
+            logger.warning(
+                "[HSOffload] Disabling Triton fused decode backend on the HS decode path because the current "
+                "implementation requires raw W_k/W_v tensors. Falling back to chunked KV rebuild inside the "
+                "controlled K/V projection window."
+            )
+            self._triton_decode_disabled_logged = True
+        self.triton_decode_enabled = False
+        return None
+
+    def _prepare_decode_attention_rebuild(
+        self,
+        attn_module,
+        query_states,
+        key_states,
+        value_states,
+        position_ids,
+        attention_mask,
+        past_lens,
+        h_gpu_past,
+        rope_apply_fn,
+        project_past_kv_fn=None,
+        compute_dtype=None,
+    ):
+        self._decode_backend_stats["rebuild_decode_calls"] += 1
+        past_len = int(past_lens.max().item())
+        kv_seq_len = self._decode_kv_seq_len(query_states.size(0), query_states.shape[2], attention_mask, past_lens)
+        rope_seq_len = int(self.position_ids_history.max().item()) + 1
+
+        cos, sin, _, _ = self._get_cached_rope(attn_module, rope_seq_len, value_states.device, value_states.dtype)
+        query_states, key_states = rope_apply_fn(query_states, key_states, cos, sin, position_ids)
+        layer_idx = int(attn_module.layer_idx)
+        self.observe_decode_tensor(layer_idx, "query_states_after_rope", query_states)
+        self.observe_decode_tensor(layer_idx, "key_states_after_rope", key_states)
+
+        with nvtx_range(f"HS_KV_ONLY_PROJ_L{layer_idx}"):
+            k_past, v_past = self._project_past_kv_for_decode(
+                attn_module,
+                h_gpu_past,
+                past_len,
+                compute_dtype or value_states.dtype,
+                project_past_kv_fn=project_past_kv_fn,
+            )
+        if self.position_ids_history.size(1) < past_len:
+            raise RuntimeError(
+                f"[HSOffload] position_ids_history is shorter than restored past_len: {self.position_ids_history.size(1)} < {past_len}."
+            )
+        past_position_ids = self.position_ids_history[:, :past_len].to(query_states.device)
+        _, k_past = rope_apply_fn(k_past, k_past, cos, sin, past_position_ids)
+        self.observe_decode_tensor(layer_idx, "k_past", k_past)
+        self.observe_decode_tensor(layer_idx, "v_past", v_past)
+
+        return HSAttentionRecomputeState(
+            query_states=query_states,
+            key_states=torch.cat([k_past, key_states], dim=2),
+            value_states=torch.cat([v_past, value_states], dim=2),
+            kv_seq_len=kv_seq_len,
+        )
+
+    def prepare_decode_context(
+        self,
+        attn_module,
+        bsz: int,
+        q_len: int,
+        position_ids,
+        attention_mask,
+        output_attentions=False,
+    ):
+        if q_len != 1:
+            raise NotImplementedError("[HSOffload] Shared-control-plane decode currently supports q_len=1 only.")
+        if position_ids is None:
+            raise ValueError("[HSOffload] position_ids must be provided during decode.")
+        if position_ids.dim() != 2 or tuple(position_ids.size()) != (bsz, q_len):
+            raise ValueError(
+                "[HSOffload] position_ids shape mismatch during decode: "
+                f"expected {(bsz, q_len)}, got {tuple(position_ids.size())}."
+            )
+        if getattr(attn_module, "layer_idx", None) is None:
+            raise ValueError("[HSOffload] attention module is missing layer_idx.")
+
+        restored = self.restore_past_hidden(attn_module.layer_idx)
+        if restored is None:
+            raise RuntimeError(f"[HSOffload] Restore result for layer {attn_module.layer_idx} is missing.")
+        h_gpu_past = restored.restored_hidden
+        past_lens = restored.past_lens
+        if past_lens.numel() != bsz:
+            raise ValueError(
+                f"[HSOffload] Restored past lengths batch mismatch. Expected {bsz}, got {past_lens.numel()}."
+            )
+        if h_gpu_past.dim() != 3 or h_gpu_past.size(0) != bsz:
+            raise RuntimeError(
+                "[HSOffload] Restored hidden payload shape mismatch during decode: "
+                f"expected batch {bsz}, got {tuple(h_gpu_past.size())}."
+            )
+        if self.position_ids_history is None:
+            raise RuntimeError("[HSOffload] position_ids_history is missing during decode.")
+        if self.position_ids_history.size(0) != bsz:
+            raise RuntimeError(
+                f"[HSOffload] position_ids_history batch mismatch. Expected {bsz}, got {self.position_ids_history.size(0)}."
+            )
+        if not torch.equal(
+            self.position_ids_history[:, -q_len:].to(device=position_ids.device, dtype=position_ids.dtype),
+            position_ids,
+        ):
+            raise RuntimeError("[HSOffload] Current decode position_ids do not match position_ids_history.")
+
+        expected_past_len = int(self.decode_past_len)
+        restored_past_len = int(past_lens.max().item())
+        if restored_past_len != expected_past_len:
+            raise RuntimeError(
+                "[HSOffload] Restored past length does not match decode sentinel length: "
+                f"{restored_past_len} != {expected_past_len}."
+            )
+        if not torch.all(past_lens == expected_past_len):
+            raise RuntimeError(
+                "[HSOffload] Shared-control-plane HS decode currently requires synchronized stored padded decode lengths. "
+                "HF-style EOS/pad continuation is supported, but packed effective-length timelines are not. "
+                f"Got per-batch past_lens={past_lens.tolist()}, expected all {expected_past_len}."
+            )
+        if h_gpu_past.size(1) < restored_past_len:
+            raise RuntimeError(
+                "[HSOffload] Restored hidden staging buffer is shorter than the reported past length: "
+                f"{h_gpu_past.size(1)} < {restored_past_len}."
+            )
+        expected_history_len = expected_past_len + q_len
+        if self.position_ids_history.size(1) != expected_history_len:
+            raise RuntimeError(
+                "[HSOffload] position_ids_history length is inconsistent with decode lengths: "
+                f"{self.position_ids_history.size(1)} != {expected_history_len}."
+            )
+        store_seq_lens = self.store.seq_lens()
+        if store_seq_lens is not None:
+            store_seq_lens = store_seq_lens.to(device=past_lens.device, dtype=past_lens.dtype)
+            if store_seq_lens.numel() != bsz:
+                raise RuntimeError(
+                    "[HSOffload] Hidden-store batch size does not match restored past lengths during decode: "
+                    f"{store_seq_lens.numel()} != {bsz}."
+                )
+            seq_len_delta = store_seq_lens - past_lens
+            if torch.any(seq_len_delta < 0) or torch.any(seq_len_delta > 1):
+                raise RuntimeError(
+                    "[HSOffload] Hidden-store stored padded sequence lengths drifted beyond the allowed decode-step window: "
+                    "the current HS path allows only the shared HF padded timeline, not a packed effective-length timeline. "
+                    f"store seq_lens={store_seq_lens.tolist()}, restored past_lens={past_lens.tolist()}."
+                )
+        self._decode_kv_seq_len(bsz, q_len, attention_mask, past_lens)
+        layer_idx = int(attn_module.layer_idx)
+        self.observe_decode_tensor(layer_idx, "past_lens", past_lens)
+        self.observe_decode_tensor(layer_idx, "position_ids", position_ids)
+        self.observe_decode_tensor(
+            layer_idx,
+            "position_ids_history",
+            self.position_ids_history[:, :restored_past_len],
+        )
+        self.observe_decode_tensor(layer_idx, "attention_mask", attention_mask)
+        self.observe_decode_tensor(layer_idx, "h_gpu_past", h_gpu_past[:, :restored_past_len, :])
+        selected_backend = self._select_decode_backend(bsz, past_lens, output_attentions)
+        return HSDecodeContext(
+            h_gpu_past=h_gpu_past,
+            past_lens=past_lens,
+            restored_past_len=restored_past_len,
+            selected_backend=selected_backend,
+        )
+
+    def finish_decode_attention(
+        self,
+        context: HSDecodeContext,
+        attn_module,
+        query_states,
+        key_states,
+        value_states,
+        position_ids,
+        attention_mask,
+        rope_apply_fn,
+        output_attentions=False,
+        project_past_kv_fn=None,
+        compute_dtype=None,
+    ):
+        layer_idx = int(attn_module.layer_idx)
+        self.observe_decode_tensor(layer_idx, "query_states_pre_rope", query_states)
+        self.observe_decode_tensor(layer_idx, "key_states_pre_rope", key_states)
+        self.observe_decode_tensor(layer_idx, "value_states", value_states)
+        selected_backend = context.selected_backend
+        if selected_backend == "short_exact":
+            if not self._short_decode_logged:
+                logger.info(
+                    "[HSOffload] Using short-context exact decode backend on the shared HS decode path "
+                    f"(past_len <= {self.short_context_exact_threshold})."
+                )
+                self._short_decode_logged = True
+            return self._prepare_decode_attention_short_exact(
+                attn_module=attn_module,
+                query_states=query_states,
+                key_states=key_states,
+                value_states=value_states,
+                position_ids=position_ids,
+                attention_mask=attention_mask,
+                past_lens=context.past_lens,
+                h_gpu_past=context.h_gpu_past,
+                rope_apply_fn=rope_apply_fn,
+                project_past_kv_fn=project_past_kv_fn,
+                compute_dtype=compute_dtype,
+            )
+        if selected_backend == "triton":
+            fused_state = self._prepare_decode_attention_fused(
+                attn_module=attn_module,
+                query_states=query_states,
+                key_states=key_states,
+                value_states=value_states,
+                position_ids=position_ids,
+                attention_mask=attention_mask,
+                past_lens=context.past_lens,
+                h_gpu_past=context.h_gpu_past,
+                rope_apply_fn=rope_apply_fn,
+            )
+            if fused_state is not None:
+                return fused_state
+
+        return self._prepare_decode_attention_rebuild(
+            attn_module=attn_module,
+            query_states=query_states,
+            key_states=key_states,
+            value_states=value_states,
+            position_ids=position_ids,
+            attention_mask=attention_mask,
+            past_lens=context.past_lens,
+            h_gpu_past=context.h_gpu_past,
+            rope_apply_fn=rope_apply_fn,
+            project_past_kv_fn=project_past_kv_fn,
+            compute_dtype=compute_dtype,
+        )
+
+    def prepare_decode_attention(
+        self,
+        attn_module,
+        query_states,
+        key_states,
+        value_states,
+        position_ids,
+        attention_mask,
+        rope_apply_fn,
+        output_attentions=False,
+    ):
+        bsz, _, q_len, _ = query_states.shape
+        context = self.prepare_decode_context(
+            attn_module=attn_module,
+            bsz=bsz,
+            q_len=q_len,
+            position_ids=position_ids,
+            attention_mask=attention_mask,
+            output_attentions=output_attentions,
+        )
+        return self.finish_decode_attention(
+            context=context,
+            attn_module=attn_module,
+            query_states=query_states,
+            key_states=key_states,
+            value_states=value_states,
+            position_ids=position_ids,
+            attention_mask=attention_mask,
+            rope_apply_fn=rope_apply_fn,
+            output_attentions=output_attentions,
+            compute_dtype=value_states.dtype,
+        )
 
     def is_prefill(self):
         return self.mode == "prefill"
 
     def is_decode(self):
         return self.mode == "decode"
+
+    def reset_profiler(self):
+        self.store.reset_profiler()
+        self.staging.reset_profiler()
+        self._prefill_forward_event_pairs.clear()
+        self._decode_forward_event_pairs.clear()
+        self._active_forward_event = None
+        self._prefill_forward_count = 0
+        self._decode_forward_count = 0
+
+    def profiler_summary(self):
+        prefill_forward_time_s = self._event_pairs_time_seconds(self._prefill_forward_event_pairs)
+        decode_forward_time_s = self._event_pairs_time_seconds(self._decode_forward_event_pairs)
+        summary = {}
+        summary.update(self.store.compression_profile())
+        summary.update(self.staging.decompression_profile())
+        summary.update(
+            {
+                "prefill_forward_gpu_time_s": prefill_forward_time_s,
+                "prefill_forward_count": float(self._prefill_forward_count),
+                "prefill_forward_avg_gpu_time_s": prefill_forward_time_s / max(self._prefill_forward_count, 1),
+                "decode_forward_gpu_time_s": decode_forward_time_s,
+                "decode_forward_count": float(self._decode_forward_count),
+                "decode_forward_avg_gpu_time_s": decode_forward_time_s / max(self._decode_forward_count, 1),
+                "cpu_encoded_bytes": float(self.store.cpu_encoded_bytes()),
+                "gpu_active_tail_live_bytes": float(self.store.gpu_active_tail_live_bytes()),
+                "gpu_active_tail_alloc_bytes": float(self.store.gpu_active_tail_alloc_bytes()),
+                "stored_seq_len": float(self.store.seq_len()),
+            }
+        )
+        for key, value in self.decode_backend_stats().items():
+            summary[f"decode_backend_{key}"] = float(value)
+        return summary
+
+    def compression_summary(self):
+        return self.store.compression_summary()
+
+    def reorder_state(self, beam_idx: torch.LongTensor):
+        self.store.reorder_state(beam_idx)
+
+        if self.position_ids_history is not None:
+            beam_idx_device = beam_idx.to(self.position_ids_history.device, dtype=torch.long)
+            self.position_ids_history = self.position_ids_history.index_select(0, beam_idx_device).clone()
+
+        # Any prefetched restores are tied to the pre-reorder batch layout, so drop them.
+        self._clear_prefetched_restores()
+        self.staging.reset()
+
+        if self.mode == "decode":
+            self.decode_past_len = self.store.seq_len()
     
     def get_step_rope(self, rotary_emb, kv_seq_len, device, dtype):
         """
@@ -113,7 +804,17 @@ class HSOffloadRuntime:
     def reset(self):
         self.store.reset()
         self.staging.reset()
-        self.mode = "disabled"
-        self.current_step = 0
+        self._set_mode("disabled")
         self.position_ids_history = None
-        self.prefetched_h_past = None
+        self._clear_prefetched_restores()
+        self._rope_cache_key = None
+        self._rope_cache = None
+        self.triton_decode_enabled = self._default_triton_decode_enabled
+        self._triton_decode_logged = False
+        self._triton_decode_disabled_logged = False
+        self._short_decode_logged = False
+        self._batched_decode_rebuild_logged = False
+        self._last_completed_decode_past_len = 0
+        self.reset_decode_backend_stats()
+        if self._decode_observer is not None and hasattr(self._decode_observer, "reset"):
+            self._decode_observer.reset()

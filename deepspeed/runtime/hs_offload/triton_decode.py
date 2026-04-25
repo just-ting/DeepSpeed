@@ -79,7 +79,7 @@ def accumulate_attention_chunk(q_scaled, k_chunk, v_chunk, mask_chunk, m_run, l_
     head_dim = q_scaled.shape[1]
     num_kv_groups = num_heads // num_kv_heads
 
-    BLOCK_N = 64 
+    BLOCK_N = 64
     grid = (num_heads,)
     
     HAS_MASK = mask_chunk is not None
@@ -246,3 +246,81 @@ def accumulate_fused_attention_chunk(q_scaled, h_chunk, W_k, W_v, cos, sin, mask
         num_kv_groups, 
         BLOCK_N, BLOCK_D, HAS_MASK
     )
+
+
+def decode_attention_fused_batched(
+    query_states,
+    key_states,
+    value_states,
+    hidden_states_past,
+    past_lens,
+    position_ids_history,
+    attention_mask,
+    W_k,
+    W_v,
+    cos_2d,
+    sin_2d,
+    chunk_size=128,
+):
+    bsz, num_heads, q_len, head_dim = query_states.shape
+    if q_len != 1:
+        raise ValueError(f"[HSOffload] Triton fused decode expects q_len=1, got {q_len}.")
+    if hidden_states_past.dim() != 3:
+        raise ValueError(
+            f"[HSOffload] hidden_states_past must have shape [batch, seq, hidden], got {tuple(hidden_states_past.shape)}."
+        )
+    if past_lens.numel() != bsz:
+        raise ValueError(f"[HSOffload] past_lens batch mismatch. Expected {bsz}, got {past_lens.numel()}.")
+    if position_ids_history.size(0) != bsz:
+        raise ValueError(
+            f"[HSOffload] position_ids_history batch mismatch. Expected {bsz}, got {position_ids_history.size(0)}."
+        )
+
+    output = torch.empty((bsz, num_heads, q_len, head_dim), device=query_states.device, dtype=query_states.dtype)
+    scale = 1.0 / (head_dim ** 0.5)
+    half_dim = head_dim // 2
+
+    for batch_idx in range(bsz):
+        past_len = int(past_lens[batch_idx].item())
+        base_mask = None
+        if attention_mask is not None:
+            base_mask = attention_mask[batch_idx, 0, 0, : past_len + q_len].contiguous()
+
+        q_scaled = (query_states[batch_idx, :, 0, :].contiguous() * scale)
+
+        m_run = torch.full((num_heads,), float("-inf"), device=query_states.device, dtype=torch.float32)
+        l_run = torch.zeros((num_heads,), device=query_states.device, dtype=torch.float32)
+        out_run = torch.zeros((num_heads, head_dim), device=query_states.device, dtype=torch.float32)
+
+        if past_len > 0:
+            h_past = hidden_states_past[batch_idx, :past_len, :].contiguous()
+            batch_position_ids = position_ids_history[batch_idx, :past_len].to(
+                device=cos_2d.device, dtype=torch.long
+            )
+            batch_cos = cos_2d.index_select(0, batch_position_ids).contiguous()[:, :half_dim]
+            batch_sin = sin_2d.index_select(0, batch_position_ids).contiguous()[:, :half_dim]
+
+            for start_idx in range(0, past_len, chunk_size):
+                end_idx = min(start_idx + chunk_size, past_len)
+                mask_chunk = None if base_mask is None else base_mask[start_idx:end_idx].contiguous()
+                accumulate_fused_attention_chunk(
+                    q_scaled,
+                    h_past[start_idx:end_idx],
+                    W_k,
+                    W_v,
+                    batch_cos[start_idx:end_idx],
+                    batch_sin[start_idx:end_idx],
+                    mask_chunk,
+                    m_run,
+                    l_run,
+                    out_run,
+                )
+
+        k_cur = key_states[batch_idx].transpose(0, 1).contiguous()
+        v_cur = value_states[batch_idx].transpose(0, 1).contiguous()
+        mask_cur = None if base_mask is None else base_mask[past_len : past_len + q_len].contiguous()
+        accumulate_attention_chunk(q_scaled, k_cur, v_cur, mask_cur, m_run, l_run, out_run)
+
+        output[batch_idx, :, 0, :] = (out_run / l_run.clamp_min(1e-9).unsqueeze(-1)).to(query_states.dtype)
+
+    return output

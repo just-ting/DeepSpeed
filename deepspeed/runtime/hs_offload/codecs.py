@@ -3,7 +3,7 @@ from dataclasses import dataclass
 from typing import Optional
 import cupy as cp
 from nvidia import nvcomp
-from deepspeed.inference.quantization.utils import Quantizer, DeQuantizer
+from deepspeed.inference.quantization.utils import Quantizer, DeQuantizer, get_quantizer_module
 
 @dataclass
 class EncodedChunk:
@@ -57,6 +57,35 @@ def zstd_decompress(compressed_tensor: torch.Tensor) -> torch.Tensor:
     decompressed_cp = zstd_codec.decode(cp.asarray(compressed_tensor))
     decompressed_pt = torch.from_dlpack(decompressed_cp.to_dlpack()).clone()
     return decompressed_pt.view(torch.int8)
+
+
+def _pack_uint2_sequential(codes: torch.Tensor) -> torch.Tensor:
+    # Four 2-bit codes per byte: columns 4*j+0..3 map to bits 7:6, 5:4, 3:2, 1:0.
+    q_u = codes.to(torch.uint8) & 0x03
+    return ((q_u[:, 0::4] & 0x03) << 6) | ((q_u[:, 1::4] & 0x03) << 4) | \
+        ((q_u[:, 2::4] & 0x03) << 2) | (q_u[:, 3::4] & 0x03)
+
+
+def _pack_sign_int1_sequential(bits: torch.Tensor) -> torch.Tensor:
+    # Eight sign bits per byte: columns 8*j+0..7 map to bits 7, 6, ..., 0.
+    q_u = bits.to(torch.uint8) & 0x01
+    return ((q_u[:, 0::8] & 0x01) << 7) | ((q_u[:, 1::8] & 0x01) << 6) | \
+        ((q_u[:, 2::8] & 0x01) << 5) | ((q_u[:, 3::8] & 0x01) << 4) | \
+        ((q_u[:, 4::8] & 0x01) << 3) | ((q_u[:, 5::8] & 0x01) << 2) | \
+        ((q_u[:, 6::8] & 0x01) << 1) | (q_u[:, 7::8] & 0x01)
+
+
+def _extract_token_outliers(tensor: torch.Tensor, outlier_k: int):
+    if outlier_k == 0:
+        empty_indices = torch.empty(tensor.size(0), 0, dtype=torch.int16, device=tensor.device)
+        empty_values = torch.empty(tensor.size(0), 0, dtype=torch.float16, device=tensor.device)
+        return tensor, empty_indices, empty_values
+
+    _, outlier_indices = torch.topk(tensor.abs(), outlier_k, dim=1)
+    outlier_vals = torch.gather(tensor, 1, outlier_indices).to(torch.float16)
+    body = tensor.clone()
+    body.scatter_(1, outlier_indices, 0.0)
+    return body, outlier_indices.to(torch.int16), outlier_vals
 
 """
 FP16 (Baseline)
@@ -778,7 +807,7 @@ class DSOutlierInt4Codec(Codec):
         dequantized.scatter_(1, outlier_indices.to(torch.int64), outlier_vals)
         
         return dequantized
-    
+
 """
 DeepSpeed Original Residual Outlier INT4
 """
@@ -1132,6 +1161,619 @@ class DSResidualInt8XORZstdCodec(Codec):
 
         return reconstructed
     
+"""
+Custom Outlier INT2
+"""
+class OutlierInt2Codec(Codec):
+    def __init__(self, hidden_dim: int, chunk_tokens: int, num_layers: int, outlier_k: int = 32):
+        super().__init__(hidden_dim, chunk_tokens, num_layers)
+        # 為了將 4 個 2-bit 塞進 1 個 byte，確保 hidden_dim 可以被 4 整除
+        assert hidden_dim % 4 == 0, "hidden_dim must be divisible by 4 for INT2 packing"
+        self.outlier_k = outlier_k
+
+    def encode(self, chunk_to_compress: torch.Tensor, layer_idx: int, global_block_id: int) -> EncodedChunk:
+        # 1. 抓出 Outlier
+        abs_vals = chunk_to_compress.abs()
+        _, outlier_indices = torch.topk(abs_vals, self.outlier_k, dim=1)
+        outlier_vals = torch.gather(chunk_to_compress, 1, outlier_indices)
+
+        # 2. 將 Outlier 的位置設為 0
+        chunk_zeroed = chunk_to_compress.clone()
+        chunk_zeroed.scatter_(1, outlier_indices, 0.0)
+
+        # 3. 剩餘部分做 INT2 量化 (範圍為 -2 到 1)
+        abs_max = chunk_zeroed.abs().amax(dim=1, keepdim=True)
+        scale = (abs_max / 1.0).clamp(min=1e-5)
+        quantized = torch.round(chunk_zeroed / scale).clamp(-2, 1).to(torch.int8)
+
+        # 4. Bit-Packing (將 4 個 2-bit 合併成 1 個 UINT8)
+        q_u = quantized.to(torch.uint8) & 0x03
+        p0 = (q_u[:, 0::4] & 0x03) << 6
+        p1 = (q_u[:, 1::4] & 0x03) << 4
+        p2 = (q_u[:, 2::4] & 0x03) << 2
+        p3 = (q_u[:, 3::4] & 0x03)
+        packed = p0 | p1 | p2 | p3
+
+        # 5. 打包 Payload
+        scale_bytes = scale.contiguous().view(torch.uint8).reshape(-1)
+        idx_bytes = outlier_indices.to(torch.int16).contiguous().view(torch.uint8).reshape(-1)
+        val_bytes = outlier_vals.contiguous().view(torch.uint8).reshape(-1)
+        packed_bytes = packed.contiguous().view(torch.uint8).reshape(-1)
+
+        payload = torch.cat([scale_bytes, idx_bytes, val_bytes, packed_bytes], dim=0)
+        return EncodedChunk(payload=payload, actual_bytes=payload.numel())
+
+    def decode(self, compressed: torch.Tensor, anchor: Optional[torch.Tensor], layer_idx: int, global_block_id: int) -> torch.Tensor:
+        scale_bytes_len = self.chunk_tokens * 2
+        idx_bytes_len = self.chunk_tokens * self.outlier_k * 2  # INT16
+        val_bytes_len = self.chunk_tokens * self.outlier_k * 2  # FP16
+        packed_bytes_len = self.chunk_tokens * (self.hidden_dim // 4)
+
+        p_scale = scale_bytes_len
+        p_idx = p_scale + idx_bytes_len
+        p_val = p_idx + val_bytes_len
+
+        scale = compressed[:p_scale].contiguous().view(torch.float16).reshape(self.chunk_tokens, 1)
+        outlier_indices = compressed[p_scale:p_idx].contiguous().view(torch.int16).reshape(self.chunk_tokens, self.outlier_k)
+        outlier_vals = compressed[p_idx:p_val].contiguous().view(torch.float16).reshape(self.chunk_tokens, self.outlier_k)
+        packed = compressed[p_val : p_val + packed_bytes_len].contiguous().view(torch.uint8).reshape(self.chunk_tokens, self.hidden_dim // 4)
+
+        # 1. Bit-Unpacking
+        p0 = (packed >> 6) & 0x03
+        p1 = (packed >> 4) & 0x03
+        p2 = (packed >> 2) & 0x03
+        p3 = packed & 0x03
+
+        # 2. Sign Extension (將無符號 2-bit 轉回有符號 INT8，利用 shift 技巧)
+        q0 = (p0.to(torch.int8) << 6) >> 6
+        q1 = (p1.to(torch.int8) << 6) >> 6
+        q2 = (p2.to(torch.int8) << 6) >> 6
+        q3 = (p3.to(torch.int8) << 6) >> 6
+
+        # 將拆解出來的 4 組數值依序交錯疊合回去
+        quantized = torch.stack([q0, q1, q2, q3], dim=-1).reshape(self.chunk_tokens, self.hidden_dim)
+
+        # 3. Dequantization 主體
+        dequantized = quantized.to(torch.float16) * scale
+
+        # 4. 補回 Outliers
+        dequantized.scatter_(1, outlier_indices.to(torch.int64), outlier_vals)
+
+        return dequantized
+
+"""
+Custom Outlier INT1 (Binary Quantization)
+"""
+class OutlierInt1Codec(Codec):
+    def __init__(self, hidden_dim: int, chunk_tokens: int, num_layers: int, outlier_k: int = 32):
+        super().__init__(hidden_dim, chunk_tokens, num_layers)
+        # 為了將 8 個 1-bit 塞進 1 個 byte，確保 hidden_dim 可以被 8 整除
+        assert hidden_dim % 8 == 0, "hidden_dim must be divisible by 8 for INT1 packing"
+        self.outlier_k = outlier_k
+
+    def encode(self, chunk_to_compress: torch.Tensor, layer_idx: int, global_block_id: int) -> EncodedChunk:
+        # 1. 抓出 Outlier
+        abs_vals = chunk_to_compress.abs()
+        _, outlier_indices = torch.topk(abs_vals, self.outlier_k, dim=1)
+        outlier_vals = torch.gather(chunk_to_compress, 1, outlier_indices)
+
+        # 2. 將 Outlier 的位置設為 0
+        chunk_zeroed = chunk_to_compress.clone()
+        chunk_zeroed.scatter_(1, outlier_indices, 0.0)
+
+        # 3. 剩餘部分做 INT1 變換 (二元量化: >= 0 記為 1，< 0 記為 0)
+        abs_max = chunk_zeroed.abs().amax(dim=1, keepdim=True)
+        scale = abs_max.clamp(min=1e-5)
+        quantized = (chunk_zeroed >= 0).to(torch.uint8)
+
+        # 4. Bit-Packing (將 8 個 1-bit 合併成 1 個 UINT8)
+        p0 = (quantized[:, 0::8] & 0x01) << 7
+        p1 = (quantized[:, 1::8] & 0x01) << 6
+        p2 = (quantized[:, 2::8] & 0x01) << 5
+        p3 = (quantized[:, 3::8] & 0x01) << 4
+        p4 = (quantized[:, 4::8] & 0x01) << 3
+        p5 = (quantized[:, 5::8] & 0x01) << 2
+        p6 = (quantized[:, 6::8] & 0x01) << 1
+        p7 = (quantized[:, 7::8] & 0x01)
+        packed = p0 | p1 | p2 | p3 | p4 | p5 | p6 | p7
+
+        # 5. 打包 Payload
+        scale_bytes = scale.contiguous().view(torch.uint8).reshape(-1)
+        idx_bytes = outlier_indices.to(torch.int16).contiguous().view(torch.uint8).reshape(-1)
+        val_bytes = outlier_vals.contiguous().view(torch.uint8).reshape(-1)
+        packed_bytes = packed.contiguous().view(torch.uint8).reshape(-1)
+
+        payload = torch.cat([scale_bytes, idx_bytes, val_bytes, packed_bytes], dim=0)
+        return EncodedChunk(payload=payload, actual_bytes=payload.numel())
+
+    def decode(self, compressed: torch.Tensor, anchor: Optional[torch.Tensor], layer_idx: int, global_block_id: int) -> torch.Tensor:
+        scale_bytes_len = self.chunk_tokens * 2
+        idx_bytes_len = self.chunk_tokens * self.outlier_k * 2  # INT16
+        val_bytes_len = self.chunk_tokens * self.outlier_k * 2  # FP16
+        packed_bytes_len = self.chunk_tokens * (self.hidden_dim // 8)
+
+        p_scale = scale_bytes_len
+        p_idx = p_scale + idx_bytes_len
+        p_val = p_idx + val_bytes_len
+
+        scale = compressed[:p_scale].contiguous().view(torch.float16).reshape(self.chunk_tokens, 1)
+        outlier_indices = compressed[p_scale:p_idx].contiguous().view(torch.int16).reshape(self.chunk_tokens, self.outlier_k)
+        outlier_vals = compressed[p_idx:p_val].contiguous().view(torch.float16).reshape(self.chunk_tokens, self.outlier_k)
+        packed = compressed[p_val : p_val + packed_bytes_len].contiguous().view(torch.uint8).reshape(self.chunk_tokens, self.hidden_dim // 8)
+
+        # 1. Bit-Unpacking (逐個 bit 拆解回來)
+        q0 = (packed >> 7) & 0x01
+        q1 = (packed >> 6) & 0x01
+        q2 = (packed >> 5) & 0x01
+        q3 = (packed >> 4) & 0x01
+        q4 = (packed >> 3) & 0x01
+        q5 = (packed >> 2) & 0x01
+        q6 = (packed >> 1) & 0x01
+        q7 = packed & 0x01
+
+        # 2. 將拆解出來的 8 組數值依序交錯疊合回去
+        quantized = torch.stack([q0, q1, q2, q3, q4, q5, q6, q7], dim=-1).reshape(self.chunk_tokens, self.hidden_dim)
+
+        # 3. Dequantization 主體 (1-bit 還原：0 對應 -scale，1 對應 +scale)
+        # 公式推導： quantized * 2.0 - 1.0 => (0 * 2 - 1 = -1), (1 * 2 - 1 = 1)
+        dequantized = (quantized.to(torch.float16) * 2.0 - 1.0) * scale
+
+        # 4. 補回 Outliers
+        dequantized.scatter_(1, outlier_indices.to(torch.int64), outlier_vals)
+
+        return dequantized
+
+"""
+HS Symmetric INT2
+"""
+class SymINT2Codec(Codec):
+    def __init__(self, hidden_dim: int, chunk_tokens: int, num_layers: int):
+        super().__init__(hidden_dim, chunk_tokens, num_layers)
+        assert hidden_dim % 4 == 0, "hidden_dim must be divisible by 4 for INT2 packing"
+
+    def _encode_body(self, body: torch.Tensor):
+        scale = body.abs().amax(dim=1, keepdim=True).clamp(min=1e-5).to(torch.float16)
+        ternary = torch.round(body / scale).clamp(-1, 1).to(torch.int8)
+
+        # Ternary code map: 00 -> -1, 01 -> 0, 10 -> +1, 11 is reserved and never emitted.
+        codes = (ternary + 1).to(torch.uint8)
+        packed = _pack_uint2_sequential(codes)
+        return scale, packed
+
+    def _decode_body(self, scale: torch.Tensor, packed: torch.Tensor) -> torch.Tensor:
+        return get_quantizer_module().dequantize_sym_int2_to_half_experimental(
+            packed, scale, self.chunk_tokens, self.hidden_dim)
+
+    def encode(self, chunk_to_compress: torch.Tensor, layer_idx: int, global_block_id: int) -> EncodedChunk:
+        scale, packed = self._encode_body(chunk_to_compress)
+
+        # Payload: [chunk_tokens FP16 scales][packed ternary INT2 body].
+        scale_bytes = scale.contiguous().view(torch.uint8).reshape(-1)
+        packed_bytes = packed.contiguous().view(torch.uint8).reshape(-1)
+        payload = torch.cat([scale_bytes, packed_bytes], dim=0)
+        return EncodedChunk(payload=payload, actual_bytes=payload.numel())
+
+    def decode(self, compressed: torch.Tensor, anchor: Optional[torch.Tensor], layer_idx: int, global_block_id: int) -> torch.Tensor:
+        scale_bytes_len = self.chunk_tokens * 2
+        packed_bytes_len = self.chunk_tokens * (self.hidden_dim // 4)
+
+        scale = compressed[:scale_bytes_len].contiguous().view(torch.float16).reshape(self.chunk_tokens)
+        packed = compressed[scale_bytes_len : scale_bytes_len + packed_bytes_len].contiguous().view(
+            torch.uint8).reshape(self.chunk_tokens, self.hidden_dim // 4)
+
+        return self._decode_body(scale, packed)
+
+"""
+HS Asymmetric INT2
+"""
+class AsymINT2Codec(Codec):
+    def __init__(self, hidden_dim: int, chunk_tokens: int, num_layers: int):
+        super().__init__(hidden_dim, chunk_tokens, num_layers)
+        assert hidden_dim % 4 == 0, "hidden_dim must be divisible by 4 for INT2 packing"
+
+    def _encode_body(self, body: torch.Tensor):
+        min_value = body.amin(dim=1, keepdim=True).to(torch.float16)
+        max_value = body.amax(dim=1, keepdim=True).to(torch.float16)
+        scale = ((max_value - min_value) / 3.0).clamp(min=1e-5).to(torch.float16)
+        quantized = torch.round((body - min_value) / scale).clamp(0, 3).to(torch.uint8)
+        packed = _pack_uint2_sequential(quantized)
+        return scale, min_value, packed
+
+    def _decode_body(self, scale: torch.Tensor, min_value: torch.Tensor, packed: torch.Tensor) -> torch.Tensor:
+        return get_quantizer_module().dequantize_asym_int2_to_half_experimental(
+            packed, scale, min_value, self.chunk_tokens, self.hidden_dim)
+
+    def encode(self, chunk_to_compress: torch.Tensor, layer_idx: int, global_block_id: int) -> EncodedChunk:
+        scale, min_value, packed = self._encode_body(chunk_to_compress)
+
+        # Payload: [chunk_tokens FP16 scales][chunk_tokens FP16 mins][packed uint2 body].
+        scale_bytes = scale.contiguous().view(torch.uint8).reshape(-1)
+        min_bytes = min_value.contiguous().view(torch.uint8).reshape(-1)
+        packed_bytes = packed.contiguous().view(torch.uint8).reshape(-1)
+        payload = torch.cat([scale_bytes, min_bytes, packed_bytes], dim=0)
+        return EncodedChunk(payload=payload, actual_bytes=payload.numel())
+
+    def decode(self, compressed: torch.Tensor, anchor: Optional[torch.Tensor], layer_idx: int, global_block_id: int) -> torch.Tensor:
+        scale_bytes_len = self.chunk_tokens * 2
+        min_bytes_len = self.chunk_tokens * 2
+        packed_bytes_len = self.chunk_tokens * (self.hidden_dim // 4)
+
+        p_scale = scale_bytes_len
+        p_min = p_scale + min_bytes_len
+
+        scale = compressed[:p_scale].contiguous().view(torch.float16).reshape(self.chunk_tokens)
+        min_value = compressed[p_scale:p_min].contiguous().view(torch.float16).reshape(self.chunk_tokens)
+        packed = compressed[p_min : p_min + packed_bytes_len].contiguous().view(torch.uint8).reshape(
+            self.chunk_tokens, self.hidden_dim // 4)
+
+        return self._decode_body(scale, min_value, packed)
+
+"""
+HS Symmetric INT2 With Outliers
+"""
+class SymINT2OutlierCodec(SymINT2Codec):
+    def __init__(self, hidden_dim: int, chunk_tokens: int, num_layers: int, outlier_k: int = 64):
+        super().__init__(hidden_dim, chunk_tokens, num_layers)
+        assert 0 <= outlier_k <= hidden_dim, "outlier_k must be in [0, hidden_dim]"
+        assert hidden_dim <= torch.iinfo(torch.int16).max, "hidden_dim must fit int16 outlier indices"
+        self.outlier_k = outlier_k
+
+    def encode(self, chunk_to_compress: torch.Tensor, layer_idx: int, global_block_id: int) -> EncodedChunk:
+        body, outlier_indices, outlier_vals = _extract_token_outliers(chunk_to_compress, self.outlier_k)
+        scale, packed = self._encode_body(body)
+
+        # Payload: [FP16 scale][INT16 outlier indices][FP16 outlier values][packed ternary INT2 body].
+        scale_bytes = scale.contiguous().view(torch.uint8).reshape(-1)
+        idx_bytes = outlier_indices.contiguous().view(torch.uint8).reshape(-1)
+        val_bytes = outlier_vals.contiguous().view(torch.uint8).reshape(-1)
+        packed_bytes = packed.contiguous().view(torch.uint8).reshape(-1)
+        payload = torch.cat([scale_bytes, idx_bytes, val_bytes, packed_bytes], dim=0)
+        return EncodedChunk(payload=payload, actual_bytes=payload.numel())
+
+    def decode(self, compressed: torch.Tensor, anchor: Optional[torch.Tensor], layer_idx: int, global_block_id: int) -> torch.Tensor:
+        scale_bytes_len = self.chunk_tokens * 2
+        idx_bytes_len = self.chunk_tokens * self.outlier_k * 2
+        val_bytes_len = self.chunk_tokens * self.outlier_k * 2
+        packed_bytes_len = self.chunk_tokens * (self.hidden_dim // 4)
+
+        p_scale = scale_bytes_len
+        p_idx = p_scale + idx_bytes_len
+        p_val = p_idx + val_bytes_len
+
+        scale = compressed[:p_scale].contiguous().view(torch.float16).reshape(self.chunk_tokens)
+        outlier_indices = compressed[p_scale:p_idx].contiguous().view(torch.int16).reshape(
+            self.chunk_tokens, self.outlier_k)
+        outlier_vals = compressed[p_idx:p_val].contiguous().view(torch.float16).reshape(
+            self.chunk_tokens, self.outlier_k)
+        packed = compressed[p_val : p_val + packed_bytes_len].contiguous().view(torch.uint8).reshape(
+            self.chunk_tokens, self.hidden_dim // 4)
+
+        dequantized = self._decode_body(scale, packed)
+        dequantized.scatter_(1, outlier_indices.to(torch.int64), outlier_vals)
+        return dequantized
+
+"""
+HS Symmetric INT2 With Outliers, Last 4 layers symmetric INT8
+"""  
+class SymINT2OutlierLast4Int8Codec(Codec):
+    def __init__(
+        self,
+        hidden_dim: int,
+        chunk_tokens: int,
+        num_layers: int,
+        outlier_k: int = 32,
+        last_n_int8: int = 4,
+    ):
+        super().__init__(hidden_dim, chunk_tokens, num_layers)
+        assert 0 <= last_n_int8 <= num_layers, "last_n_int8 must be in [0, num_layers]"
+
+        self.last_n_int8 = last_n_int8
+
+        # 大多數層：sym int2 + outlier
+        self.int2_codec = SymINT2OutlierCodec(
+            hidden_dim=hidden_dim,
+            chunk_tokens=chunk_tokens,
+            num_layers=num_layers,
+            outlier_k=outlier_k,
+        )
+
+        # 最後幾層：sym int8
+        self.int8_codec = DSSymInt8Codec(
+            hidden_dim=hidden_dim,
+            chunk_tokens=chunk_tokens,
+            num_layers=num_layers,
+        )
+
+    def _use_int8(self, layer_idx: int) -> bool:
+        return layer_idx >= (self.num_layers - self.last_n_int8)
+
+    def encode(
+        self,
+        chunk_to_compress: torch.Tensor,
+        layer_idx: int,
+        global_block_id: int,
+    ) -> EncodedChunk:
+        if self._use_int8(layer_idx):
+            return self.int8_codec.encode(chunk_to_compress, layer_idx, global_block_id)
+        return self.int2_codec.encode(chunk_to_compress, layer_idx, global_block_id)
+
+    def decode(
+        self,
+        compressed: torch.Tensor,
+        anchor: Optional[torch.Tensor],
+        layer_idx: int,
+        global_block_id: int,
+    ) -> torch.Tensor:
+        if self._use_int8(layer_idx):
+            return self.int8_codec.decode(compressed, anchor, layer_idx, global_block_id)
+        return self.int2_codec.decode(compressed, anchor, layer_idx, global_block_id)
+
+"""
+HS Asymmetric INT2 With Outliers
+"""
+class AsymINT2OutlierCodec(AsymINT2Codec):
+    def __init__(self, hidden_dim: int, chunk_tokens: int, num_layers: int, outlier_k: int = 64):
+        super().__init__(hidden_dim, chunk_tokens, num_layers)
+        assert 0 <= outlier_k <= hidden_dim, "outlier_k must be in [0, hidden_dim]"
+        assert hidden_dim <= torch.iinfo(torch.int16).max, "hidden_dim must fit int16 outlier indices"
+        self.outlier_k = outlier_k
+
+    def encode(self, chunk_to_compress: torch.Tensor, layer_idx: int, global_block_id: int) -> EncodedChunk:
+        body, outlier_indices, outlier_vals = _extract_token_outliers(chunk_to_compress, self.outlier_k)
+        scale, min_value, packed = self._encode_body(body)
+
+        # Payload: [FP16 scale][FP16 min][INT16 outlier indices][FP16 outlier values][packed uint2 body].
+        scale_bytes = scale.contiguous().view(torch.uint8).reshape(-1)
+        min_bytes = min_value.contiguous().view(torch.uint8).reshape(-1)
+        idx_bytes = outlier_indices.contiguous().view(torch.uint8).reshape(-1)
+        val_bytes = outlier_vals.contiguous().view(torch.uint8).reshape(-1)
+        packed_bytes = packed.contiguous().view(torch.uint8).reshape(-1)
+        payload = torch.cat([scale_bytes, min_bytes, idx_bytes, val_bytes, packed_bytes], dim=0)
+        return EncodedChunk(payload=payload, actual_bytes=payload.numel())
+
+    def decode(self, compressed: torch.Tensor, anchor: Optional[torch.Tensor], layer_idx: int, global_block_id: int) -> torch.Tensor:
+        scale_bytes_len = self.chunk_tokens * 2
+        min_bytes_len = self.chunk_tokens * 2
+        idx_bytes_len = self.chunk_tokens * self.outlier_k * 2
+        val_bytes_len = self.chunk_tokens * self.outlier_k * 2
+        packed_bytes_len = self.chunk_tokens * (self.hidden_dim // 4)
+
+        p_scale = scale_bytes_len
+        p_min = p_scale + min_bytes_len
+        p_idx = p_min + idx_bytes_len
+        p_val = p_idx + val_bytes_len
+
+        scale = compressed[:p_scale].contiguous().view(torch.float16).reshape(self.chunk_tokens)
+        min_value = compressed[p_scale:p_min].contiguous().view(torch.float16).reshape(self.chunk_tokens)
+        outlier_indices = compressed[p_min:p_idx].contiguous().view(torch.int16).reshape(
+            self.chunk_tokens, self.outlier_k)
+        outlier_vals = compressed[p_idx:p_val].contiguous().view(torch.float16).reshape(
+            self.chunk_tokens, self.outlier_k)
+        packed = compressed[p_val : p_val + packed_bytes_len].contiguous().view(torch.uint8).reshape(
+            self.chunk_tokens, self.hidden_dim // 4)
+
+        dequantized = self._decode_body(scale, min_value, packed)
+        dequantized.scatter_(1, outlier_indices.to(torch.int64), outlier_vals)
+        return dequantized
+
+"""
+HS Asymmetric INT2 with Outliers + Last 4 Layers FP16 with Outliers
+"""
+class AsymINT2OutlierLast4FP16Codec(AsymINT2Codec):
+    def __init__(
+        self,
+        hidden_dim: int,
+        chunk_tokens: int,
+        num_layers: int,
+        outlier_k: int = 32,
+        last_n_fp16: int = 4,
+    ):
+        super().__init__(hidden_dim, chunk_tokens, num_layers)
+        assert 0 <= outlier_k <= hidden_dim, "outlier_k must be in [0, hidden_dim]"
+        assert hidden_dim <= torch.iinfo(torch.int16).max, "hidden_dim must fit int16 outlier indices"
+        assert 0 <= last_n_fp16 <= num_layers, "last_n_fp16 must be in [0, num_layers]"
+
+        self.outlier_k = outlier_k
+        self.last_n_fp16 = last_n_fp16
+        self.fp16_fallback = FP16Codec(hidden_dim, chunk_tokens, num_layers) if last_n_fp16 > 0 else None
+
+    def _use_fp16(self, layer_idx: int) -> bool:
+        return self.last_n_fp16 > 0 and layer_idx >= (self.num_layers - self.last_n_fp16)
+
+    def encode(self, chunk_to_compress: torch.Tensor, layer_idx: int, global_block_id: int) -> EncodedChunk:
+        if self._use_fp16(layer_idx):
+            return self.fp16_fallback.encode(chunk_to_compress, layer_idx, global_block_id)
+
+        body, outlier_indices, outlier_vals = _extract_token_outliers(chunk_to_compress, self.outlier_k)
+        scale, min_value, packed = self._encode_body(body)
+
+        # Payload: [FP16 scale][FP16 min][INT16 outlier indices][FP16 outlier values][packed uint2 body].
+        scale_bytes = scale.contiguous().view(torch.uint8).reshape(-1)
+        min_bytes = min_value.contiguous().view(torch.uint8).reshape(-1)
+        idx_bytes = outlier_indices.contiguous().view(torch.uint8).reshape(-1)
+        val_bytes = outlier_vals.contiguous().view(torch.uint8).reshape(-1)
+        packed_bytes = packed.contiguous().view(torch.uint8).reshape(-1)
+        payload = torch.cat([scale_bytes, min_bytes, idx_bytes, val_bytes, packed_bytes], dim=0)
+        return EncodedChunk(payload=payload, actual_bytes=payload.numel())
+
+    def decode(self, compressed: torch.Tensor, anchor: Optional[torch.Tensor], layer_idx: int, global_block_id: int) -> torch.Tensor:
+        if self._use_fp16(layer_idx):
+            return self.fp16_fallback.decode(compressed, anchor, layer_idx, global_block_id)
+
+        scale_bytes_len = self.chunk_tokens * 2
+        min_bytes_len = self.chunk_tokens * 2
+        idx_bytes_len = self.chunk_tokens * self.outlier_k * 2
+        val_bytes_len = self.chunk_tokens * self.outlier_k * 2
+        packed_bytes_len = self.chunk_tokens * (self.hidden_dim // 4)
+
+        p_scale = scale_bytes_len
+        p_min = p_scale + min_bytes_len
+        p_idx = p_min + idx_bytes_len
+        p_val = p_idx + val_bytes_len
+
+        scale = compressed[:p_scale].contiguous().view(torch.float16).reshape(self.chunk_tokens)
+        min_value = compressed[p_scale:p_min].contiguous().view(torch.float16).reshape(self.chunk_tokens)
+        outlier_indices = compressed[p_min:p_idx].contiguous().view(torch.int16).reshape(
+            self.chunk_tokens, self.outlier_k
+        )
+        outlier_vals = compressed[p_idx:p_val].contiguous().view(torch.float16).reshape(
+            self.chunk_tokens, self.outlier_k
+        )
+        packed = compressed[p_val:p_val + packed_bytes_len].contiguous().view(torch.uint8).reshape(
+            self.chunk_tokens, self.hidden_dim // 4
+        )
+
+        dequantized = self._decode_body(scale, min_value, packed)
+        dequantized.scatter_(1, outlier_indices.to(torch.int64), outlier_vals)
+        return dequantized
+"""
+HS Sign INT1
+"""
+class SignCodec(Codec):
+    def __init__(self, hidden_dim: int, chunk_tokens: int, num_layers: int):
+        super().__init__(hidden_dim, chunk_tokens, num_layers)
+        assert hidden_dim % 8 == 0, "hidden_dim must be divisible by 8 for INT1 packing"
+
+    def _encode_body(self, body: torch.Tensor):
+        scale = body.abs().amax(dim=1, keepdim=True).clamp(min=1e-5).to(torch.float16)
+
+        # Sign bit map: 0 -> -1, 1 -> +1.
+        bits = (body >= 0).to(torch.uint8)
+        packed = _pack_sign_int1_sequential(bits)
+        return scale, packed
+
+    def _decode_body(self, scale: torch.Tensor, packed: torch.Tensor) -> torch.Tensor:
+        return get_quantizer_module().dequantize_sign_int1_to_half_experimental(
+            packed, scale, self.chunk_tokens, self.hidden_dim)
+
+    def encode(self, chunk_to_compress: torch.Tensor, layer_idx: int, global_block_id: int) -> EncodedChunk:
+        scale, packed = self._encode_body(chunk_to_compress)
+
+        # Payload: [chunk_tokens FP16 scales][packed sign INT1 body].
+        scale_bytes = scale.contiguous().view(torch.uint8).reshape(-1)
+        packed_bytes = packed.contiguous().view(torch.uint8).reshape(-1)
+        payload = torch.cat([scale_bytes, packed_bytes], dim=0)
+        return EncodedChunk(payload=payload, actual_bytes=payload.numel())
+
+    def decode(self, compressed: torch.Tensor, anchor: Optional[torch.Tensor], layer_idx: int, global_block_id: int) -> torch.Tensor:
+        scale_bytes_len = self.chunk_tokens * 2
+        packed_bytes_len = self.chunk_tokens * (self.hidden_dim // 8)
+
+        scale = compressed[:scale_bytes_len].contiguous().view(torch.float16).reshape(self.chunk_tokens)
+        packed = compressed[scale_bytes_len : scale_bytes_len + packed_bytes_len].contiguous().view(
+            torch.uint8).reshape(self.chunk_tokens, self.hidden_dim // 8)
+
+        return self._decode_body(scale, packed)
+
+"""
+HS Sign INT1 With Outliers
+"""
+class SignOutlierCodec(SignCodec):
+    def __init__(self, hidden_dim: int, chunk_tokens: int, num_layers: int, outlier_k: int = 32):
+        super().__init__(hidden_dim, chunk_tokens, num_layers)
+        assert 0 <= outlier_k <= hidden_dim, "outlier_k must be in [0, hidden_dim]"
+        assert hidden_dim <= torch.iinfo(torch.int16).max, "hidden_dim must fit int16 outlier indices"
+        self.outlier_k = outlier_k
+
+    def encode(self, chunk_to_compress: torch.Tensor, layer_idx: int, global_block_id: int) -> EncodedChunk:
+        body, outlier_indices, outlier_vals = _extract_token_outliers(chunk_to_compress, self.outlier_k)
+        scale, packed = self._encode_body(body)
+
+        # Payload: [FP16 scale][INT16 outlier indices][FP16 outlier values][packed sign INT1 body].
+        scale_bytes = scale.contiguous().view(torch.uint8).reshape(-1)
+        idx_bytes = outlier_indices.contiguous().view(torch.uint8).reshape(-1)
+        val_bytes = outlier_vals.contiguous().view(torch.uint8).reshape(-1)
+        packed_bytes = packed.contiguous().view(torch.uint8).reshape(-1)
+        payload = torch.cat([scale_bytes, idx_bytes, val_bytes, packed_bytes], dim=0)
+        return EncodedChunk(payload=payload, actual_bytes=payload.numel())
+
+    def decode(self, compressed: torch.Tensor, anchor: Optional[torch.Tensor], layer_idx: int, global_block_id: int) -> torch.Tensor:
+        scale_bytes_len = self.chunk_tokens * 2
+        idx_bytes_len = self.chunk_tokens * self.outlier_k * 2
+        val_bytes_len = self.chunk_tokens * self.outlier_k * 2
+        packed_bytes_len = self.chunk_tokens * (self.hidden_dim // 8)
+
+        p_scale = scale_bytes_len
+        p_idx = p_scale + idx_bytes_len
+        p_val = p_idx + val_bytes_len
+
+        scale = compressed[:p_scale].contiguous().view(torch.float16).reshape(self.chunk_tokens)
+        outlier_indices = compressed[p_scale:p_idx].contiguous().view(torch.int16).reshape(
+            self.chunk_tokens, self.outlier_k)
+        outlier_vals = compressed[p_idx:p_val].contiguous().view(torch.float16).reshape(
+            self.chunk_tokens, self.outlier_k)
+        packed = compressed[p_val : p_val + packed_bytes_len].contiguous().view(torch.uint8).reshape(
+            self.chunk_tokens, self.hidden_dim // 8)
+
+        dequantized = self._decode_body(scale, packed)
+        dequantized.scatter_(1, outlier_indices.to(torch.int64), outlier_vals)
+        return dequantized
+
+"""
+DeepSpeed Symmetric INT8
+"""
+class DSSymInt8Codec(Codec):
+    def __init__(self, hidden_dim: int, chunk_tokens: int, num_layers: int):
+        super().__init__(hidden_dim, chunk_tokens, num_layers)
+
+    def encode(self, chunk_to_compress: torch.Tensor, layer_idx: int, global_block_id: int) -> EncodedChunk:
+        abs_max = chunk_to_compress.abs().amax(dim=1, keepdim=True)
+        scale = (abs_max / 127.0).clamp(min=1e-5).to(torch.float16)
+        quantized = torch.round(chunk_to_compress / scale).clamp(-128, 127).to(torch.int8)
+
+        scale_bytes = scale.contiguous().view(torch.uint8).reshape(-1)
+        quantized_bytes = quantized.contiguous().view(torch.uint8).reshape(-1)
+
+        # Payload: [chunk_tokens FP16 scales][chunk_tokens * hidden_dim signed INT8 values].
+        payload = torch.cat([scale_bytes, quantized_bytes], dim=0)
+        return EncodedChunk(payload=payload, actual_bytes=payload.numel())
+
+    def decode(self, compressed: torch.Tensor, anchor: Optional[torch.Tensor], layer_idx: int, global_block_id: int) -> torch.Tensor:
+        scale_bytes_len = self.chunk_tokens * 2
+
+        scale = compressed[:scale_bytes_len].contiguous().view(torch.float16).reshape(self.chunk_tokens)
+        quantized = compressed[scale_bytes_len:].contiguous().view(torch.int8).reshape(self.chunk_tokens,
+                                                                                       self.hidden_dim)
+
+        return get_quantizer_module().dequantize_symmetric_int8_to_half_experimental(
+            quantized, scale, self.chunk_tokens, self.hidden_dim)
+
+"""
+DeepSpeed Symmetric INT4
+"""
+class DSSymInt4Codec(Codec):
+    def __init__(self, hidden_dim: int, chunk_tokens: int, num_layers: int):
+        super().__init__(hidden_dim, chunk_tokens, num_layers)
+        assert hidden_dim % 2 == 0, "hidden_dim must be even for INT4 packing"
+
+    def encode(self, chunk_to_compress: torch.Tensor, layer_idx: int, global_block_id: int) -> EncodedChunk:
+        abs_max = chunk_to_compress.abs().amax(dim=1, keepdim=True)
+        scale = (abs_max / 7.0).clamp(min=1e-5).to(torch.float16)
+        quantized = torch.round(chunk_to_compress / scale).clamp(-8, 7).to(torch.int8)
+
+        half_dim = self.hidden_dim // 2
+        # Packed signed INT4 layout per token:
+        # byte j high nibble = q[j], low nibble = q[j + hidden_dim / 2].
+        q_u = quantized.to(torch.uint8) & 0x0F
+        packed = ((q_u[:, :half_dim] & 0x0F) << 4) | (q_u[:, half_dim:] & 0x0F)
+
+        scale_bytes = scale.contiguous().view(torch.uint8).reshape(-1)
+        packed_bytes = packed.contiguous().view(torch.uint8).reshape(-1)
+
+        payload = torch.cat([scale_bytes, packed_bytes], dim=0)
+        return EncodedChunk(payload=payload, actual_bytes=payload.numel())
+
+    def decode(self, compressed: torch.Tensor, anchor: Optional[torch.Tensor], layer_idx: int, global_block_id: int) -> torch.Tensor:
+        scale_bytes_len = self.chunk_tokens * 2
+        packed_bytes_len = self.chunk_tokens * (self.hidden_dim // 2)
+
+        scale = compressed[:scale_bytes_len].contiguous().view(torch.float16).reshape(self.chunk_tokens)
+        packed = compressed[scale_bytes_len : scale_bytes_len + packed_bytes_len].contiguous().view(
+            torch.uint8).reshape(self.chunk_tokens, self.hidden_dim // 2)
+
+        return get_quantizer_module().dequantize_symmetric_int4_to_half_experimental(
+            packed, scale, self.chunk_tokens, self.hidden_dim)
+
 CODEC_REGISTRY = {
     "fp16": FP16Codec,
     "int8": Int8Codec,
@@ -1150,4 +1792,16 @@ CODEC_REGISTRY = {
     "ds_residual_int8_lz4": DSResidualInt8LZ4Codec,
     "ds_residual_int8_zstd": DSResidualInt8ZstdCodec,
     "ds_residual_int8_xor_zstd": DSResidualInt8XORZstdCodec,
+    "outlier_int2": OutlierInt2Codec,
+    "outlier_int1": OutlierInt1Codec,
+    "sym_int2": SymINT2Codec,
+    "asym_int2": AsymINT2Codec,
+    "sym_int2_outlier": SymINT2OutlierCodec,
+    "asym_int2_outlier": AsymINT2OutlierCodec,
+    "sign": SignCodec,
+    "sign_outlier": SignOutlierCodec,
+    "ds_sym_int8": DSSymInt8Codec,
+    "ds_sym_int4": DSSymInt4Codec,
+    "sym_int2_outlier_last4_int8": SymINT2OutlierLast4Int8Codec,
+    "asym_int2_outlier_last4_fp16": AsymINT2OutlierLast4FP16Codec
 }
