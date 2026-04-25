@@ -7,7 +7,7 @@
 # MODEL_NAME="Llama-2-13b-hf"
 MODEL_NAME="Llama-2-70b-hf"
 OUTLIER_K="${HS_OUTLIER_K:-${OUTLIER_K:-}}"
-NVME_DIR=/home/jt/inference_acrhitecture/third-party/DeepSpeed/deepspeed/runtime/hs_offload/scripts/test/test_codecs_performance/${MODEL_NAME}/tmp/ds_nvme_offload
+NVME_DIR="/home/jt/hs-offload-inference/third-party/DeepSpeed/deepspeed/runtime/hs_offload/scripts/test/test_codecs_performance/${MODEL_NAME}/tmp/ds_nvme_offload"
 
 if [ "$#" -eq 0 ]; then
     CODECS=(
@@ -39,7 +39,8 @@ else
     CODECS=("$@")
 fi
 
-BASE_DIR="/home/jt/inference_acrhitecture/third-party/DeepSpeed/deepspeed/runtime/hs_offload/scripts/test/test_codecs_performance/test_int4_weight/${MODEL_NAME}"
+BASE_DIR="/home/jt/hs-offload-inference/third-party/DeepSpeed/deepspeed/runtime/hs_offload/scripts/test/test_codecs_performance/test_int4_weight/${MODEL_NAME}"
+mkdir -p "${BASE_DIR}" "${NVME_DIR}"
 
 for CODEC_NAME in "${CODECS[@]}"; do
     echo "============================================================"
@@ -70,7 +71,7 @@ for CODEC_NAME in "${CODECS[@]}"; do
     fi
 
     env HS_PROFILE=1 HS_PROFILE_OUTPUT="${PROFILE_OUT}" \
-    PYTHONPATH=/home/jt/inference_acrhitecture/third-party/DeepSpeed:/home/jt/inference_acrhitecture/third-party/transformers/src \
+    PYTHONPATH="/home/jt/hs-offload-inference/third-party/DeepSpeed:/home/jt/hs-offload-inference/third-party/transformers/src:/home/jt/hs-offload-inference/third-party/lm-evaluation-harness" \
     /usr/bin/time -p conda run -n deepspeed_v1 deepspeed \
     --num_gpus 1 --master_port 29614 --no_local_rank --module lm_eval \
     --model hs-offload-hf \

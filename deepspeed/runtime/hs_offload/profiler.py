@@ -145,6 +145,28 @@ def nvtx_range(name: str):
         if pushed:
             torch.cuda.nvtx.range_pop()
 
+def nvtx_push(name: str) -> bool:
+    if not nvtx_enabled():
+        return False
+    if not torch.cuda.is_available():
+        return False
+    try:
+        torch.cuda.nvtx.range_push(str(name))
+        return True
+    except Exception:
+        return False
+
+
+def nvtx_pop(pushed: bool = True) -> None:
+    if not pushed:
+        return
+    if not torch.cuda.is_available():
+        return
+    try:
+        torch.cuda.nvtx.range_pop()
+    except Exception:
+        pass
+
 
 def add_duration(name: str, seconds: float) -> None:
     _PROFILER.add_duration(name, seconds)

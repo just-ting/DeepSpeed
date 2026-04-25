@@ -2,10 +2,10 @@
 
 MODEL_NAME="Llama-2-7b-hf"
 
-export PYTHONPATH=/home/jt/inference_acrhitecture/third-party/DeepSpeed:/home/jt/inference_acrhitecture/third-party/transformers/src:/home/jt/inference_acrhitecture/third-party/lm-evaluation-harness
-export MODEL=/home/share/models/${MODEL_NAME}
-export OUT=/home/jt/inference_acrhitecture/third-party/DeepSpeed/deepspeed/runtime/hs_offload/scripts/test/test_hs_weight_trace/${MODEL_NAME}
-export NVME_DIR=/home/jt/inference_acrhitecture/third-party/DeepSpeed/deepspeed/runtime/hs_offload/scripts/test/test_hs_weight_trace/${MODEL_NAME}/tmp/ds_nvme_offload
+export PYTHONPATH="/home/jt/hs-offload-inference/third-party/DeepSpeed:/home/jt/hs-offload-inference/third-party/transformers/src:/home/jt/hs-offload-inference/third-party/lm-evaluation-harness"
+export MODEL="/home/share/models/${MODEL_NAME}"
+export OUT="/home/jt/hs-offload-inference/third-party/DeepSpeed/deepspeed/runtime/hs_offload/scripts/test/test_hs_weight_trace/${MODEL_NAME}"
+export NVME_DIR="/home/jt/hs-offload-inference/third-party/DeepSpeed/deepspeed/runtime/hs_offload/scripts/test/test_hs_weight_trace/${MODEL_NAME}/tmp/ds_nvme_offload"
 
 mkdir -p "$OUT" "$NVME_DIR"
 LOG_FILE="$OUT/run_weight_trace_$(date +%Y%m%d_%H%M%S).log"

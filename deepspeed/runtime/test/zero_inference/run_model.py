@@ -7,25 +7,122 @@ https://github.com/FMInference/FlexGen/blob/main/benchmark/hf_ds/hf_opt.py
 
 import argparse
 import gc
-import multiprocessing as mp
+import json
 import os
+from pathlib import Path
 
 import torch
 import deepspeed
 from deepspeed.accelerator import get_accelerator
 import deepspeed.comm as dist
 from accelerate import init_empty_weights
-from timer import timers
 from transformers import (AutoConfig, AutoTokenizer, AutoModelForCausalLM, 
                           BloomForCausalLM, OPTForCausalLM, LlamaForCausalLM,
                         )
+from transformers.generation.logits_process import LogitsProcessorList
 from transformers.deepspeed import HfDeepSpeedConfig
-from deepspeed.runtime.test.zero_inference.utils import (GB, add_model_hooks, cache_bytes,
-                   get_filename, get_quant_config, hidden_bytes, meta_to_cpu,
-                   model_bytes, write_benchmark_log)
-from packaging import version
+from deepspeed.runtime.test.zero_inference.timer import timers
+from deepspeed.runtime.test.zero_inference.prompt_smoke import (
+    ForceBatchEosAfterStep,
+    build_smoke_prompts,
+    validate_smoke_prompt_lengths,
+)
+from deepspeed.runtime.test.zero_inference.utils import (
+    GB,
+    add_model_hooks,
+    cache_bytes,
+    get_filename,
+    get_quant_config,
+    hidden_bytes,
+    meta_to_cpu,
+    model_bytes,
+    write_benchmark_log,
+)
 
-assert version.parse(deepspeed.__version__) >= version.parse("0.10.3"), "ZeRO-Inference with weight quantization and kv cache offloading is available only in DeepSpeed 0.10.3+, please upgrade DeepSpeed"
+
+def maybe_mkdir(path_str):
+    if not path_str:
+        return None
+    path = Path(path_str).expanduser().resolve()
+    path.mkdir(parents=True, exist_ok=True)
+    return path
+
+
+def write_json(path_str, payload):
+    path = Path(path_str)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(payload, indent=2, sort_keys=True), encoding="utf-8")
+
+
+def write_text(path_str, content):
+    path = Path(path_str)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(content, encoding="utf-8")
+
+
+def maybe_float(value):
+    if value is None:
+        return None
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def mean_or_none(values):
+    if not values:
+        return None
+    return float(sum(values) / len(values))
+
+
+def build_generated_text_report(full_texts, generated_texts, effective_prompt_lens):
+    lines = []
+    for idx, (full_text, generated_text, prompt_len) in enumerate(
+        zip(full_texts, generated_texts, effective_prompt_lens)
+    ):
+        lines.extend(
+            [
+                f"[sample {idx}]",
+                f"effective_prompt_len={int(prompt_len)}",
+                "full_text:",
+                full_text,
+                "generated_text:",
+                generated_text,
+                "",
+            ]
+        )
+    return "\n".join(lines).rstrip() + "\n"
+
+
+def base_profile_payload():
+    payload = {"sections": {}, "counters": {}, "values": {}}
+    from deepspeed.runtime.hs_offload import profiler as hs_profiler
+
+    if hs_profiler.enabled():
+        payload = hs_profiler.get_profiler().summary()
+    payload.setdefault("sections", {})
+    payload.setdefault("counters", {})
+    payload.setdefault("values", {})
+    return payload
+
+
+def get_runtime_profile_summary(runtime):
+    if runtime is None:
+        return None
+    return runtime.profiler_summary()
+
+
+def get_runtime_backend_policy(runtime):
+    if runtime is None:
+        return None
+    return runtime.decode_backend_policy()
+
+
+def get_nvme_swapper(model):
+    from deepspeed.inference.quantization.utils import get_AsyncPartitionedParameterSwapper
+
+    return get_AsyncPartitionedParameterSwapper(model)
+
 
 def get_tokenizer(model_name, config):
     if config.model_type == "opt":
@@ -37,6 +134,9 @@ def get_tokenizer(model_name, config):
         )
     else:
         tokenizer = AutoTokenizer.from_pretrained(model_name)
+        # Decoder-only generation expects left padding so HF can derive the
+        # correct per-sample position_ids / attention_mask semantics.
+        tokenizer.padding_side = "left"
 
     tokenizer.pad_token = tokenizer.eos_token
 
@@ -66,12 +166,13 @@ def get_ds_model(
     dummy_weights,
     bits,
     group_size,
+    batch_size,
+    pin_memory,
+    use_gds,
 ):
-
     config = get_model_config(model_name)
     hidden_size = config.hidden_size
     deepspeed.init_distributed("nccl")
-    pin_memory = bool(args.pin_memory)
 
     if getattr(config, 'torch_dtype', None) is None:
         dtype = torch.float16
@@ -92,11 +193,14 @@ def get_ds_model(
             "stage3_max_live_parameters": 2 * hidden_size * hidden_size,
         },
         "steps_per_print": 2000,
-        "train_batch_size": args.batch_size,
+        "train_batch_size": batch_size,
         "wall_clock_breakdown": False,
     }
 
-    if bits == 4:
+    if bits not in (4, 8, 16):
+        raise ValueError(f"Unsupported quant_bits={bits}; expected one of 4, 8, or 16.")
+
+    if bits != 16:
         quant_config = get_quant_config(config, bits=bits, group_size=group_size)
         ds_config.update(quant_config)
     if cpu_offload:
@@ -106,8 +210,8 @@ def get_ds_model(
 
     if disk_offload:
         if config.model_type == 'bloom':
-            buffer_count = 3 if args.use_gds else 5
-            buffer_size = 8*GB if args.use_gds else 9*GB
+            buffer_count = 3 if use_gds else 5
+            buffer_size = 8*GB if use_gds else 9*GB
 
         elif config.model_type == 'mixtral':
             buffer_count = 10
@@ -127,7 +231,7 @@ def get_ds_model(
             "block_size": 1048576*16,
             "queue_depth": 64,
             "thread_count": 8,
-            "use_gds": args.use_gds,
+            "use_gds": use_gds,
             "single_submit": False,
             "overlap_events": True,
         }
@@ -161,7 +265,6 @@ def get_ds_model(
 
     model = model.eval()
 
-
     ds_engine = deepspeed.initialize(model=model, config_params=ds_config)[0]
     ds_engine.module.eval()
     model = ds_engine.module
@@ -188,14 +291,30 @@ def run_generation(
     quant_group_size,
     pin_kv_cache,
     async_kv_offload,
+    pin_memory,
+    use_gds,
     loops,
     hs_offload=False, 
-    hs_max_gen_len=1024,
+    hs_max_gen_len=None,
+    hs_outlier_k=None,
+    hs_codec_name="fp16",
+    prompt_mode="default",
+    local_rank=None,
+    artifacts_dir=None,
+    task_name="run_model",
+    method_name=None,
+    codec_name=None,
+    git_commit=None,
+    case_key=None,
+    decode_trace_steps=0,
+    decode_trace_dir=None,
+    profile_last_decode_steps=0,
 ):
     # Load tokenizer
     config = get_model_config(model_name)    
-
     tokenizer = get_tokenizer(model_name, config)
+    artifact_root = maybe_mkdir(artifacts_dir)
+    decode_trace_root = maybe_mkdir(decode_trace_dir) if decode_trace_dir else None
 
     if dummy:
         filename = os.path.join(
@@ -221,7 +340,7 @@ def run_generation(
     else:
         dummy_weights = None
 
-    print("load model")
+    print("load model", flush=True)
     with torch.no_grad():
         ds_engine, model = get_ds_model(
             model_name,
@@ -231,19 +350,27 @@ def run_generation(
             dummy_weights,
             quant_bits,
             quant_group_size,
+            batch_size,
+            bool(pin_memory),
+            bool(use_gds),
         )
+    nvme_swapper = get_nvme_swapper(model)
     
     # ====================================================
     # 新增：初始化 HS Offload
     # ====================================================
+    effective_hs_max_gen_len = hs_max_gen_len
+    if hs_offload and effective_hs_max_gen_len is None:
+        effective_hs_max_gen_len = int(prompt_len + gen_len)
+
     if hs_offload:
-        print("[HSOffload] Initializing Hidden-State Offload Runtime...")
         from deepspeed.runtime.hs_offload.config import HSOffloadConfig
         hs_config = HSOffloadConfig(
             enabled=True, 
-            max_gen_len=hs_max_gen_len,
+            max_gen_len=int(effective_hs_max_gen_len),
             device="cpu",
-            codec_name="fp16",
+            outlier_k=hs_outlier_k,
+            codec_name=hs_codec_name,
             # codec_name="int8",
             # codec_name="int4",
             # codec_name="residual_int8",
@@ -260,59 +387,126 @@ def run_generation(
             # codec_name="ds_residual_int8_lz4",
             # codec_name="ds_residual_int8_zstd",
             # codec_name="ds_residual_int8_xor_zstd",
+            # codec_name="outlier_int2",
+            # codec_name="outlier_int1",
+            # codec_name="ds_sym_int8",
+            # codec_name="ds_sym_int4",
+            # codec_name="sym_int2",
+            # codec_name="asym_int2",
+            # codec_name="sym_int2_outlier",
+            # codec_name="asym_int2_outlier",
+            # codec_name="sign",
+            # codec_name="sign_outlier",
+            # codec_name="sym_int2_outlier_last4_int8",
+            # codec_name="asym_int2_outlier_last4_fp16",
         )
         ds_engine.set_hidden_state_offload(enabled=True, config=hs_config)
+        runtime = ds_engine.hs_runtime
+    else:
+        runtime = getattr(ds_engine, "hs_runtime", None)
 
     # Run generation
-    execute_gen_len = gen_len
-    prompts = ["Paris is the capital city of"] * (batch_size // dist.get_world_size())
+    local_batch_size = batch_size // dist.get_world_size()
+    prompts, force_after_steps = build_smoke_prompts(prompt_mode, local_batch_size)
 
     def _batch_encode(prompts):
-        input_tokens = tokenizer.batch_encode_plus(prompts, return_tensors="pt", padding="max_length", max_length=prompt_len)
+        if prompt_mode == "default":
+            input_tokens = tokenizer.batch_encode_plus(
+                prompts,
+                return_tensors="pt",
+                padding="max_length",
+                max_length=prompt_len,
+                truncation=True,
+            )
+        else:
+            input_tokens = tokenizer.batch_encode_plus(
+                prompts,
+                return_tensors="pt",
+                padding=True,
+                max_length=prompt_len,
+                truncation=True,
+            )
         for t in input_tokens:
             if torch.is_tensor(input_tokens[t]):
                 input_tokens[t] = input_tokens[t].to(torch.cuda.current_device())
         return input_tokens
 
     input_tokens = _batch_encode(prompts)
+    effective_prompt_lens = input_tokens.attention_mask.sum(dim=-1).to(dtype=torch.long)
+    validate_smoke_prompt_lengths(prompt_mode, effective_prompt_lens)
+    padded_prompt_len = int(input_tokens.input_ids.shape[1])
 
     if kv_offload:
         model.set_kv_cache_offload(True, gen_len, pin_kv_cache, async_kv_offload)
 
     # print(model, model.config)
 
-
     add_model_hooks(model)
 
     def set_model_stage(model, stage):
         model.stage = stage
 
-    # Run
-    print(f"benchmark, prompt_len = {prompt_len}, execute_gen_len = {execute_gen_len}, input_ids.shape = {input_tokens.input_ids.shape}")
+    rank = dist.get_rank() if dist.is_initialized() else 0
+    is_rank0 = rank == 0
 
-    generate_kwargs = dict(max_new_tokens=execute_gen_len, do_sample=False)
+    profile_last_decode_steps = int(profile_last_decode_steps)
+    if profile_last_decode_steps < 0:
+        raise ValueError(f"profile_last_decode_steps must be non-negative, got {profile_last_decode_steps}")
+    if profile_last_decode_steps > gen_len:
+        raise ValueError(
+            f"profile_last_decode_steps={profile_last_decode_steps} exceeds gen_len={gen_len}"
+        )
+    model._profile_last_decode_steps = profile_last_decode_steps
+
+    decode_trace_recorder = None
+    if hs_offload and int(decode_trace_steps) > 0 and runtime is not None:
+        from deepspeed.runtime.hs_offload.testing.trace_capture import DecodeTraceRecorder
+
+        decode_trace_recorder = DecodeTraceRecorder(max_decode_steps=int(decode_trace_steps))
+        runtime.set_decode_observer(decode_trace_recorder)
+
+    def build_generate_kwargs():
+        generate_kwargs = dict(max_new_tokens=gen_len, do_sample=False, num_beams=1, use_cache=True)
+        if prompt_mode == "early_eos":
+            generate_kwargs["logits_processor"] = LogitsProcessorList(
+                [ForceBatchEosAfterStep(tokenizer.eos_token_id, force_after_steps)]
+            )
+        return generate_kwargs
+
+    def run_generate_once(return_dict_in_generate=False, output_scores=False):
+        set_model_stage(model, "prefill")
+        with torch.no_grad():
+            return model.generate(
+                **input_tokens,
+                **build_generate_kwargs(),
+                return_dict_in_generate=return_dict_in_generate,
+                output_scores=output_scores,
+            )
+
+    # Run
+    print(f"benchmark, prompt_len = {padded_prompt_len}, execute_gen_len = {gen_len}, input_ids.shape = {input_tokens.input_ids.shape}", flush=True)
+
     prefill_timings = []
+    per_loop_token_latency_ms = []
     timer = timers("generate-forward")
+    if torch.cuda.is_available():
+        torch.cuda.reset_peak_memory_stats(torch.cuda.current_device())
     for _ in range(loops):
         timer.start(sync_func=get_accelerator().synchronize)
-        with torch.no_grad():
-            set_model_stage(model, "prefill")
-            if hs_offload:
-                if _ == 0:
-                    print("[run_model] Using Custom HS Offload Greedy Generation...")
-                output_ids = ds_engine.hs_generate(
-                    input_ids=input_tokens["input_ids"],
-                    attention_mask=input_tokens.get("attention_mask", None),
-                    max_new_tokens=execute_gen_len,
-                    do_sample=False, # Switch Greedy / Sample
-                )
-            else:
-                output_ids = model.generate(**input_tokens, **generate_kwargs)
-            prefill_timings.append(model.__duration__)
+        if hs_offload:
+            runtime = ds_engine.hs_runtime
+            runtime._default_triton_decode_enabled = True
+            runtime.triton_decode_enabled = True
+            runtime.allow_batched_triton_decode = False
+        output_ids = run_generate_once()
+        prefill_timings.append(model.__duration__)
+        per_loop_token_latency_ms.append(list(getattr(model, "_last_token_latency_ms", [])))
         timer.stop(sync_func=get_accelerator().synchronize)
     costs = timers("generate-forward").costs
 
-    if args.local_rank != 0:
+    if not is_rank0:
+        if runtime is not None and decode_trace_recorder is not None:
+            runtime.clear_decode_observer()
         return
 
     def remove_model_hooks(module):
@@ -333,36 +527,46 @@ def run_generation(
     total_latency = costs[-1]
     prefill_latency = prefill_timings[-1]
     remove_model_hooks(model)
+    token_latency_ms = per_loop_token_latency_ms[-1] if per_loop_token_latency_ms else []
+    ttft_ms = maybe_float(token_latency_ms[0]) if token_latency_ms else None
+    tpot_ms = mean_or_none(token_latency_ms[1:]) if len(token_latency_ms) > 1 else None
 
-    prefill_throughput = batch_size * prompt_len / prefill_latency
+    actual_generated_len = max(int(output_ids.shape[1]) - padded_prompt_len, 0)
+    prefill_throughput = batch_size * padded_prompt_len / prefill_latency
     decode_latency = total_latency - prefill_latency
-    decode_throughput = batch_size * (gen_len - 1) / max(decode_latency, 1e-10)
-    num_generated_tokens = batch_size * gen_len
+    decode_generated_tokens = max(actual_generated_len - 1, 0)
+    decode_throughput = batch_size * decode_generated_tokens / max(decode_latency, 1e-10)
+    num_generated_tokens = batch_size * actual_generated_len
     total_throughput = num_generated_tokens / total_latency
     gpu_peak_mem = get_accelerator().max_memory_allocated(torch.device("cuda"))
     out_str = ""
+    effective_prompt_lens_list = [int(x) for x in effective_prompt_lens.detach().cpu().tolist()]
+    prompt_token_ids = input_tokens.input_ids.detach().cpu().tolist()
+    sequence_token_ids = output_ids.detach().cpu().tolist()
+    generated_token_ids = output_ids[:, padded_prompt_len:].detach().cpu().tolist()
+    full_texts = tokenizer.batch_decode(output_ids, skip_special_tokens=True)
+    generated_texts = tokenizer.batch_decode(output_ids[:, padded_prompt_len:], skip_special_tokens=True)
 
     if verbose >= 2:
-        outputs = tokenizer.batch_decode(output_ids, skip_special_tokens=True)
         show_str = "Outputs:\n" + 70 * "-" + "\n"
-        for i in [0, (len(outputs) - 1) // 2, len(outputs) - 1]:
-            show_str += f"{i}: {outputs[i]}\n"
+        for i in [0, (len(full_texts) - 1) // 2, len(full_texts) - 1]:
+            show_str += f"{i}: {full_texts[i]}\n"
             show_str += 70 * "-" + "\n"
         print(show_str)
 
         # Check lengths
         input_lens = [len(x) for x in input_tokens.input_ids]
         output_lens = [len(x) for x in output_ids]
-        assert all(x == prompt_len for x in input_lens)
-        assert all(x == prompt_len + execute_gen_len for x in output_lens)
+        assert all(x == padded_prompt_len for x in input_lens)
+        assert all(padded_prompt_len <= x <= padded_prompt_len + gen_len for x in output_lens)
 
     if output_file == "auto":
         filename = (
             get_filename(
                 model_name,
                 batch_size,
-                prompt_len,
-                gen_len,
+                padded_prompt_len,
+                actual_generated_len,
                 cpu_offload,
                 disk_offload,
                 num_nodes,
@@ -382,11 +586,11 @@ def run_generation(
         # Record allocated hidden state memory usage in GPU
         if hasattr(staging, 'slots'):
             for slot in staging.slots:
-                hidden_size += slot.numel() * slot.element_size()
+                hidden_size += slot.buffer.numel() * slot.buffer.element_size()
 
     else:
-        cache_size = cache_bytes(config, batch_size, prompt_len + gen_len)
-        hidden_size = hidden_bytes(config, batch_size, prompt_len + gen_len)
+        cache_size = cache_bytes(config, batch_size, padded_prompt_len + actual_generated_len)
+        hidden_size = hidden_bytes(config, batch_size, padded_prompt_len + actual_generated_len)
     log_str = write_benchmark_log(
         filename,
         model_bytes(config),
@@ -421,7 +625,9 @@ def run_generation(
             if active_block_gpu is not None:
                 gpu_active_bytes += active_block_gpu.numel() * active_block_gpu.element_size()
 
-        theoretical_hidden_bytes = hidden_bytes(config, batch_size, prompt_len + gen_len) * config.num_hidden_layers
+        theoretical_hidden_bytes = hidden_bytes(
+            config, batch_size, padded_prompt_len + actual_generated_len
+        ) * config.num_hidden_layers
         actual_total_bytes = cpu_encoded_bytes + gpu_active_bytes
         compression_ratio = theoretical_hidden_bytes / max(actual_total_bytes, 1)
 
@@ -437,6 +643,169 @@ def run_generation(
         print(f"Total Hidden Store Size : {total_mb:.2f} MB")
         print(f"Compression Ratio: {compression_ratio:.2f}x")
         print("----------------------------------------------------------------------")
+
+    profile_values = base_profile_payload()
+    profile_runtime_summary = get_runtime_profile_summary(runtime)
+    profile_backend_policy = get_runtime_backend_policy(runtime)
+    profile_payload = profile_values
+    profile_payload["values"].update(
+        {
+            "adapter.pretrained": model_name,
+            "adapter.hs_codec_name": hs_codec_name,
+            "adapter.hs_outlier_k": hs_outlier_k,
+            "adapter.quant_bits": int(quant_bits),
+            "adapter.quant_group_size": int(quant_group_size),
+            "adapter.kv_offload": bool(kv_offload),
+            "adapter.pin_kv_cache": bool(pin_kv_cache),
+            "adapter.async_kv_offload": bool(async_kv_offload),
+            "run_model": {
+                "task": task_name,
+                "method": method_name or ("hs" if hs_offload else "kv"),
+                "model": model_name,
+                "codec": codec_name or (hs_codec_name if hs_offload else "none"),
+                "git_commit": git_commit,
+                "case_key": case_key,
+                "prompt_mode": prompt_mode,
+                "batch_size": int(batch_size),
+                "prompt_len": int(prompt_len),
+                "ctx_len": int(prompt_len),
+                "padded_prompt_len": int(padded_prompt_len),
+                "effective_prompt_lens": effective_prompt_lens_list,
+                "gen_len": int(gen_len),
+                "actual_generated_len": int(actual_generated_len),
+                "generated_tokens": int(num_generated_tokens),
+                "success": True,
+                "cpu_offload": bool(cpu_offload),
+                "disk_offload": bool(disk_offload),
+                "offload_dir": offload_dir,
+                "loops": int(loops),
+                "profile_last_decode_steps": int(profile_last_decode_steps),
+            },
+        }
+    )
+    if hs_offload:
+        profile_payload["values"]["hs_config"] = {
+            "enabled": True,
+            "max_gen_len": int(effective_hs_max_gen_len),
+            "device": "cpu",
+            "codec_name": hs_codec_name,
+            "outlier_k": hs_outlier_k,
+        }
+    if profile_runtime_summary is not None:
+        profile_payload["values"]["hs_runtime"] = profile_runtime_summary
+    if profile_backend_policy is not None:
+        profile_payload["values"]["hs_runtime.decode_backend_policy"] = profile_backend_policy
+
+    metrics_payload = {
+        "success": True,
+        "task": task_name,
+        "method": method_name or ("hs" if hs_offload else "kv"),
+        "model": model_name,
+        "codec": codec_name or (hs_codec_name if hs_offload else "none"),
+        "git_commit": git_commit,
+        "case_key": case_key,
+        "prompt_mode": prompt_mode,
+        "batch_size": int(batch_size),
+        "ctx_len": int(prompt_len),
+        "prompt_len": int(prompt_len),
+        "padded_prompt_len": int(padded_prompt_len),
+        "effective_prompt_lens": effective_prompt_lens_list,
+        "gen_len": int(gen_len),
+        "actual_generated_len": int(actual_generated_len),
+        "generated_tokens": int(num_generated_tokens),
+        "loops": int(loops),
+        "profile_last_decode_steps": int(profile_last_decode_steps),
+        "e2e_latency_ms": float(total_latency * 1000.0),
+        "prefill_latency_ms": float(prefill_latency * 1000.0),
+        "decode_latency_ms": float(decode_latency * 1000.0),
+        "ttft_ms": ttft_ms,
+        "tpot_ms": tpot_ms,
+        "token_latency_ms": token_latency_ms,
+        "token_latency_ms_per_loop": per_loop_token_latency_ms,
+        "tokens_per_s": float(total_throughput),
+        "prefill_tokens_per_s": float(prefill_throughput),
+        "decode_tokens_per_s": float(decode_throughput),
+        "gpu_peak_mem_mb": float(gpu_peak_mem / (1024.0 * 1024.0)),
+        "cpu_offload": bool(cpu_offload),
+        "disk_offload": bool(disk_offload),
+        "kv_offload": bool(kv_offload),
+        "hs_offload": bool(hs_offload),
+        "pin_kv_cache": bool(pin_kv_cache),
+        "async_kv_offload": bool(async_kv_offload),
+        "quant_bits": int(quant_bits),
+        "quant_group_size": int(quant_group_size),
+    }
+    if profile_runtime_summary is not None:
+        metrics_payload["hs_runtime"] = profile_runtime_summary
+    if profile_backend_policy is not None:
+        metrics_payload["hs_decode_backend_policy"] = profile_backend_policy
+    if nvme_swapper is not None:
+        metrics_payload["nvme_read_bytes"] = float(getattr(nvme_swapper, "nvme_read_bytes", 0.0))
+        metrics_payload["nvme_read_aligned_bytes"] = float(getattr(nvme_swapper, "nvme_read_aligned_bytes", 0.0))
+    profile_payload["values"]["run_model_metrics"] = metrics_payload
+    if nvme_swapper is not None:
+        profile_payload["values"]["zero_weight_offload"] = {
+            "nvme_read_bytes": float(getattr(nvme_swapper, "nvme_read_bytes", 0.0)),
+            "nvme_read_aligned_bytes": float(getattr(nvme_swapper, "nvme_read_aligned_bytes", 0.0)),
+        }
+
+    if artifact_root is not None:
+        generated_text_path = artifact_root / "generated_text.txt"
+        generated_token_ids_path = artifact_root / "generated_token_ids.json"
+        metrics_path = artifact_root / "metrics.json"
+        profile_filename = "hs_profile.json" if hs_offload else "profile.json"
+        profile_path = artifact_root / profile_filename
+
+        write_text(
+            generated_text_path,
+            build_generated_text_report(full_texts, generated_texts, effective_prompt_lens_list),
+        )
+        write_json(
+            generated_token_ids_path,
+            {
+                "task": task_name,
+                "method": method_name or ("hs" if hs_offload else "kv"),
+                "model": model_name,
+                "codec": codec_name or (hs_codec_name if hs_offload else "none"),
+                "prompt_mode": prompt_mode,
+                "padded_prompt_len": int(padded_prompt_len),
+                "effective_prompt_lens": effective_prompt_lens_list,
+                "prompt_token_ids": prompt_token_ids,
+                "sequence_token_ids": sequence_token_ids,
+                "generated_token_ids": generated_token_ids,
+            },
+        )
+        write_json(metrics_path, metrics_payload)
+        write_json(profile_path, profile_payload)
+
+        if decode_trace_recorder is not None:
+            trace_root = decode_trace_root or (artifact_root / "decode_trace")
+            maybe_mkdir(trace_root)
+            trace_path = Path(trace_root) / "decode_trace.pt"
+            backend_stats_path = Path(trace_root) / "backend_stats.json"
+            trace_metadata_path = Path(trace_root) / "metadata.json"
+            trace_snapshot = decode_trace_recorder.snapshot()
+            torch.save(trace_snapshot, trace_path)
+            write_json(
+                backend_stats_path,
+                {
+                    "decode_backend_policy": profile_backend_policy,
+                    "decode_backend_stats": runtime.decode_backend_stats() if runtime is not None else {},
+                },
+            )
+            write_json(
+                trace_metadata_path,
+                {
+                    "max_decode_steps": int(decode_trace_steps),
+                    "captured_entries": len(trace_snapshot),
+                    "keys": [f"past{key[0]}_layer{key[1]}" for key in sorted(trace_snapshot.keys())],
+                },
+            )
+            metrics_payload["decode_trace_dir"] = str(trace_root)
+            write_json(metrics_path, metrics_payload)
+
+    if runtime is not None and decode_trace_recorder is not None:
+        runtime.clear_decode_observer()
 
 
 if __name__ == "__main__":
@@ -455,17 +824,53 @@ if __name__ == "__main__":
     parser.add_argument("--kv-offload", action="store_true", help="Use kv cache cpu offloading.")
     parser.add_argument("--log-file", type=str, default="auto", help="log file name")
     parser.add_argument("--verbose", type=int, default=2, help="verbose level")
-    parser.add_argument("--quant_bits", type=int, default=16, help="model weight quantization bits; either 4 or 8")
+    parser.add_argument("--quant_bits", type=int, default=16, help="model weight quantization bits; one of 4, 8, or 16")
     parser.add_argument("--quant_group_size", type=int, default=64, help="model weight quantization group size")
     parser.add_argument("--pin_kv_cache", action="store_true", help="Allocate kv cache in pinned memory for offloading.")
     parser.add_argument("--async_kv_offload", action="store_true", help="Using non_blocking copy for kv cache offloading.")
     parser.add_argument("--use_gds", action="store_true", help="Use NVIDIA GPU DirectStorage to transfer between NVMe and GPU.")
     parser.add_argument("--hs-offload", action="store_true", help="Enable hidden-state offload prototype.")
-    parser.add_argument("--hs-max-gen-len", type=int, default=1024, help="Max generation length for HS offload.")
+    parser.add_argument(
+        "--hs-max-gen-len",
+        type=int,
+        default=None,
+        help="Max staged past-hidden sequence length for HS offload. "
+             "Default = prompt_len + gen_len."
+    )
+    parser.add_argument(
+        "--hs-outlier-k",
+        type=int,
+        default=None,
+        help="Override HS offload codec outlier_k when the selected codec supports outliers.",
+    )
+    parser.add_argument(
+        "--hs-codec-name",
+        type=str,
+        default="fp16",
+        help="Hidden-state codec name for HS offload. Default keeps the stable correctness path.",
+    )
+    parser.add_argument(
+        "--prompt-mode",
+        type=str,
+        default="default",
+        choices=["default", "mixed_length", "early_eos"],
+        help="Prompt harness mode. Use mixed_length / early_eos to exercise left-padded batch behavior.",
+    )
+    parser.add_argument("--artifacts-dir", type=str, default=None, help="Directory for structured output artifacts.")
+    parser.add_argument("--task-name", type=str, default="run_model", help="Logical task label for metrics/profile output.")
+    parser.add_argument("--method-name", type=str, default=None, help="Method label such as kv or hs.")
+    parser.add_argument("--codec-name", type=str, default=None, help="Codec label written to structured output.")
+    parser.add_argument("--git-commit", type=str, default=None, help="Composite git commit string captured by the wrapper.")
+    parser.add_argument("--case-key", type=str, default=None, help="Compact case identifier written to structured output.")
+    parser.add_argument("--decode-trace-steps", type=int, default=0, help="Capture this many HS decode steps into a structured trace bundle.")
+    parser.add_argument("--decode-trace-dir", type=str, default=None, help="Directory for decode trace artifacts.")
+    parser.add_argument("--profile-last-decode-steps", type=int, default=0, help="If > 0, enable cudaProfilerApi capture only for the last N decode steps.")
     args = parser.parse_args()
 
     if args.hs_offload and args.kv_offload:
         raise ValueError("--hs-offload and standard --kv-offload cannot be enabled at the same time.")
+    if args.prompt_mode != "default" and args.batch_size < 2:
+        raise ValueError(f"--prompt-mode {args.prompt_mode} requires --batch-size >= 2.")
     
     deepspeed.init_distributed()    
     num_gpus_per_node = get_accelerator().device_count()
@@ -489,7 +894,22 @@ if __name__ == "__main__":
         args.quant_group_size,
         args.pin_kv_cache,
         args.async_kv_offload,
+        args.pin_memory,
+        args.use_gds,
         args.loops,
         args.hs_offload,
-        args.hs_max_gen_len
+        args.hs_max_gen_len,
+        args.hs_outlier_k,
+        args.hs_codec_name,
+        args.prompt_mode,
+        args.local_rank,
+        args.artifacts_dir,
+        args.task_name,
+        args.method_name,
+        args.codec_name,
+        args.git_commit,
+        args.case_key,
+        args.decode_trace_steps,
+        args.decode_trace_dir,
+        args.profile_last_decode_steps,
     )

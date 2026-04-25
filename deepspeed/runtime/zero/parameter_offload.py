@@ -15,9 +15,12 @@ from deepspeed.runtime.zero.partition_parameters import *
 from deepspeed.runtime.zero.partitioned_param_coordinator import PartitionedParameterCoordinator, InflightParamRegistry, iter_params
 from deepspeed.accelerator import get_accelerator
 from deepspeed import utils
+from deepspeed.runtime.hs_offload.profiler import nvtx_push as _hs_nvtx_push
+from deepspeed.runtime.hs_offload.profiler import nvtx_pop as _hs_nvtx_pop
 
 FWD_MODULE_STACK = list()
 
+_PROFILE_BODY_TYPES = {"LlamaMLP", "Linear"}
 
 #for each tensor in outputs run the forward_function and register backward_function as hook
 def _apply_forward_and_backward_to_tensors_only(module, forward_function, backward_function, outputs):
@@ -302,8 +305,19 @@ class DeepSpeedZeRoOffload(object):
         def _pre_forward_module_hook(module, *args):
             self.pre_sub_module_forward_function(module)
 
+            # after weight fetch/wait, immediately before module.forward body
+            module_type = type(module).__name__
+            if module_type in _PROFILE_BODY_TYPES:
+                name = f"DS_MODULE_FORWARD_BODY_M{getattr(module, 'ds_id', 'na')}_{module_type}"
+                module._ds_forward_body_nvtx_pushed = _hs_nvtx_push(name)
+            else:
+                module._ds_forward_body_nvtx_pushed = False
+
         @instrument_w_nvtx
         def _post_forward_module_hook(module, input, output):
+            # module.forward body has just returned
+            _hs_nvtx_pop(getattr(module, "_ds_forward_body_nvtx_pushed", False))
+            module._ds_forward_body_nvtx_pushed = False
 
             global FWD_MODULE_STACK
             FWD_MODULE_STACK.pop()
