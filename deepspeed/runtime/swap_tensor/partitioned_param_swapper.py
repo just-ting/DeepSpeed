@@ -8,6 +8,7 @@ Functionality of swapping tensors to/from (NVMe) storage devices.
 
 import os
 import shutil
+from contextlib import contextmanager
 from enum import Enum
 import torch
 from deepspeed import comm as dist
@@ -16,6 +17,27 @@ from deepspeed.ops.op_builder import AsyncIOBuilder
 from deepspeed.ops.op_builder import GDSBuilder
 from .constants import *
 from .utils import swap_in_tensors, swap_out_tensors, MIN_AIO_BYTES, AIO_ALIGNED_BYTES, print_object, SwapBufferPool
+
+_TRUE_VALUES = {"1", "true", "yes", "on"}
+
+
+def _zero_nvtx_enabled() -> bool:
+    return (
+        os.environ.get("DS_ZERO_NVTX", "").strip().lower() in _TRUE_VALUES
+        or os.environ.get("DEEPSPEED_ZERO_NVTX", "").strip().lower() in _TRUE_VALUES
+    )
+
+
+@contextmanager
+def _zero_nvtx_range(name: str):
+    if not _zero_nvtx_enabled():
+        yield
+        return
+    torch.cuda.nvtx.range_push(str(name))
+    try:
+        yield
+    finally:
+        torch.cuda.nvtx.range_pop()
 
 
 def print_rank_0(message, debug=False, force=False):
@@ -57,6 +79,8 @@ class AsyncPartitionedParameterSwapper(object):
 
         self.pending_writes = 0
         self.pending_reads = 0
+        self.nvme_read_bytes = 0
+        self.nvme_read_aligned_bytes = 0
 
         #keep track of async swap in params and buffers
         self.inflight_params = []
@@ -214,22 +238,25 @@ class AsyncPartitionedParameterSwapper(object):
         if self.pending_reads == 0:
             return
 
-        assert self.pending_reads == self.aio_read_handle.wait()
+        pending_reads = int(self.pending_reads)
+        inflight_numel = int(self.inflight_numel)
+        with _zero_nvtx_range(f"W_NVME_SWAP_IN_SYNC_C{pending_reads}_N{inflight_numel}"):
+            assert self.pending_reads == self.aio_read_handle.wait()
 
-        self.pending_reads = 0
+            self.pending_reads = 0
 
-        for param, swap_in_buffer in zip(self.inflight_params, self.inflight_swap_in_buffers):
-            param_id = param.ds_id
-            compute_buffer = swap_in_buffer.narrow(0, 0, self.param_id_to_numel[param_id])
-            param.ds_tensor.data = compute_buffer.data
-            param.ds_tensor.status = PartitionedParamStatus.AVAILABLE
+            for param, swap_in_buffer in zip(self.inflight_params, self.inflight_swap_in_buffers):
+                param_id = param.ds_id
+                compute_buffer = swap_in_buffer.narrow(0, 0, self.param_id_to_numel[param_id])
+                param.ds_tensor.data = compute_buffer.data
+                param.ds_tensor.status = PartitionedParamStatus.AVAILABLE
 
-        self.available_params.update([param.ds_id for param in self.inflight_params])
-        self.available_numel += self.inflight_numel
+            self.available_params.update([param.ds_id for param in self.inflight_params])
+            self.available_numel += self.inflight_numel
 
-        self.inflight_params = []
-        self.inflight_swap_in_buffers = []
-        self.inflight_numel = 0
+            self.inflight_params = []
+            self.inflight_swap_in_buffers = []
+            self.inflight_numel = 0
 
     #Removes the memory assignment and releases the buffers
     #Should only be executed after swapping out the tensors
@@ -281,6 +308,8 @@ class AsyncPartitionedParameterSwapper(object):
         self.inflight_params.extend(params)
         self.inflight_swap_in_buffers.extend(swap_in_buffers)
         self.inflight_numel += inflight_numel
+        self.nvme_read_bytes += int(sum(self.param_id_to_numel[param.ds_id] for param in params) * self.swap_element_size)
+        self.nvme_read_aligned_bytes += int(sum(buffer.numel() for buffer in swap_in_buffers) * self.swap_element_size)
 
         for param in params:
             param.ds_tensor.status = PartitionedParamStatus.INFLIGHT
@@ -315,9 +344,9 @@ class AsyncPartitionedParameterSwapper(object):
         else:
             inflight_numel = sum([t.numel() for t in swap_in_buffers])
 
-        swap_in_tensors(self.aio_read_handle, swap_in_buffers, swap_in_paths)
-
-        self._update_inflight_swap_in(params, swap_in_buffers, inflight_numel)
+        with _zero_nvtx_range(f"W_NVME_SWAP_IN_SUBMIT_C{len(params)}_N{int(inflight_numel)}"):
+            swap_in_tensors(self.aio_read_handle, swap_in_buffers, swap_in_paths)
+            self._update_inflight_swap_in(params, swap_in_buffers, inflight_numel)
 
         if not async_op:
             self.synchronize_reads()

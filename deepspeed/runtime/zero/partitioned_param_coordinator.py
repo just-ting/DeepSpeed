@@ -6,6 +6,8 @@
 from dataclasses import dataclass
 import collections
 from collections import UserDict
+from contextlib import contextmanager, nullcontext
+import os
 import threading
 from typing import Deque, Set
 
@@ -24,6 +26,40 @@ from deepspeed.runtime.compiler import is_compiling
 import logging
 
 ENABLE_PROFILER = False
+_TRUE_VALUES = {"1", "true", "yes", "on"}
+
+
+def _zero_nvtx_enabled() -> bool:
+    return (
+        os.environ.get("DS_ZERO_NVTX", "").strip().lower() in _TRUE_VALUES
+        or os.environ.get("DEEPSPEED_ZERO_NVTX", "").strip().lower() in _TRUE_VALUES
+    )
+
+
+@contextmanager
+def _zero_nvtx_range(name: str):
+    if not _zero_nvtx_enabled():
+        yield
+        return
+    pushed = False
+    try:
+        torch.cuda.nvtx.range_push(str(name))
+        pushed = True
+    except Exception:
+        pushed = False
+    try:
+        yield
+    finally:
+        if pushed:
+            try:
+                torch.cuda.nvtx.range_pop()
+            except Exception:
+                pass
+
+
+def _zero_module_nvtx_name(prefix: str, module: Module, step_id: int, numel: int) -> str:
+    module_id = getattr(module, "ds_id", "na")
+    return f"{prefix}_M{module_id}_{type(module).__name__}_S{int(step_id)}_N{int(numel)}"
 
 
 def debug_rank0(message: str) -> None:
@@ -146,6 +182,50 @@ class PartitionedParameterCoordinator:
         # This is only needed during backward pass; forward pass is single-threaded.
         self.__ongoing_fetch_leaf_module_events = collections.defaultdict(threading.Event)
         self.__leaf_module_lock = threading.Lock()
+        self.__leased_param_owner_counts = collections.defaultdict(collections.Counter)
+        self.__lease_pending_releases = {}
+
+    @contextmanager
+    def lease_parameters(self, owner_module: Module, params) -> None:
+        """Keep selected ZeRO params live until this context exits."""
+        owner_id = getattr(owner_module, "ds_id", None)
+        leased_params = sorted(
+            {param for param in params if hasattr(param, "ds_id")},
+            key=lambda param: param.ds_id,
+        )
+        if owner_id is None or not leased_params:
+            yield
+            return
+
+        for param in leased_params:
+            self.__leased_param_owner_counts[param][owner_id] += 1
+            param.ds_active_sub_modules.add(owner_id)
+        try:
+            yield
+        finally:
+            for param in leased_params:
+                owner_counts = self.__leased_param_owner_counts.get(param)
+                if owner_counts is None:
+                    continue
+                owner_counts[owner_id] -= 1
+                if owner_counts[owner_id] <= 0:
+                    del owner_counts[owner_id]
+                    param.ds_active_sub_modules.discard(owner_id)
+                if not owner_counts:
+                    self.__leased_param_owner_counts.pop(param, None)
+            for param in leased_params:
+                if param in self.__lease_pending_releases and not self.__is_param_leased(param):
+                    free_data = self.__lease_pending_releases.pop(param)
+                    self.__release_param(param, free_data=free_data)
+
+    def __is_param_leased(self, param: Parameter) -> bool:
+        return bool(self.__leased_param_owner_counts.get(param))
+
+    def __mark_param_lease_release_pending(self, param: Parameter, free_data: bool) -> None:
+        if param in self.__lease_pending_releases:
+            self.__lease_pending_releases[param] = self.__lease_pending_releases[param] and free_data
+        else:
+            self.__lease_pending_releases[param] = free_data
 
     """Tracing and Tracking
     TODO. consider performing trace before initializing PartitionedParameterCoordinator
@@ -359,39 +439,53 @@ class PartitionedParameterCoordinator:
             if logger.isEnabledFor(logging.DEBUG):
                 for param in params_to_fetch:
                     debug_rank0(f"-fetch: {param.ds_summary()}")
-            self.__all_gather_params(params_to_fetch, forward)
+            prefix = "W_FETCH_SUBMIT" if forward else "W_BWD_FETCH_SUBMIT"
+            with _zero_nvtx_range(_zero_module_nvtx_name(prefix, current_submodule, self.__step_id, fetch_numel)):
+                self.__all_gather_params(params_to_fetch, forward)
             self.__profiler.stop_event(event_name, fetch_numel)
 
         wait_numel = 0
         wait_event_name = __class__.FORWARD_FETCH_WAIT if forward else __class__.BACKWARD_FETCH_WAIT
-        self.__profiler.start_event(wait_event_name)
-        fast_fetch = self.fast_sharding_for_leaf_module and is_leaf
-        # wait for parameters in the immediately needed submodule to become available
-        for param in params_to_fetch:
-            param.ds_active_sub_modules.add(current_submodule.ds_id)
-            if logger.isEnabledFor(logging.DEBUG):
-                debug_rank0(f"-wait: {param.ds_summary()}")
-            if param in self.__inflight_param_registry:
-                wait_numel += param.partition_numel()
-                with get_accelerator().stream(self.__allgather_stream):
-                    while self.__ongoing_fetch_events and self.__ongoing_fetch_events[0].query():
-                        self.__ongoing_fetch_events.popleft()
-                    if len(self.__ongoing_fetch_events) > self.__max_ongoing_fetch_events:
-                        self.__ongoing_fetch_events.popleft().synchronize()
+        wait_estimated_numel = sum(
+            [p.partition_numel() for p in params_to_fetch if p in self.__inflight_param_registry]
+        )
+        wait_prefix = "W_FETCH_WAIT" if forward else "W_BWD_FETCH_WAIT"
+        wait_context = (
+            _zero_nvtx_range(
+                _zero_module_nvtx_name(wait_prefix, current_submodule, self.__step_id, wait_estimated_numel)
+            )
+            if wait_estimated_numel > 0
+            else nullcontext()
+        )
+        with wait_context:
+            self.__profiler.start_event(wait_event_name)
+            fast_fetch = self.fast_sharding_for_leaf_module and is_leaf
+            # wait for parameters in the immediately needed submodule to become available
+            for param in params_to_fetch:
+                param.ds_active_sub_modules.add(current_submodule.ds_id)
+                if logger.isEnabledFor(logging.DEBUG):
+                    debug_rank0(f"-wait: {param.ds_summary()}")
+                if param in self.__inflight_param_registry:
+                    wait_numel += param.partition_numel()
+                    with get_accelerator().stream(self.__allgather_stream):
+                        while self.__ongoing_fetch_events and self.__ongoing_fetch_events[0].query():
+                            self.__ongoing_fetch_events.popleft()
+                        if len(self.__ongoing_fetch_events) > self.__max_ongoing_fetch_events:
+                            self.__ongoing_fetch_events.popleft().synchronize()
 
-                    self.__inflight_param_registry.pop(param).wait(handle_dependency=not fast_fetch)
+                        self.__inflight_param_registry.pop(param).wait(handle_dependency=not fast_fetch)
 
-                    if not get_accelerator().handles_memory_backpressure() and not fast_fetch:
-                        event = get_accelerator().Event()
-                        event.record()
-                        self.__ongoing_fetch_events.append(event)
+                        if not get_accelerator().handles_memory_backpressure() and not fast_fetch:
+                            event = get_accelerator().Event()
+                            event.record()
+                            self.__ongoing_fetch_events.append(event)
 
-            assert param.ds_status == ZeroParamStatus.AVAILABLE, param.ds_summary()
-        if not get_accelerator().resolves_data_dependency():
-            get_accelerator().current_stream().wait_stream(self.__allgather_stream)
-        if fast_fetch:
-            AllGatherCoalescedHandle.free_buffer()
-        self.__profiler.stop_event(wait_event_name, wait_numel)
+                assert param.ds_status == ZeroParamStatus.AVAILABLE, param.ds_summary()
+            if not get_accelerator().resolves_data_dependency():
+                get_accelerator().current_stream().wait_stream(self.__allgather_stream)
+            if fast_fetch:
+                AllGatherCoalescedHandle.free_buffer()
+            self.__profiler.stop_event(wait_event_name, wait_numel)
 
         # kick off parameter prefetches for upcoming modules
         # don't prefetch if we dont have a completed model trace
@@ -457,7 +551,11 @@ class PartitionedParameterCoordinator:
                     if logger.isEnabledFor(logging.DEBUG):
                         for param in params_to_prefetch:
                             debug_rank0(f"-prefetch: {param.ds_summary()}")
-                    self.__all_gather_params(params_to_prefetch, forward)
+                    prefix = "W_PREFETCH_SUBMIT" if forward else "W_BWD_PREFETCH_SUBMIT"
+                    with _zero_nvtx_range(
+                        _zero_module_nvtx_name(prefix, current_submodule, self.__step_id, numel_prefetching)
+                    ):
+                        self.__all_gather_params(params_to_prefetch, forward)
                     self.__profiler.stop_event(event_name, numel_prefetching)
 
                 if self.__prefetch_nvme:
@@ -482,6 +580,8 @@ class PartitionedParameterCoordinator:
         for param in iter_params(submodule, recurse=z3_leaf_module(submodule)):
             param.ds_active_sub_modules.discard(submodule.ds_id)
             if param.ds_id in params_to_release and not param.is_external_param:
+                if self.__is_param_leased(param):
+                    self.__mark_param_lease_release_pending(param, free_data)
                 self.__release_param(param, free_data)
             if not free_data:
                 if param.ds_id in params_to_release and not param.is_external_param:
@@ -615,6 +715,7 @@ class PartitionedParameterCoordinator:
 
         numel_considered = 0
         swap_in_params = []
+        params_seen = set()
         for param_in_trace in self.__param_queue:
             param = param_in_trace.param
             if param.nvme_swapper is None:
@@ -622,8 +723,11 @@ class PartitionedParameterCoordinator:
             if (numel_considered > 2 * numel_in_flight
                     or len(swap_in_params) >= param.nvme_swapper.available_swap_in_buffers()):
                 break
+            if param in params_seen:
+                continue
             if param.ds_tensor.status == PartitionedParamStatus.NOT_AVAILABLE:
                 swap_in_params.append(param)
+                params_seen.add(param)
             numel_considered += param.ds_numel
 
         if swap_in_params:

@@ -12,6 +12,7 @@ import functools
 import itertools
 from typing import List
 from collections import defaultdict
+from contextlib import contextmanager
 import logging
 import torch
 from torch import Tensor
@@ -40,6 +41,45 @@ from deepspeed.runtime.torch_autocast import sort_dtypes, get_comm_dtype, has_co
 partitioned_param_data_shape = [0]
 zero_init_context = 0
 top_level_context = None
+_TRUE_VALUES = {"1", "true", "yes", "on"}
+
+
+def _zero_nvtx_enabled() -> bool:
+    return (
+        os.environ.get("DS_ZERO_NVTX", "").strip().lower() in _TRUE_VALUES
+        or os.environ.get("DEEPSPEED_ZERO_NVTX", "").strip().lower() in _TRUE_VALUES
+    )
+
+
+@contextmanager
+def _zero_nvtx_range(name: str):
+    if not _zero_nvtx_enabled():
+        yield
+        return
+    pushed = False
+    try:
+        torch.cuda.nvtx.range_push(str(name))
+        pushed = True
+    except Exception:
+        pushed = False
+    try:
+        yield
+    finally:
+        if pushed:
+            try:
+                torch.cuda.nvtx.range_pop()
+            except Exception:
+                pass
+
+
+def _param_nvtx_name(prefix: str, param: Parameter) -> str:
+    return f"{prefix}_P{getattr(param, 'ds_id', 'na')}_N{int(getattr(param, 'ds_numel', param.numel()))}"
+
+
+def _params_nvtx_name(prefix: str, params: Iterable[Parameter]) -> str:
+    params = list(params)
+    numel = sum(int(getattr(param, "ds_numel", param.numel())) for param in params)
+    return f"{prefix}_C{len(params)}_N{numel}"
 
 
 class DeepSpeedTensorOverride(Enum):
@@ -62,11 +102,15 @@ class NoGatherHandle:
             raise RuntimeError(f"expected param {param.ds_summary()} to be available")
 
         if hasattr(param.ds_tensor, "ds_quant_scale"):
-            param.data = Init.quantizer_module.dequantize(param.ds_tensor.data, param.ds_tensor.ds_quant_scale).to(
-                device=get_accelerator().current_device_name(), non_blocking=True).view(param.ds_shape)
+            with _zero_nvtx_range(_param_nvtx_name("W_DEQUANT", param)):
+                dequantized_data = Init.quantizer_module.dequantize(param.ds_tensor.data, param.ds_tensor.ds_quant_scale)
+            with _zero_nvtx_range(_param_nvtx_name("W_NOGATHER_H2D", param)):
+                param.data = dequantized_data.to(
+                    device=get_accelerator().current_device_name(), non_blocking=True).view(param.ds_shape)
         else:
-            param.data = param.ds_tensor.data.to(device=get_accelerator().current_device_name(),
-                                                 non_blocking=True).view(param.ds_shape)
+            with _zero_nvtx_range(_param_nvtx_name("W_NOGATHER_H2D", param)):
+                param.data = param.ds_tensor.data.to(device=get_accelerator().current_device_name(),
+                                                     non_blocking=True).view(param.ds_shape)
         self.__param = param
 
     def wait(self, **kwargs) -> None:
@@ -85,11 +129,16 @@ class NoGatherCoalescedHandle:
             if param.ds_status != ZeroParamStatus.INFLIGHT:
                 raise RuntimeError(f"expected param {param.ds_summary()} to not be available")
             if hasattr(param.ds_tensor, "ds_quant_scale"):
-                param.data = Init.quantizer_module.dequantize(param.ds_tensor.data, param.ds_tensor.ds_quant_scale).to(
-                    device=get_accelerator().current_device_name(), non_blocking=True).view(param.ds_shape)
+                with _zero_nvtx_range(_param_nvtx_name("W_DEQUANT", param)):
+                    dequantized_data = Init.quantizer_module.dequantize(
+                        param.ds_tensor.data, param.ds_tensor.ds_quant_scale)
+                with _zero_nvtx_range(_param_nvtx_name("W_NOGATHER_H2D", param)):
+                    param.data = dequantized_data.to(
+                        device=get_accelerator().current_device_name(), non_blocking=True).view(param.ds_shape)
             else:
-                param.data = param.ds_tensor.data.to(device=get_accelerator().current_device_name(),
-                                                     non_blocking=True).view(param.ds_shape)
+                with _zero_nvtx_range(_param_nvtx_name("W_NOGATHER_H2D", param)):
+                    param.data = param.ds_tensor.data.to(device=get_accelerator().current_device_name(),
+                                                         non_blocking=True).view(param.ds_shape)
 
     @instrument_w_nvtx
     def wait(self, **kwargs) -> None:
@@ -695,15 +744,22 @@ class AllGatherHandle:
         self.__original_dtype = original_dtype
 
     def wait(self, handle_dependency=True) -> None:
-        instrument_w_nvtx(self.__handle.wait)()
+        with _zero_nvtx_range(_param_nvtx_name("W_ALLGATHER_WAIT", self.__param)):
+            instrument_w_nvtx(self.__handle.wait)()
 
         if self.__param_buffer is not None:
-            self.__param.data = self.__param_buffer.narrow(0, 0, self.__param.ds_numel).view(self.__param.ds_shape).to(
-                self.__original_dtype).to(self.__param.device)
+            with _zero_nvtx_range(_param_nvtx_name("W_MATERIALIZE", self.__param)):
+                self.__param.data = self.__param_buffer.narrow(
+                    0, 0, self.__param.ds_numel).view(self.__param.ds_shape).to(
+                        self.__original_dtype).to(self.__param.device)
         elif self.__quantization:
-            instrument_w_nvtx(self.__quantization.quant_handle.wait)()
-            self.__param.data = self.__quantization.backend.dequantize(
-                self.__quantization.quantized_param, self.__quantization.scale_buffer).to(self.__param.device)
+            with _zero_nvtx_range(_param_nvtx_name("W_ALLGATHER_WAIT", self.__param) + "_SCALE"):
+                instrument_w_nvtx(self.__quantization.quant_handle.wait)()
+            with _zero_nvtx_range(_param_nvtx_name("W_DEQUANT", self.__param)):
+                dequantized_data = self.__quantization.backend.dequantize(
+                    self.__quantization.quantized_param, self.__quantization.scale_buffer)
+            with _zero_nvtx_range(_param_nvtx_name("W_MATERIALIZE", self.__param)):
+                self.__param.data = dequantized_data.to(self.__param.device)
         self.__param.ds_status = ZeroParamStatus.AVAILABLE
 
 
@@ -737,12 +793,15 @@ class AllGatherCoalescedHandle:
         if self.complete:
             return
 
-        instrument_w_nvtx(self.allgather_handle.wait)()
+        with _zero_nvtx_range(_params_nvtx_name("W_ALLGATHER_WAIT", self.params)):
+            instrument_w_nvtx(self.allgather_handle.wait)()
 
         if self.quantization:
-            instrument_w_nvtx(self.quantization.quant_handle.wait)()
-            flat_tensor = self.quantization.backend.dequantize(
-                self.quantization.quantized_param, self.quantization.scale_buffer).to(self.params[0].device)
+            with _zero_nvtx_range(_params_nvtx_name("W_ALLGATHER_WAIT", self.params) + "_SCALE"):
+                instrument_w_nvtx(self.quantization.quant_handle.wait)()
+            with _zero_nvtx_range(_params_nvtx_name("W_DEQUANT", self.params)):
+                flat_tensor = self.quantization.backend.dequantize(
+                    self.quantization.quantized_param, self.quantization.scale_buffer).to(self.params[0].device)
 
             self.partitions: List[Parameter] = []
             for i in range(self.world_size):
@@ -764,7 +823,8 @@ class AllGatherCoalescedHandle:
                                                                 min(param.ds_numel - param_start, ds_tensor_numel))
                     partitions.append(part_to_copy)
             # Note that dtypes of param and partitions can be different (currently for torch.autocast support)
-            param.data = instrument_w_nvtx(torch.cat)(partitions).view(param.ds_shape).to(param.ds_tensor.dtype)
+            with _zero_nvtx_range(_param_nvtx_name("W_MATERIALIZE", param)):
+                param.data = instrument_w_nvtx(torch.cat)(partitions).view(param.ds_shape).to(param.ds_tensor.dtype)
             param.ds_status = ZeroParamStatus.AVAILABLE
             if not get_accelerator().is_synchronized_device() and handle_dependency:
                 for part_to_copy in partitions:
@@ -1247,15 +1307,17 @@ class Init(InsertPostInitMethodToModuleSubClasses):
                 partitions.append(flat_tensor.narrow(0, partition_sz * i, partition_sz))
 
             if use_secondary_tensor:
-                instrument_w_nvtx(torch.cat)([
-                    p.ds_secondary_tensor.to(get_accelerator().current_device_name()).to(allgather_dtype)
-                    for p in params
-                ],
-                                             out=partitions[rank_in_group])
+                with _zero_nvtx_range(_params_nvtx_name("W_ALLGATHER_LOCAL_H2D", params)):
+                    instrument_w_nvtx(torch.cat)([
+                        p.ds_secondary_tensor.to(get_accelerator().current_device_name()).to(allgather_dtype)
+                        for p in params
+                    ],
+                                                 out=partitions[rank_in_group])
             else:
-                instrument_w_nvtx(torch.cat)(
-                    [p.ds_tensor.to(get_accelerator().current_device_name()).to(allgather_dtype) for p in params],
-                    out=partitions[rank_in_group])
+                with _zero_nvtx_range(_params_nvtx_name("W_ALLGATHER_LOCAL_H2D", params)):
+                    instrument_w_nvtx(torch.cat)(
+                        [p.ds_tensor.to(get_accelerator().current_device_name()).to(allgather_dtype) for p in params],
+                        out=partitions[rank_in_group])
             handle = _dist_allgather_fn(partitions[rank_in_group], flat_tensor, ds_process_group)
             #Fix get_partition_dp_group(params[0]))
 
@@ -1289,8 +1351,11 @@ class Init(InsertPostInitMethodToModuleSubClasses):
                     requires_grad=False,
                 )
                 if not quantize:
+                    with _zero_nvtx_range(_param_nvtx_name("W_ALLGATHER_LOCAL_H2D", param)):
+                        local_partition = param_ds_tensor.to(get_accelerator().current_device_name()).to(
+                            allgather_dtype)
                     handle = _dist_allgather_fn(
-                        param_ds_tensor.to(get_accelerator().current_device_name()).to(allgather_dtype),
+                        local_partition,
                         param_buffer,
                         ds_process_group,
                     )
@@ -1320,8 +1385,9 @@ class Init(InsertPostInitMethodToModuleSubClasses):
                         quantized_param = param_ds_tensor.data
                     else:
                         quantized_param, scales = self.quantizer_module.quantize(param_ds_tensor)
-                    handle = _dist_allgather_fn(quantized_param.to(get_accelerator().current_device_name()),
-                                                param_buffer, ds_process_group)
+                    with _zero_nvtx_range(_param_nvtx_name("W_ALLGATHER_LOCAL_H2D", param)):
+                        local_quantized_param = quantized_param.to(get_accelerator().current_device_name())
+                    handle = _dist_allgather_fn(local_quantized_param, param_buffer, ds_process_group)
 
                     quant_scale_buffer = torch.empty(
                         scales.numel() * world_size,
@@ -1329,8 +1395,9 @@ class Init(InsertPostInitMethodToModuleSubClasses):
                         device=get_accelerator().current_device_name(),
                         requires_grad=False,
                     )
-                    quant_handle = _dist_allgather_fn(scales.to(get_accelerator().current_device_name()),
-                                                      quant_scale_buffer, ds_process_group)
+                    with _zero_nvtx_range(_param_nvtx_name("W_ALLGATHER_LOCAL_H2D", param) + "_SCALE"):
+                        local_scales = scales.to(get_accelerator().current_device_name())
+                    quant_handle = _dist_allgather_fn(local_scales, quant_scale_buffer, ds_process_group)
                     quant_info = QuantizationInfo()
                     quant_info.quantized_param = param_buffer.narrow(0, 0, param.ds_numel).view(param.ds_shape).to(
                         param.device)
@@ -1386,29 +1453,38 @@ class Init(InsertPostInitMethodToModuleSubClasses):
 
                     if use_secondary_tensor:
                         if hasattr(params[0].ds_secondary_tensor, "ds_quant_scale"):
-                            quantized_param = instrument_w_nvtx(torch.cat)([
-                                p.ds_secondary_tensor.data.to(get_accelerator().current_device_name()) for p in params
-                            ])
-                            scales = instrument_w_nvtx(torch.cat)([
-                                p.ds_secondary_tensor.ds_quant_scale.to(get_accelerator().current_device_name())
-                                for p in params
-                            ])
+                            with _zero_nvtx_range(_params_nvtx_name("W_ALLGATHER_LOCAL_H2D", params)):
+                                quantized_param = instrument_w_nvtx(torch.cat)([
+                                    p.ds_secondary_tensor.data.to(get_accelerator().current_device_name())
+                                    for p in params
+                                ])
+                            with _zero_nvtx_range(_params_nvtx_name("W_ALLGATHER_LOCAL_H2D", params) + "_SCALE"):
+                                scales = instrument_w_nvtx(torch.cat)([
+                                    p.ds_secondary_tensor.ds_quant_scale.to(get_accelerator().current_device_name())
+                                    for p in params
+                                ])
                         else:
-                            quantized_param, scales = self.quantizer_module.quantize(
-                                instrument_w_nvtx(torch.cat)([
-                                    p.ds_secondary_tensor.to(get_accelerator().current_device_name()) for p in params
-                                ]))
+                            with _zero_nvtx_range(_params_nvtx_name("W_ALLGATHER_LOCAL_H2D", params)):
+                                local_partitions = instrument_w_nvtx(torch.cat)([
+                                    p.ds_secondary_tensor.to(get_accelerator().current_device_name())
+                                    for p in params
+                                ])
+                            quantized_param, scales = self.quantizer_module.quantize(local_partitions)
                     else:
                         if hasattr(params[0].ds_tensor, "ds_quant_scale"):
-                            quantized_param = instrument_w_nvtx(torch.cat)(
-                                [p.ds_tensor.data.to(get_accelerator().current_device_name()) for p in params])
-                            scales = instrument_w_nvtx(torch.cat)([
-                                p.ds_tensor.ds_quant_scale.to(get_accelerator().current_device_name()) for p in params
-                            ])
+                            with _zero_nvtx_range(_params_nvtx_name("W_ALLGATHER_LOCAL_H2D", params)):
+                                quantized_param = instrument_w_nvtx(torch.cat)(
+                                    [p.ds_tensor.data.to(get_accelerator().current_device_name()) for p in params])
+                            with _zero_nvtx_range(_params_nvtx_name("W_ALLGATHER_LOCAL_H2D", params) + "_SCALE"):
+                                scales = instrument_w_nvtx(torch.cat)([
+                                    p.ds_tensor.ds_quant_scale.to(get_accelerator().current_device_name())
+                                    for p in params
+                                ])
                         else:
-                            quantized_param, scales = self.quantizer_module.quantize(
-                                instrument_w_nvtx(torch.cat)(
-                                    [p.ds_tensor.to(get_accelerator().current_device_name()) for p in params]))
+                            with _zero_nvtx_range(_params_nvtx_name("W_ALLGATHER_LOCAL_H2D", params)):
+                                local_partitions = instrument_w_nvtx(torch.cat)(
+                                    [p.ds_tensor.to(get_accelerator().current_device_name()) for p in params])
+                            quantized_param, scales = self.quantizer_module.quantize(local_partitions)
                     quant_scale_buffer = torch.empty(
                         scales.numel() * world_size,
                         dtype=torch.float32,
@@ -1868,8 +1944,10 @@ class Init(InsertPostInitMethodToModuleSubClasses):
         #            param.data = replicated_tensor.data
         #            return None
         if self.use_all_gather_into_tensor:
+            with _zero_nvtx_range(_param_nvtx_name("W_ALLGATHER_LOCAL_H2D", param)):
+                local_partition = param.ds_tensor.to(get_accelerator().device_name())
             handle = dist.all_gather_into_tensor(flat_tensor,
-                                                 param.ds_tensor.to(get_accelerator().device_name()),
+                                                 local_partition,
                                                  group=self.get_partition_dp_group(param),
                                                  async_op=async_op)
         else:
@@ -1878,7 +1956,8 @@ class Init(InsertPostInitMethodToModuleSubClasses):
                 partitions.append(flat_tensor.narrow(0, partition_size * i, partition_size))
 
                 if i == dist.get_rank(group=self.get_partition_dp_group(param)):
-                    partitions[i].data.copy_(param.ds_tensor.data, non_blocking=True)
+                    with _zero_nvtx_range(_param_nvtx_name("W_ALLGATHER_LOCAL_H2D", param)):
+                        partitions[i].data.copy_(param.ds_tensor.data, non_blocking=True)
 
             handle = dist.all_gather(partitions,
                                      partitions[self.get_partition_rank()],
@@ -1909,10 +1988,14 @@ class Init(InsertPostInitMethodToModuleSubClasses):
             quantize_scale_tensors = []
         for param in param_list:
             partition_sizes.append(param.ds_tensor.ds_numel)
-            local_tensors.append(param.ds_tensor.to(get_accelerator().device_name()))
+            with _zero_nvtx_range(_param_nvtx_name("W_ALLGATHER_LOCAL_H2D", param)):
+                local_tensors.append(param.ds_tensor.to(get_accelerator().device_name()))
             if quantize:
                 quantize_scale_sizes.append(param.ds_tensor.ds_quant_scale.numel())
-                quantize_scale_tensors.append(param.ds_tensor.ds_quant_scale.to(get_accelerator().device_name()))
+                with _zero_nvtx_range(_param_nvtx_name("W_ALLGATHER_LOCAL_H2D", param) + "_SCALE"):
+                    quantize_scale_tensors.append(
+                        param.ds_tensor.ds_quant_scale.to(get_accelerator().device_name())
+                    )
         # allocate memory for allgather params
         allgather_params = []
         if quantize:
@@ -2005,8 +2088,10 @@ class Init(InsertPostInitMethodToModuleSubClasses):
             flat_tensor = torch.empty(tensor_size, dtype=param.ds_tensor.dtype, device=self.local_device)
             flat_tensor.requires_grad = False
             if self.use_all_gather_into_tensor:
+                with _zero_nvtx_range(_param_nvtx_name("W_ALLGATHER_LOCAL_H2D", param)):
+                    local_partition = param.ds_tensor.to(get_accelerator().device_name())
                 dist.all_gather_into_tensor(flat_tensor,
-                                            param.ds_tensor.to(get_accelerator().device_name()),
+                                            local_partition,
                                             group=self.get_partition_dp_group(param),
                                             async_op=False)
             else:
@@ -2014,7 +2099,8 @@ class Init(InsertPostInitMethodToModuleSubClasses):
                 for i in range(self.num_partitions):
                     partitions.append(flat_tensor.narrow(0, partition_size * i, partition_size))
                     if i == self.get_partition_rank():
-                        partitions[i].data.copy_(param.ds_tensor.data, non_blocking=True)
+                        with _zero_nvtx_range(_param_nvtx_name("W_ALLGATHER_LOCAL_H2D", param)):
+                            partitions[i].data.copy_(param.ds_tensor.data, non_blocking=True)
                 dist.all_gather(partitions,
                                 partitions[self.get_partition_rank()],
                                 group=self.get_partition_dp_group(param),
@@ -2028,8 +2114,10 @@ class Init(InsertPostInitMethodToModuleSubClasses):
                                                 device=self.local_device)
                 flat_scale_tensor.requires_grad = False
                 if self.use_all_gather_into_tensor:
+                    with _zero_nvtx_range(_param_nvtx_name("W_ALLGATHER_LOCAL_H2D", param) + "_SCALE"):
+                        local_scale = param.ds_tensor.ds_quant_scale.to(get_accelerator().device_name())
                     dist.all_gather_into_tensor(flat_scale_tensor,
-                                                param.ds_tensor.ds_quant_scale.to(get_accelerator().device_name()),
+                                                local_scale,
                                                 group=self.get_partition_dp_group(param),
                                                 async_op=False)
                 else:
@@ -2037,7 +2125,8 @@ class Init(InsertPostInitMethodToModuleSubClasses):
                     for i in range(self.num_partitions):
                         scale_partitions.append(flat_scale_tensor.narrow(0, scale_size * i, scale_size))
                         if i == self.get_partition_rank():
-                            scale_partitions[i].data.copy_(param.ds_tensor.ds_quant_scale.data, non_blocking=True)
+                            with _zero_nvtx_range(_param_nvtx_name("W_ALLGATHER_LOCAL_H2D", param) + "_SCALE"):
+                                scale_partitions[i].data.copy_(param.ds_tensor.ds_quant_scale.data, non_blocking=True)
                     dist.all_gather(scale_partitions,
                                     scale_partitions[self.get_partition_rank()],
                                     group=self.get_partition_dp_group(param),

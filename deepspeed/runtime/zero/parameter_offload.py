@@ -175,6 +175,9 @@ class DeepSpeedZeRoOffload(object):
             fast_sharding_for_leaf_module=self.fast_sharding_for_leaf_module,
             log_trace_cache_warnings=self.log_trace_cache_warnings,
         )
+        for param in module.parameters():
+            if hasattr(param, "ds_id"):
+                param.ds_param_coordinator = self.param_coordinator
 
         self.forward_hooks = []
         self.backward_hooks = []
