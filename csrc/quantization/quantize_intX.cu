@@ -279,3 +279,207 @@ void launch_dequantize_int8_to_half_experimental(uint8_t* data_in,
     dequantize_int8_to_half<<<num_block, 256, 0, stream>>>(
         data_in, data_out, scale_buffer, min_val_buffer, num_group, group_size);
 }
+
+__device__ __forceinline__ int8_t sign_extend_int4(uint8_t val)
+{
+    val &= 0x0F;
+    return (val & 0x08) ? static_cast<int8_t>(val | 0xF0) : static_cast<int8_t>(val);
+}
+
+__device__ __forceinline__ half symmetric_dequantize(half scale, int8_t val)
+{
+    return __hmul(__int2half_rn(static_cast<int>(val)), scale);
+}
+
+__global__ void dequantize_symmetric_int8_to_half(int8_t* data_in,
+                                                  half* data_out,
+                                                  half* scale_buffer,
+                                                  int num_group,
+                                                  int group_size)
+{
+    int total_elems = num_group * group_size;
+    for (int idx = threadIdx.x + blockIdx.x * blockDim.x; idx < total_elems;
+         idx += blockDim.x * gridDim.x) {
+        int id_group = idx / group_size;
+        half scale = scale_buffer[id_group];
+        data_out[idx] = symmetric_dequantize(scale, data_in[idx]);
+    }
+}
+
+void launch_dequantize_symmetric_int8_to_half_experimental(int8_t* data_in,
+                                                           half* data_out,
+                                                           half* scale_buffer,
+                                                           int num_group,
+                                                           int group_size,
+                                                           cudaStream_t stream)
+{
+    int total_elems = num_group * group_size;
+    if (total_elems == 0) return;
+
+    int num_block = (total_elems + 255) / 256;
+    dequantize_symmetric_int8_to_half<<<num_block, 256, 0, stream>>>(
+        data_in, data_out, scale_buffer, num_group, group_size);
+}
+
+__global__ void dequantize_symmetric_int4_to_half(uint8_t* data_in,
+                                                  half* data_out,
+                                                  half* scale_buffer,
+                                                  int num_group,
+                                                  int group_size)
+{
+    int half_group_size = group_size / 2;
+    int total_packed_elems = num_group * half_group_size;
+
+    for (int idx = threadIdx.x + blockIdx.x * blockDim.x; idx < total_packed_elems;
+         idx += blockDim.x * gridDim.x) {
+        int id_group = idx / half_group_size;
+        int elem_in_half = idx - id_group * half_group_size;
+        int output_base = id_group * group_size;
+        uint8_t packed = data_in[idx];
+
+        // HS symmetric INT4 payload layout:
+        // high nibble stores q[elem_in_half], low nibble stores q[elem_in_half + group_size / 2].
+        int8_t high = sign_extend_int4(packed >> 4);
+        int8_t low = sign_extend_int4(packed);
+        half scale = scale_buffer[id_group];
+
+        data_out[output_base + elem_in_half] = symmetric_dequantize(scale, high);
+        data_out[output_base + half_group_size + elem_in_half] = symmetric_dequantize(scale, low);
+    }
+}
+
+void launch_dequantize_symmetric_int4_to_half_experimental(uint8_t* data_in,
+                                                           half* data_out,
+                                                           half* scale_buffer,
+                                                           int num_group,
+                                                           int group_size,
+                                                           cudaStream_t stream)
+{
+    int total_packed_elems = num_group * (group_size / 2);
+    if (total_packed_elems == 0) return;
+
+    int num_block = (total_packed_elems + 255) / 256;
+    dequantize_symmetric_int4_to_half<<<num_block, 256, 0, stream>>>(
+        data_in, data_out, scale_buffer, num_group, group_size);
+}
+
+__device__ __forceinline__ int8_t decode_sym_int2_code(uint8_t code)
+{
+    // HS SymINT2 ternary codes: 00 -> -1, 01 -> 0, 10 -> +1, 11 -> reserved as 0.
+    if (code == 0) return -1;
+    if (code == 2) return 1;
+    return 0;
+}
+
+__global__ void dequantize_sym_int2_to_half(uint8_t* data_in,
+                                            half* data_out,
+                                            half* scale_buffer,
+                                            int num_group,
+                                            int group_size)
+{
+    int packed_group_size = group_size / 4;
+    int total_elems = num_group * group_size;
+
+    for (int idx = threadIdx.x + blockIdx.x * blockDim.x; idx < total_elems;
+         idx += blockDim.x * gridDim.x) {
+        int id_group = idx / group_size;
+        int elem_in_group = idx - id_group * group_size;
+        int packed_idx = id_group * packed_group_size + elem_in_group / 4;
+        int shift = 6 - 2 * (elem_in_group & 0x03);
+        uint8_t code = (data_in[packed_idx] >> shift) & 0x03;
+        int8_t q = decode_sym_int2_code(code);
+
+        data_out[idx] = symmetric_dequantize(scale_buffer[id_group], q);
+    }
+}
+
+void launch_dequantize_sym_int2_to_half_experimental(uint8_t* data_in,
+                                                     half* data_out,
+                                                     half* scale_buffer,
+                                                     int num_group,
+                                                     int group_size,
+                                                     cudaStream_t stream)
+{
+    int total_elems = num_group * group_size;
+    if (total_elems == 0) return;
+
+    int num_block = (total_elems + 255) / 256;
+    dequantize_sym_int2_to_half<<<num_block, 256, 0, stream>>>(
+        data_in, data_out, scale_buffer, num_group, group_size);
+}
+
+__global__ void dequantize_asym_int2_to_half(uint8_t* data_in,
+                                             half* data_out,
+                                             half* scale_buffer,
+                                             half* min_val_buffer,
+                                             int num_group,
+                                             int group_size)
+{
+    int packed_group_size = group_size / 4;
+    int total_elems = num_group * group_size;
+
+    for (int idx = threadIdx.x + blockIdx.x * blockDim.x; idx < total_elems;
+         idx += blockDim.x * gridDim.x) {
+        int id_group = idx / group_size;
+        int elem_in_group = idx - id_group * group_size;
+        int packed_idx = id_group * packed_group_size + elem_in_group / 4;
+        int shift = 6 - 2 * (elem_in_group & 0x03);
+        uint8_t q = (data_in[packed_idx] >> shift) & 0x03;
+        half q_half = __int2half_rn(static_cast<int>(q));
+
+        data_out[idx] = __hadd(__hmul(q_half, scale_buffer[id_group]), min_val_buffer[id_group]);
+    }
+}
+
+void launch_dequantize_asym_int2_to_half_experimental(uint8_t* data_in,
+                                                      half* data_out,
+                                                      half* scale_buffer,
+                                                      half* min_val_buffer,
+                                                      int num_group,
+                                                      int group_size,
+                                                      cudaStream_t stream)
+{
+    int total_elems = num_group * group_size;
+    if (total_elems == 0) return;
+
+    int num_block = (total_elems + 255) / 256;
+    dequantize_asym_int2_to_half<<<num_block, 256, 0, stream>>>(
+        data_in, data_out, scale_buffer, min_val_buffer, num_group, group_size);
+}
+
+__global__ void dequantize_sign_int1_to_half(uint8_t* data_in,
+                                             half* data_out,
+                                             half* scale_buffer,
+                                             int num_group,
+                                             int group_size)
+{
+    int packed_group_size = group_size / 8;
+    int total_elems = num_group * group_size;
+
+    for (int idx = threadIdx.x + blockIdx.x * blockDim.x; idx < total_elems;
+         idx += blockDim.x * gridDim.x) {
+        int id_group = idx / group_size;
+        int elem_in_group = idx - id_group * group_size;
+        int packed_idx = id_group * packed_group_size + elem_in_group / 8;
+        int shift = 7 - (elem_in_group & 0x07);
+        uint8_t bit = (data_in[packed_idx] >> shift) & 0x01;
+        int8_t q = bit ? 1 : -1;
+
+        data_out[idx] = symmetric_dequantize(scale_buffer[id_group], q);
+    }
+}
+
+void launch_dequantize_sign_int1_to_half_experimental(uint8_t* data_in,
+                                                      half* data_out,
+                                                      half* scale_buffer,
+                                                      int num_group,
+                                                      int group_size,
+                                                      cudaStream_t stream)
+{
+    int total_elems = num_group * group_size;
+    if (total_elems == 0) return;
+
+    int num_block = (total_elems + 255) / 256;
+    dequantize_sign_int1_to_half<<<num_block, 256, 0, stream>>>(
+        data_in, data_out, scale_buffer, num_group, group_size);
+}

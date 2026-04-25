@@ -176,6 +176,98 @@ at::Tensor dequantize_int8_to_half_experimental(at::Tensor& data_in,
     return output;
 }
 
+at::Tensor dequantize_symmetric_int4_to_half_experimental(at::Tensor& data_in,
+                                                          at::Tensor& scale_buffer,
+                                                          int num_group,
+                                                          int group_size)
+{
+    auto output_options = at::TensorOptions().dtype(at::kHalf).device(at::kCUDA);
+    auto output = torch::empty({num_group, group_size}, output_options);
+
+    launch_dequantize_symmetric_int4_to_half_experimental((uint8_t*)data_in.data_ptr(),
+                                                          (half*)output.data_ptr(),
+                                                          (half*)scale_buffer.data_ptr(),
+                                                          num_group,
+                                                          group_size,
+                                                          at::cuda::getCurrentCUDAStream());
+
+    return output;
+}
+
+at::Tensor dequantize_symmetric_int8_to_half_experimental(at::Tensor& data_in,
+                                                          at::Tensor& scale_buffer,
+                                                          int num_group,
+                                                          int group_size)
+{
+    auto output_options = at::TensorOptions().dtype(at::kHalf).device(at::kCUDA);
+    auto output = torch::empty({num_group, group_size}, output_options);
+
+    launch_dequantize_symmetric_int8_to_half_experimental((int8_t*)data_in.data_ptr(),
+                                                          (half*)output.data_ptr(),
+                                                          (half*)scale_buffer.data_ptr(),
+                                                          num_group,
+                                                          group_size,
+                                                          at::cuda::getCurrentCUDAStream());
+
+    return output;
+}
+
+at::Tensor dequantize_sym_int2_to_half_experimental(at::Tensor& data_in,
+                                                    at::Tensor& scale_buffer,
+                                                    int num_group,
+                                                    int group_size)
+{
+    auto output_options = at::TensorOptions().dtype(at::kHalf).device(at::kCUDA);
+    auto output = torch::empty({num_group, group_size}, output_options);
+
+    launch_dequantize_sym_int2_to_half_experimental((uint8_t*)data_in.data_ptr(),
+                                                    (half*)output.data_ptr(),
+                                                    (half*)scale_buffer.data_ptr(),
+                                                    num_group,
+                                                    group_size,
+                                                    at::cuda::getCurrentCUDAStream());
+
+    return output;
+}
+
+at::Tensor dequantize_asym_int2_to_half_experimental(at::Tensor& data_in,
+                                                     at::Tensor& scale_buffer,
+                                                     at::Tensor& min_val_buffer,
+                                                     int num_group,
+                                                     int group_size)
+{
+    auto output_options = at::TensorOptions().dtype(at::kHalf).device(at::kCUDA);
+    auto output = torch::empty({num_group, group_size}, output_options);
+
+    launch_dequantize_asym_int2_to_half_experimental((uint8_t*)data_in.data_ptr(),
+                                                     (half*)output.data_ptr(),
+                                                     (half*)scale_buffer.data_ptr(),
+                                                     (half*)min_val_buffer.data_ptr(),
+                                                     num_group,
+                                                     group_size,
+                                                     at::cuda::getCurrentCUDAStream());
+
+    return output;
+}
+
+at::Tensor dequantize_sign_int1_to_half_experimental(at::Tensor& data_in,
+                                                     at::Tensor& scale_buffer,
+                                                     int num_group,
+                                                     int group_size)
+{
+    auto output_options = at::TensorOptions().dtype(at::kHalf).device(at::kCUDA);
+    auto output = torch::empty({num_group, group_size}, output_options);
+
+    launch_dequantize_sign_int1_to_half_experimental((uint8_t*)data_in.data_ptr(),
+                                                     (half*)output.data_ptr(),
+                                                     (half*)scale_buffer.data_ptr(),
+                                                     num_group,
+                                                     group_size,
+                                                     at::cuda::getCurrentCUDAStream());
+
+    return output;
+}
+
 std::vector<at::Tensor> ds_loco_swizzle_quant(at::Tensor& input_vals,
                                               at::Tensor& error_feedback,
                                               float err_beta,
@@ -395,6 +487,21 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
     m.def("dequantize_int8_to_half_experimental",
           &dequantize_int8_to_half_experimental,
           "Dequantize int8 to half (experimental)");
+    m.def("dequantize_symmetric_int4_to_half_experimental",
+          &dequantize_symmetric_int4_to_half_experimental,
+          "Dequantize signed symmetric int4 to half (experimental)");
+    m.def("dequantize_symmetric_int8_to_half_experimental",
+          &dequantize_symmetric_int8_to_half_experimental,
+          "Dequantize signed symmetric int8 to half (experimental)");
+    m.def("dequantize_sym_int2_to_half_experimental",
+          &dequantize_sym_int2_to_half_experimental,
+          "Dequantize HS ternary int2 to half (experimental)");
+    m.def("dequantize_asym_int2_to_half_experimental",
+          &dequantize_asym_int2_to_half_experimental,
+          "Dequantize HS asymmetric uint2 to half (experimental)");
+    m.def("dequantize_sign_int1_to_half_experimental",
+          &dequantize_sign_int1_to_half_experimental,
+          "Dequantize HS sign int1 to half (experimental)");
     m.def("swizzle_quant", &ds_swizzle_quant);
     m.def("quantized_reduction", &quantized_reduction);
     m.def("loco_swizzle_quant", &ds_loco_swizzle_quant, "LoCo Swizzled Quantization Kernel");

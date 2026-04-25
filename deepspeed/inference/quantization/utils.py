@@ -224,8 +224,8 @@ def _quantize_param(param: nn.Parameter, quant_config: Dict):
     quantized_weight, quant_scale, quant_min = quantizer.quantize(param.data)
 
     quantized_weight = quantized_weight.view(param.dtype)
-    quant_scale = quant_scale.view(param.dtype)
-    quant_min = quant_min.view(param.dtype)
+    quant_scale = quant_scale.to(param.dtype)
+    quant_min = quant_min.to(param.dtype)
 
     quantized_compat_tensor = concat_to_compat_param(quantized_weight, quant_scale, quant_min)
     param.data = quantized_compat_tensor
@@ -266,8 +266,8 @@ def wrap_load_from_state_dict(f):
             if key in state_dict:
                 quantized_weight, quant_scale, quant_min = model.weight.quantizer.quantize(state_dict[key])
                 quantized_weight = quantized_weight.view(model.weight.dtype)
-                quant_scale = quant_scale.view(model.weight.dtype)
-                quant_min = quant_min.view(model.weight.dtype)
+                quant_scale = quant_scale.to(model.weight.dtype)
+                quant_min = quant_min.to(model.weight.dtype)
 
                 replaced_old_value = state_dict[key]
 
