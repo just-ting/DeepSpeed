@@ -569,8 +569,19 @@ class PartitionedParameterCoordinator:
         """release the parameters of a sub module, assuming they meet conditions to
         be released."""
         #print_rank_0(f"release_sub_module {'fwd' if forward else 'bwd'}: {debug_module2name_id(submodule)}", force=False)
-        params_to_release = (self.__params_to_release(submodule, self.__step_id) if self.is_complete_trace() else set(
-            p.ds_id for p in iter_params(submodule, recurse=z3_leaf_module(submodule))))
+        if self.is_complete_trace():
+            params_to_release = (self.__params_to_release(submodule, self.__step_id) if self.is_complete_trace() else set(
+                p.ds_id for p in iter_params(submodule, recurse=z3_leaf_module(submodule))))
+        else:
+            # HS resident K/V:
+            # During RECORD/INVALID trace, DeepSpeed used to release every param in
+            # the submodule. That would evict params manually marked ds_persist=True
+            # before the trace becomes COMPLETE.
+            params_to_release = set(
+                p.ds_id
+                for p in iter_params(submodule, recurse=z3_leaf_module(submodule))
+                if not getattr(p, "ds_persist", False)
+            )
 
         free_data = not z3_leaf_module(submodule) or not self.fast_sharding_for_leaf_module
         if not free_data:
@@ -579,12 +590,17 @@ class PartitionedParameterCoordinator:
 
         for param in iter_params(submodule, recurse=z3_leaf_module(submodule)):
             param.ds_active_sub_modules.discard(submodule.ds_id)
-            if param.ds_id in params_to_release and not param.is_external_param:
+            should_release = (
+                param.ds_id in params_to_release
+                and not param.is_external_param
+                and not getattr(param, "ds_persist", False)
+            )
+            if should_release:
                 if self.__is_param_leased(param):
                     self.__mark_param_lease_release_pending(param, free_data)
                 self.__release_param(param, free_data)
             if not free_data:
-                if param.ds_id in params_to_release and not param.is_external_param:
+                 if should_release:
                     # empty buffer ensures that all computations are complete
                     param.data = empty_buffer
 
