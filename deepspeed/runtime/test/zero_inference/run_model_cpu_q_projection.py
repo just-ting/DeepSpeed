@@ -339,22 +339,90 @@ class CPUQProjection(nn.Module):
         bias_cpu: torch.Tensor = None,
         compute_dtype: torch.dtype = torch.float32,
         name: str = "",
+        kernel: str = "fp32",
+        strict_int4: bool = False,
     ):
         super().__init__()
         self.name = name
         self.compute_dtype = compute_dtype
+        self.kernel = kernel
 
-        # Use buffers, not Parameters. This is the key: ZeRO will not manage/fetch it.
-        self.register_buffer(
-            "weight_cpu",
-            weight_cpu.detach().to("cpu", dtype=compute_dtype).contiguous(),
-            persistent=False,
-        )
+        self.out_features = int(weight_cpu.shape[0])
+        self.in_features = int(weight_cpu.shape[1])
 
+        self.strict_int4 = bool(strict_int4)
+
+        self.q4_forward_vectors = 0
+        self.fp32_fallback_vectors = 0
+
+        if kernel == "q4_0":
+            import q4_cpu
+            self.q4_cpu = q4_cpu
+
+            weight_fp32 = weight_cpu.detach().to("cpu", dtype=torch.float32).contiguous()
+            qret = q4_cpu.quantize_q4_0(weight_fp32)
+
+            if isinstance(qret, (tuple, list)):
+                if len(qret) != 2:
+                    raise RuntimeError(
+                        f"q4_cpu.quantize_q4_0() should return (qweight, qscales), got len={len(qret)}"
+                    )
+                qweight, qscales = qret
+                self.register_buffer("q_weight", qweight.contiguous(), persistent=False)
+                self.register_buffer("q_scales", qscales.contiguous(), persistent=False)
+            else:
+                self.register_buffer("q_weight", qret.contiguous(), persistent=False)
+                self.q_scales = None
+
+            if strict_int4:
+                self.weight_cpu = None
+            else:
+                self.register_buffer("weight_cpu", weight_fp32, persistent=False)
+
+            del weight_fp32
+
+        elif kernel == "ggml_q4_0":
+            import ggml_q4_cpu
+            self.q4_cpu = ggml_q4_cpu
+
+            weight_fp32 = weight_cpu.detach().to("cpu", dtype=torch.float32).contiguous()
+            qret = ggml_q4_cpu.quantize_q4_0(weight_fp32)
+
+            if isinstance(qret, (tuple, list)):
+                if len(qret) != 2:
+                    raise RuntimeError(
+                        f"ggml_q4_cpu.quantize_q4_0() should return (qweight, qscales), got len={len(qret)}"
+                    )
+                qweight, qscales = qret
+                self.register_buffer("q_weight", qweight.contiguous(), persistent=False)
+                self.register_buffer("q_scales", qscales.contiguous(), persistent=False)
+            else:
+                self.register_buffer("q_weight", qret.contiguous(), persistent=False)
+                self.q_scales = None
+
+            if strict_int4:
+                self.weight_cpu = None
+            else:
+                self.register_buffer("weight_cpu", weight_fp32, persistent=False)
+
+            del weight_fp32
+
+        else:
+            self.q4_cpu = None
+            self.q_scales = None
+            self.q_weight = None
+
+            self.register_buffer(
+                "weight_cpu",
+                weight_cpu.detach().to("cpu", dtype=compute_dtype).contiguous(),
+                persistent=False,
+            )
+        # Always define bias_cpu for both kernels.
         if bias_cpu is not None:
+            bias_dtype = torch.float32 if kernel in ("q4_0", "ggml_q4_0") else compute_dtype
             self.register_buffer(
                 "bias_cpu",
-                bias_cpu.detach().to("cpu", dtype=compute_dtype).contiguous(),
+                bias_cpu.detach().to("cpu", dtype=bias_dtype).contiguous(),
                 persistent=False,
             )
         else:
@@ -364,12 +432,14 @@ class CPUQProjection(nn.Module):
 
         self.forward_calls = 0
         self.forward_tokens = 0
+        self.q4_forward_calls = 0
+        self.fp32_fallback_calls = 0
 
         self.layer_idx = _infer_layer_idx_from_q_proj_name(name)
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         self.forward_calls += 1
-        self.forward_tokens += int(hidden_states.shape[1])
+        self.forward_tokens += int(hidden_states.shape[0] * hidden_states.shape[1])
 
         out_device = hidden_states.device
         out_dtype = hidden_states.dtype
@@ -379,13 +449,64 @@ class CPUQProjection(nn.Module):
         else:
             prefix = "Q_PROJ_CPU"
 
+        target_dtype = torch.float32 if self.kernel in ("q4_0", "ggml_q4_0") else self.compute_dtype
+        
         with semantic_nvtx_range(f"{prefix}_D2H"):
             # Decode q_len=1, so this D2H payload is tiny relative to W_Q.
-            hidden_cpu = hidden_states.detach().to("cpu", dtype=self.compute_dtype)
+            hidden_cpu = hidden_states.detach().to("cpu", dtype=target_dtype).contiguous()
 
         with semantic_nvtx_range(f"{prefix}_LINEAR"):
-            q_cpu = F.linear(hidden_cpu, self.weight_cpu, self.bias_cpu)
+            # q4_0       : q_weight + q_scales + fp32 activation
+            # ggml_q4_0  : q_weight(block_q4_0 with d scale inside) + q8 activation
+            if self.kernel == "q4_0" and hidden_cpu.dim() == 3 and hidden_cpu.shape[1] == 1:
+                B = int(hidden_cpu.shape[0])
+                x = hidden_cpu[:, 0, :].contiguous()  # [B, H]
 
+                self.q4_forward_calls += 1
+                self.q4_forward_vectors += B
+
+                q_cpu = self.q4_cpu.q4_0_gemv_batched(
+                    self.q_weight,
+                    self.q_scales,
+                    x,
+                )
+
+                q_cpu = q_cpu.view(B, 1, self.out_features)
+
+                if self.bias_cpu is not None:
+                    q_cpu = q_cpu + self.bias_cpu.view(1, 1, -1)
+
+            elif self.kernel == "ggml_q4_0" and hidden_cpu.dim() == 3 and hidden_cpu.shape[1] == 1:
+                B = int(hidden_cpu.shape[0])
+                x = hidden_cpu[:, 0, :].contiguous()  # [B, H]
+
+                self.q4_forward_calls += 1
+                self.q4_forward_vectors += B
+
+                q_cpu = self.q4_cpu.q4_0_gemv_batched(
+                    self.q_weight,
+                    x,
+                )
+
+                q_cpu = q_cpu.view(B, 1, self.out_features)
+
+                if self.bias_cpu is not None:
+                    q_cpu = q_cpu + self.bias_cpu.view(1, 1, -1)
+
+            else:
+                self.fp32_fallback_calls += 1
+                self.fp32_fallback_vectors += int(hidden_cpu.shape[0] * hidden_cpu.shape[1])
+
+                if self.kernel in ("q4_0", "ggml_q4_0") and self.strict_int4:
+                    raise RuntimeError(
+                        "[CPUQProjection] INT4-only mode hit unsupported fallback path: "
+                        f"kernel={self.kernel}, hidden_cpu.shape={tuple(hidden_cpu.shape)}. "
+                        "Current INT4 GEMV supports batched decode only: batch>=1, q_len=1. "
+                        "Use --cpu-q-mode decode with q_len=1, or implement q_len>1 INT4 GEMM."
+                    )
+
+                q_cpu = F.linear(hidden_cpu, self.weight_cpu, self.bias_cpu)
+        
         with semantic_nvtx_range(f"{prefix}_H2D"):
             # Only Q goes back to GPU.
             return q_cpu.to(device=out_device, dtype=out_dtype)
@@ -420,6 +541,8 @@ def make_zero_q_cpu_resident(
     store_dtype=torch.float16,
     debug=False,
     decode_only=False,
+    cpu_q_kernel="fp32",
+    cpu_q_strict_int4=False,
 ):
     """
     Replace Llama-family q_proj modules with CPU-only projection modules.
@@ -432,6 +555,10 @@ def make_zero_q_cpu_resident(
     model = ds_engine.module
     named = list(model.named_parameters())
     selected = [(name, p) for name, p in named if regex.search(name)]
+
+    total_q4_weight_bytes = 0
+    total_q4_scale_bytes = 0
+    total_fp32_ref_bytes = 0
 
     if not selected:
         sample_names = [name for name, _ in named[:20]]
@@ -484,9 +611,20 @@ def make_zero_q_cpu_resident(
                 bias_cpu=bias_cpu,
                 compute_dtype=compute_dtype,
                 name=name,
+                kernel=cpu_q_kernel,
+                strict_int4=cpu_q_strict_int4,
             )
 
             patch_zero_parameter_container_for_late_module(cpu_q_proj)
+
+            if hasattr(cpu_q_proj, "q_weight") and cpu_q_proj.q_weight is not None:
+                total_q4_weight_bytes += int(cpu_q_proj.q_weight.numel() * cpu_q_proj.q_weight.element_size())
+
+            if hasattr(cpu_q_proj, "q_scales") and cpu_q_proj.q_scales is not None:
+                total_q4_scale_bytes += int(cpu_q_proj.q_scales.numel() * cpu_q_proj.q_scales.element_size())
+
+            if hasattr(cpu_q_proj, "weight_cpu") and cpu_q_proj.weight_cpu is not None:
+                total_fp32_ref_bytes += int(cpu_q_proj.weight_cpu.numel() * cpu_q_proj.weight_cpu.element_size())
 
             if decode_only:
                 # Keep original ZeRO q_proj for prefill.
@@ -503,9 +641,10 @@ def make_zero_q_cpu_resident(
                 attn_module._hs_cpu_q_projection_name = name
 
             total_numel += int(weight_cpu.numel())
-            total_cpu_bytes += int(
-                cpu_q_proj.weight_cpu.numel() * cpu_q_proj.weight_cpu.element_size()
-            )
+            if hasattr(cpu_q_proj, "weight_cpu") and cpu_q_proj.weight_cpu is not None:
+                total_cpu_bytes += int(
+                    cpu_q_proj.weight_cpu.numel() * cpu_q_proj.weight_cpu.element_size()
+                )
 
             replaced.append(name)
 
@@ -527,11 +666,16 @@ def make_zero_q_cpu_resident(
         "cpu_weight_bytes": total_cpu_bytes,
         "compute_dtype": str(compute_dtype),
         "store_dtype": str(store_dtype),
+        "kernel": cpu_q_kernel,
+        "q4_weight_bytes": total_q4_weight_bytes,
+        "q4_scale_bytes": total_q4_scale_bytes,
+        "fp32_ref_bytes": total_fp32_ref_bytes,
     }
 
     print(
         f"[CPUQ] replaced {len(replaced)} q_proj modules, "
         f"decode_only={decode_only}, "
+        f"kernel={cpu_q_kernel}, "
         f"numel={total_numel:,}, "
         f"cpu_weight_bytes={total_cpu_bytes / (1024 ** 2):.2f} MiB, "
         f"compute_dtype={compute_dtype}",
@@ -577,28 +721,105 @@ def verify_cpu_q_after_generate(model):
 def verify_decode_only_cpu_q_after_generate(model):
     good = 0
     bad = []
+
     total_forward_calls = 0
     total_forward_tokens = 0
+    total_q4_forward_calls = 0
+    total_fp32_fallback_calls = 0
+    total_q4_forward_vectors = 0
+    total_fp32_fallback_vectors = 0
+
+    total_fp32_ref_bytes = 0
+    total_q4_weight_bytes = 0
+    total_q4_scale_bytes = 0
+
+    layers_with_fp32_ref = []
+    layers_with_int4_weight = []
+    layers_missing_int4_weight = []
+    layers_strict_int4 = []
+    layers_non_strict_int4 = []
+
+    q_weight_devices = set()
+    q_scale_devices = set()
+    fp32_ref_devices = set()
+    kernel_counts = {}
 
     for layer_idx, layer in enumerate(getattr(model.model, "layers", [])):
         attn = layer.self_attn
         q_proj_cpu = getattr(attn, "q_proj_cpu", None)
+        q_proj = getattr(attn, "q_proj", None)
 
         if q_proj_cpu is not None:
             total_forward_calls += int(getattr(q_proj_cpu, "forward_calls", 0))
             total_forward_tokens += int(getattr(q_proj_cpu, "forward_tokens", 0))
+            total_q4_forward_calls += int(getattr(q_proj_cpu, "q4_forward_calls", 0))
+            total_fp32_fallback_calls += int(getattr(q_proj_cpu, "fp32_fallback_calls", 0))
+            total_q4_forward_vectors += int(getattr(q_proj_cpu, "q4_forward_vectors", 0))
+            total_fp32_fallback_vectors += int(getattr(q_proj_cpu, "fp32_fallback_vectors", 0))
 
-        q_proj = getattr(attn, "q_proj", None)
+        kernel = getattr(q_proj_cpu, "kernel", None)
+        strict_int4 = bool(getattr(q_proj_cpu, "strict_int4", False))
+        is_int4_kernel = kernel in ("q4_0", "ggml_q4_0")
 
-        ok = (
+        if kernel is not None:
+            kernel_counts[kernel] = kernel_counts.get(kernel, 0) + 1
+
+        q_weight = getattr(q_proj_cpu, "q_weight", None)
+        q_scales = getattr(q_proj_cpu, "q_scales", None)
+        fp32_ref = getattr(q_proj_cpu, "weight_cpu", None)
+
+        has_int4_weight = torch.is_tensor(q_weight) and q_weight.device.type == "cpu"
+        has_q_scales = torch.is_tensor(q_scales) and q_scales.device.type == "cpu"
+        has_fp32_ref = torch.is_tensor(fp32_ref)
+
+        if has_int4_weight:
+            layers_with_int4_weight.append(layer_idx)
+            q_weight_devices.add(str(q_weight.device))
+            total_q4_weight_bytes += int(q_weight.numel() * q_weight.element_size())
+        elif is_int4_kernel:
+            layers_missing_int4_weight.append(layer_idx)
+
+        if has_q_scales:
+            q_scale_devices.add(str(q_scales.device))
+            total_q4_scale_bytes += int(q_scales.numel() * q_scales.element_size())
+
+        if has_fp32_ref:
+            layers_with_fp32_ref.append(layer_idx)
+            fp32_ref_devices.add(str(fp32_ref.device))
+            total_fp32_ref_bytes += int(fp32_ref.numel() * fp32_ref.element_size())
+
+        if is_int4_kernel and strict_int4:
+            layers_strict_int4.append(layer_idx)
+        elif is_int4_kernel:
+            layers_non_strict_int4.append(layer_idx)
+
+        q_proj_cpu_param_count = (
+            len(list(q_proj_cpu.parameters(recurse=True)))
+            if q_proj_cpu is not None
+            else None
+        )
+
+        base_ok = (
             q_proj_cpu is not None
             and getattr(q_proj_cpu, "_hs_cpu_q_projection", False)
-            and hasattr(q_proj_cpu, "weight_cpu")
-            and q_proj_cpu.weight_cpu.device.type == "cpu"
-            and len(list(q_proj_cpu.parameters(recurse=False))) == 0
+            and q_proj_cpu_param_count == 0
             and q_proj is not None
             and hasattr(q_proj, "weight")
         )
+
+        if is_int4_kernel:
+            if strict_int4:
+                # Strict INT4-only success condition:
+                #   - packed INT4 weight exists on CPU
+                #   - no fp32 fallback W_Q copy exists
+                #   - no nn.Parameter in CPUQProjection
+                ok = base_ok and has_int4_weight and not has_fp32_ref
+            else:
+                # Non-strict q4 mode may keep fp32 fallback copy.
+                ok = base_ok and has_int4_weight
+        else:
+            # fp32 CPU-Q mode should have weight_cpu.
+            ok = base_ok and has_fp32_ref
 
         if ok:
             good += 1
@@ -606,24 +827,102 @@ def verify_decode_only_cpu_q_after_generate(model):
             bad.append(
                 {
                     "layer": layer_idx,
+                    "kernel": kernel,
+                    "strict_int4": strict_int4,
                     "q_proj_type": type(q_proj).__name__ if q_proj is not None else None,
                     "q_proj_cpu_type": type(q_proj_cpu).__name__ if q_proj_cpu is not None else None,
-                    "has_q_proj_cpu_weight": hasattr(q_proj_cpu, "weight_cpu") if q_proj_cpu is not None else False,
-                    "q_proj_cpu_device": str(getattr(getattr(q_proj_cpu, "weight_cpu", None), "device", None)),
-                    "q_proj_cpu_param_count": len(list(q_proj_cpu.parameters(recurse=False))) if q_proj_cpu is not None else None,
+                    "q_proj_cpu_param_count": q_proj_cpu_param_count,
                     "q_proj_has_weight": hasattr(q_proj, "weight") if q_proj is not None else False,
+                    "has_int4_weight": has_int4_weight,
+                    "has_q_scales": has_q_scales,
+                    "has_fp32_ref": has_fp32_ref,
+                    "q_weight_device": str(getattr(q_weight, "device", None)),
+                    "q_scales_device": str(getattr(q_scales, "device", None)),
+                    "fp32_ref_device": str(getattr(fp32_ref, "device", None)),
+                    "q_weight_shape": tuple(q_weight.shape) if torch.is_tensor(q_weight) else None,
+                    "q_scales_shape": tuple(q_scales.shape) if torch.is_tensor(q_scales) else None,
+                    "fp32_ref_shape": tuple(fp32_ref.shape) if torch.is_tensor(fp32_ref) else None,
+                    "forward_calls": int(getattr(q_proj_cpu, "forward_calls", 0)) if q_proj_cpu is not None else 0,
+                    "forward_tokens": int(getattr(q_proj_cpu, "forward_tokens", 0)) if q_proj_cpu is not None else 0,
+                    "q4_forward_calls": int(getattr(q_proj_cpu, "q4_forward_calls", 0)) if q_proj_cpu is not None else 0,
+                    "q4_forward_vectors": int(getattr(q_proj_cpu, "q4_forward_vectors", 0)) if q_proj_cpu is not None else 0,
+                    "fp32_fallback_calls": int(getattr(q_proj_cpu, "fp32_fallback_calls", 0)) if q_proj_cpu is not None else 0,
+                    "fp32_fallback_vectors": int(getattr(q_proj_cpu, "fp32_fallback_vectors", 0)) if q_proj_cpu is not None else 0,
                 }
             )
 
-    print(f"[CPUQ:decode-only:post-generate] good={good}, bad={len(bad)}, total_forward_calls={total_forward_calls}, total_forward_tokens={total_forward_tokens}", flush=True)
+    strict_int4_ok = (
+        len(layers_strict_int4) > 0
+        and total_q4_weight_bytes > 0
+        and total_fp32_ref_bytes == 0
+        and total_q4_forward_calls > 0
+        and total_q4_forward_vectors > 0
+        and total_fp32_fallback_calls == 0
+        and total_fp32_fallback_vectors == 0
+        and len(bad) == 0
+    )
+
+    print(
+        f"[CPUQ:decode-only:post-generate] "
+        f"good={good}, bad={len(bad)}, "
+        f"total_forward_calls={total_forward_calls}, "
+        f"total_forward_tokens={total_forward_tokens}, "
+        f"total_q4_forward_calls={total_q4_forward_calls}, "
+        f"total_q4_forward_vectors={total_q4_forward_vectors}, "
+        f"total_fp32_fallback_calls={total_fp32_fallback_calls}, "
+        f"total_fp32_fallback_vectors={total_fp32_fallback_vectors}, "
+        f"total_fp32_ref_bytes={total_fp32_ref_bytes}, "
+        f"total_q4_weight_bytes={total_q4_weight_bytes}, "
+        f"total_q4_scale_bytes={total_q4_scale_bytes}, "
+        f"strict_int4_ok={strict_int4_ok}",
+        flush=True,
+    )
+
+    if layers_with_fp32_ref:
+        print(
+            f"[CPUQ:decode-only:fp32-ref-leftover] "
+            f"layers={layers_with_fp32_ref[:16]} "
+            f"count={len(layers_with_fp32_ref)}",
+            flush=True,
+        )
+
+    if layers_missing_int4_weight:
+        print(
+            f"[CPUQ:decode-only:missing-int4-weight] "
+            f"layers={layers_missing_int4_weight[:16]} "
+            f"count={len(layers_missing_int4_weight)}",
+            flush=True,
+        )
+
     return {
         "good": good,
         "bad": len(bad),
         "bad_modules": bad[:16],
+
         "total_forward_calls": total_forward_calls,
         "total_forward_tokens": total_forward_tokens,
-    }
+        "total_q4_forward_calls": total_q4_forward_calls,
+        "total_q4_forward_vectors": total_q4_forward_vectors,
+        "total_fp32_fallback_calls": total_fp32_fallback_calls,
+        "total_fp32_fallback_vectors": total_fp32_fallback_vectors,
 
+        "total_fp32_ref_bytes": total_fp32_ref_bytes,
+        "total_q4_weight_bytes": total_q4_weight_bytes,
+        "total_q4_scale_bytes": total_q4_scale_bytes,
+
+        "layers_with_fp32_ref": layers_with_fp32_ref,
+        "layers_with_int4_weight": layers_with_int4_weight,
+        "layers_missing_int4_weight": layers_missing_int4_weight,
+        "layers_strict_int4": layers_strict_int4,
+        "layers_non_strict_int4": layers_non_strict_int4,
+
+        "q_weight_devices": sorted(q_weight_devices),
+        "q_scale_devices": sorted(q_scale_devices),
+        "fp32_ref_devices": sorted(fp32_ref_devices),
+        "kernel_counts": kernel_counts,
+
+        "strict_int4_ok": strict_int4_ok,
+    }
 
 def verify_no_active_q_proj_parameters(model, pattern=r"\.self_attn\.q_proj\.weight$"):
     regex = re.compile(pattern)
@@ -699,6 +998,8 @@ def get_ds_model(
     cpu_q_debug=False,
     cpu_q_compute_dtype="fp32",
     cpu_q_mode="all",
+    cpu_q_kernel="fp32",
+    cpu_q_strict_int4=False,
 ):
     config = get_model_config(model_name)
     hidden_size = config.hidden_size
@@ -823,6 +1124,8 @@ def get_ds_model(
             store_dtype=q_cpu_dtype,
             debug=cpu_q_debug,
             decode_only=(cpu_q_mode == "decode"),
+            cpu_q_kernel=cpu_q_kernel,
+            cpu_q_strict_int4=cpu_q_strict_int4,
         )
 
     ds_engine._resident_kv_info = resident_kv_info
@@ -877,6 +1180,8 @@ def run_generation(
     cpu_q_debug=False,
     cpu_q_compute_dtype="fp32",
     cpu_q_mode="all",
+    cpu_q_kernel="fp32",
+    cpu_q_strict_int4=False,
 ):
     # Load tokenizer
     config = get_model_config(model_name)    
@@ -929,6 +1234,8 @@ def run_generation(
             bool(cpu_q_debug),
             cpu_q_compute_dtype,
             cpu_q_mode,
+            cpu_q_kernel=cpu_q_kernel,
+            cpu_q_strict_int4=cpu_q_strict_int4,
         )
     nvme_swapper = get_nvme_swapper(model)
     resident_kv_info = getattr(ds_engine, "_resident_kv_info", {"enabled": False})
@@ -1258,6 +1565,8 @@ def run_generation(
             "device": "cpu",
             "codec_name": hs_codec_name,
             "outlier_k": hs_outlier_k,
+            "cpu_q_kernel": cpu_q_kernel,
+            "cpu_q_strict_int4": bool(cpu_q_strict_int4),
         }
     if profile_runtime_summary is not None:
         profile_payload["values"]["hs_runtime"] = profile_runtime_summary
@@ -1487,6 +1796,18 @@ if __name__ == "__main__":
         choices=["fp32", "fp16", "bf16"],
         help="CPU dtype used by CPU Q projection. fp32 is safest; fp16/bf16 may be faster if supported.",
     )
+    parser.add_argument(
+        "--cpu-q-kernel",
+        type=str,
+        default="fp32",
+        choices=["fp32", "q4_0", "ggml_q4_0"],
+        help="CPU Q projection kernel: fp32 reference or q4_0 packed GEMV.",
+    )
+    parser.add_argument(
+        "--cpu-q-strict-int4",
+        action="store_true",
+        help="For q4_0/ggml_q4_0 CPU Q projection, do not keep fp32 fallback weight and raise if fallback path is hit.",
+    )
     args = parser.parse_args()
 
     if args.hs_offload and args.kv_offload:
@@ -1542,4 +1863,6 @@ if __name__ == "__main__":
         args.cpu_q_debug,
         args.cpu_q_compute_dtype,
         args.cpu_q_mode,
+        args.cpu_q_kernel,
+        args.cpu_q_strict_int4,
     )

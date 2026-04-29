@@ -1,6 +1,0 @@
-[sample 0]
-effective_prompt_len=7
-full_text:
-Paris is the capital city of France and is the largest city in the country. It is also the capital of the Ile-de-France region. The city is located on the Seine
-generated_text:
-France and is the largest city in the country. It is also the capital of the Ile-de-France region. The city is located on the Seine
