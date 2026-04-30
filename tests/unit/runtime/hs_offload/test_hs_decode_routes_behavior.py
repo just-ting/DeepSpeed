@@ -17,7 +17,12 @@ from types import MethodType
 import pytest
 import torch
 
-from deepspeed.runtime.hs_offload.runtime import HSAttentionRecomputeState, HSOffloadRuntime
+from deepspeed.runtime.hs_offload.runtime import (
+    HSAttentionRecomputeState,
+    HSOffloadRuntime,
+    HSRestoreTicket,
+)
+from deepspeed.runtime.hs_offload.staging import StagedRestore
 
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="HS route behavior tests require CUDA.")
@@ -89,16 +94,24 @@ def test_prepare_decode_attention_route_dispatch(
         batch_size=batch_size,
         past_len=past_len,
     )
-    runtime.restore_past_hidden = lambda layer_idx: type(
-        "RestorePayload",
-        (),
-        {
-            "layer_idx": int(layer_idx),
-            "slot_idx": 0,
-            "restored_hidden": restored_hidden,
-            "past_lens": torch.full((batch_size,), past_len, device="cuda", dtype=torch.long),
-        },
-    )()
+    restore_ticket = HSRestoreTicket(
+        layer_idx=int(fake_attn_module.layer_idx),
+        step=int(past_len),
+        staged_restore=StagedRestore(
+            layer_idx=int(fake_attn_module.layer_idx),
+            slot_idx=0,
+            restored_hidden=restored_hidden,
+            past_lens=torch.full((batch_size,), past_len, device="cuda", dtype=torch.long),
+        ),
+    )
+    runtime.submit_restore_ticket = lambda layer_idx: restore_ticket
+
+    def _wait_restore_ticket(ticket):
+        ticket.synchronized = True
+        ticket.consumed = True
+        return ticket.staged_restore
+
+    runtime.wait_restore_ticket = _wait_restore_ticket
 
     call_log = []
     _install_route_recorders(runtime, call_log)

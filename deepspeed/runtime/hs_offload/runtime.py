@@ -1,7 +1,7 @@
 import math
 import torch
 from dataclasses import dataclass
-from typing import Dict, Optional
+from typing import Any, Callable, Dict, Optional
 from deepspeed.utils import logger
 from .hidden_store import CPUHiddenStore
 from .staging import GPUStageManager, StagedRestore
@@ -25,6 +25,64 @@ class HSDecodeContext:
     past_lens: torch.Tensor
     restored_past_len: int
     selected_backend: str
+
+
+@dataclass
+class HSDecodeRequest:
+    bsz: int
+    q_len: int
+    position_ids: torch.Tensor
+    attention_mask: Optional[torch.Tensor]
+    output_attentions: bool = False
+
+
+@dataclass
+class HSWorkTicket:
+    kind: str
+    layer_idx: int
+    producer: Optional[Callable[[], Any]] = None
+    payload: Any = None
+    launched: bool = False
+    consumed: bool = False
+
+    @classmethod
+    def ready(cls, kind: str, layer_idx: int, payload: Any = None):
+        return cls(kind=kind, layer_idx=int(layer_idx), payload=payload, launched=True)
+
+    def launch(self):
+        if not self.launched and self.producer is not None:
+            self.payload = self.producer()
+            self.launched = True
+        return self.payload
+
+    def consume(self):
+        payload = self.launch()
+        self.consumed = True
+        return payload
+
+
+@dataclass
+class HSRestoreTicket:
+    layer_idx: int
+    step: int
+    staged_restore: StagedRestore
+    synchronized: bool = False
+    consumed: bool = False
+
+
+@dataclass
+class LayerOverlapTicket:
+    step: int
+    layer_idx: int
+    decode_request: HSDecodeRequest
+    restore_ticket: HSRestoreTicket
+    cpu_q_ticket: Optional[HSWorkTicket] = None
+    current_kv_ticket: Optional[HSWorkTicket] = None
+    weight_ticket: Optional[HSWorkTicket] = None
+    store_ticket: Optional[HSWorkTicket] = None
+    lease_active: bool = False
+    context_ready: bool = False
+    consumed: bool = False
 
 
 class HSOffloadRuntime:
@@ -65,6 +123,8 @@ class HSOffloadRuntime:
         self._active_forward_event = None
         self._prefill_forward_count = 0
         self._decode_forward_count = 0
+        self._submitted_decode_layer_work_count = 0
+        self._consumed_decode_layer_work_count = 0
 
     @staticmethod
     def _timing_pair():
@@ -238,13 +298,11 @@ class HSOffloadRuntime:
         self.prefetched_restores[layer_idx] = prefetched
         return prefetched
     
-    def restore_past_hidden(self, layer_idx: int):
-        """
-        Decode stage: read back all past hidden of the layer in CPU.
-        """
+    def submit_restore_ticket(self, layer_idx: int) -> HSRestoreTicket:
+        """Capture the prefetched restore state without synchronizing it yet."""
         if self.mode != "decode":
-            return None
-        
+            raise RuntimeError("[HSOffload] submit_restore_ticket() is only valid during decode.")
+
         prefetched = self.prefetched_restores.pop(layer_idx, None)
         if prefetched is None:
             prefetched = self._issue_prefetch(layer_idx)
@@ -255,13 +313,40 @@ class HSOffloadRuntime:
                 f"[HSOffload] Prefetched layer mismatch. Requested {layer_idx}, got {prefetched.layer_idx}."
             )
 
-        # Assure the hidden states of the layer in GPU
-        with nvtx_range(f"HS_RESTORE_SYNC_L{int(layer_idx)}_S{int(prefetched.slot_idx)}"):
-            self.staging.sync_compute_stream(prefetched.slot_idx)
-        
-        self._issue_prefetch(layer_idx + 1)
-        
-        return prefetched
+        return HSRestoreTicket(
+            layer_idx=int(layer_idx),
+            step=int(self.decode_past_len),
+            staged_restore=prefetched,
+        )
+
+    def wait_restore_ticket(self, restore_ticket: HSRestoreTicket) -> StagedRestore:
+        """Synchronize a restore ticket onto the current compute stream once."""
+        if restore_ticket.layer_idx != int(restore_ticket.staged_restore.layer_idx):
+            raise RuntimeError(
+                "[HSOffload] Restore ticket layer mismatch: "
+                f"ticket={restore_ticket.layer_idx}, staged={restore_ticket.staged_restore.layer_idx}."
+            )
+
+        if not restore_ticket.synchronized:
+            staged_restore = restore_ticket.staged_restore
+            with nvtx_range(
+                f"HS_RESTORE_SYNC_L{int(restore_ticket.layer_idx)}_S{int(staged_restore.slot_idx)}"
+            ):
+                self.staging.sync_compute_stream(staged_restore.slot_idx)
+            self._issue_prefetch(restore_ticket.layer_idx + 1)
+            restore_ticket.synchronized = True
+
+        restore_ticket.consumed = True
+        return restore_ticket.staged_restore
+
+    def restore_past_hidden(self, layer_idx: int):
+        """
+        Decode-stage compatibility wrapper around the new restore ticket API.
+        """
+        if self.mode != "decode":
+            return None
+        restore_ticket = self.submit_restore_ticket(layer_idx)
+        return self.wait_restore_ticket(restore_ticket)
 
     def _decode_kv_seq_len(self, bsz: int, q_len: int, attention_mask, past_lens: torch.Tensor) -> int:
         expected_kv_seq_len = int(past_lens.max().item()) + q_len
@@ -522,7 +607,7 @@ class HSOffloadRuntime:
             kv_seq_len=kv_seq_len,
         )
 
-    def prepare_decode_context(
+    def submit_decode_layer_work(
         self,
         attn_module,
         bsz: int,
@@ -530,7 +615,7 @@ class HSOffloadRuntime:
         position_ids,
         attention_mask,
         output_attentions=False,
-    ):
+    ) -> LayerOverlapTicket:
         if q_len != 1:
             raise NotImplementedError("[HSOffload] Shared-control-plane decode currently supports q_len=1 only.")
         if position_ids is None:
@@ -543,7 +628,36 @@ class HSOffloadRuntime:
         if getattr(attn_module, "layer_idx", None) is None:
             raise ValueError("[HSOffload] attention module is missing layer_idx.")
 
-        restored = self.restore_past_hidden(attn_module.layer_idx)
+        layer_idx = int(attn_module.layer_idx)
+        restore_ticket = self.submit_restore_ticket(layer_idx)
+        self._submitted_decode_layer_work_count += 1
+        return LayerOverlapTicket(
+            step=int(self.decode_past_len),
+            layer_idx=layer_idx,
+            decode_request=HSDecodeRequest(
+                bsz=int(bsz),
+                q_len=int(q_len),
+                position_ids=position_ids,
+                attention_mask=attention_mask,
+                output_attentions=bool(output_attentions),
+            ),
+            restore_ticket=restore_ticket,
+            weight_ticket=HSWorkTicket.ready("weight_prefetch", layer_idx),
+            store_ticket=HSWorkTicket.ready("hidden_store", layer_idx),
+        )
+
+    def _build_decode_context_from_restore(
+        self,
+        attn_module,
+        decode_request: HSDecodeRequest,
+        restored: StagedRestore,
+    ) -> HSDecodeContext:
+        bsz = int(decode_request.bsz)
+        q_len = int(decode_request.q_len)
+        position_ids = decode_request.position_ids
+        attention_mask = decode_request.attention_mask
+        output_attentions = bool(decode_request.output_attentions)
+
         if restored is None:
             raise RuntimeError(f"[HSOffload] Restore result for layer {attn_module.layer_idx} is missing.")
         h_gpu_past = restored.restored_hidden
@@ -626,6 +740,41 @@ class HSOffloadRuntime:
             restored_past_len=restored_past_len,
             selected_backend=selected_backend,
         )
+
+    def consume_decode_layer_work(self, layer_work: LayerOverlapTicket, attn_module) -> HSDecodeContext:
+        if layer_work.layer_idx != int(attn_module.layer_idx):
+            raise RuntimeError(
+                "[HSOffload] Layer overlap ticket mismatch: "
+                f"ticket={layer_work.layer_idx}, module={attn_module.layer_idx}."
+            )
+        restored = self.wait_restore_ticket(layer_work.restore_ticket)
+        context = self._build_decode_context_from_restore(
+            attn_module=attn_module,
+            decode_request=layer_work.decode_request,
+            restored=restored,
+        )
+        layer_work.context_ready = True
+        self._consumed_decode_layer_work_count += 1
+        return context
+
+    def prepare_decode_context(
+        self,
+        attn_module,
+        bsz: int,
+        q_len: int,
+        position_ids,
+        attention_mask,
+        output_attentions=False,
+    ):
+        layer_work = self.submit_decode_layer_work(
+            attn_module=attn_module,
+            bsz=bsz,
+            q_len=q_len,
+            position_ids=position_ids,
+            attention_mask=attention_mask,
+            output_attentions=output_attentions,
+        )
+        return self.consume_decode_layer_work(layer_work, attn_module)
 
     def finish_decode_attention(
         self,
@@ -742,6 +891,8 @@ class HSOffloadRuntime:
         self._active_forward_event = None
         self._prefill_forward_count = 0
         self._decode_forward_count = 0
+        self._submitted_decode_layer_work_count = 0
+        self._consumed_decode_layer_work_count = 0
 
     def profiler_summary(self):
         prefill_forward_time_s = self._event_pairs_time_seconds(self._prefill_forward_event_pairs)
@@ -757,6 +908,8 @@ class HSOffloadRuntime:
                 "decode_forward_gpu_time_s": decode_forward_time_s,
                 "decode_forward_count": float(self._decode_forward_count),
                 "decode_forward_avg_gpu_time_s": decode_forward_time_s / max(self._decode_forward_count, 1),
+                "decode_layer_work_submit_count": float(self._submitted_decode_layer_work_count),
+                "decode_layer_work_consume_count": float(self._consumed_decode_layer_work_count),
                 "cpu_encoded_bytes": float(self.store.cpu_encoded_bytes()),
                 "gpu_active_tail_live_bytes": float(self.store.gpu_active_tail_live_bytes()),
                 "gpu_active_tail_alloc_bytes": float(self.store.gpu_active_tail_alloc_bytes()),
@@ -815,6 +968,8 @@ class HSOffloadRuntime:
         self._short_decode_logged = False
         self._batched_decode_rebuild_logged = False
         self._last_completed_decode_past_len = 0
+        self._submitted_decode_layer_work_count = 0
+        self._consumed_decode_layer_work_count = 0
         self.reset_decode_backend_stats()
         if self._decode_observer is not None and hasattr(self._decode_observer, "reset"):
             self._decode_observer.reset()
