@@ -47,6 +47,25 @@ def _jsonable(value: Any) -> Any:
         return str(value)
 
 
+def _load_json_payload(path: Path) -> dict[str, Any]:
+    try:
+        loaded = json.loads(path.read_text(encoding="utf-8"))
+    except (FileNotFoundError, json.JSONDecodeError, OSError, TypeError, ValueError):
+        return {}
+    return loaded if isinstance(loaded, dict) else {}
+
+
+def _deep_merge_dicts(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any]:
+    merged = dict(base)
+    for key, value in override.items():
+        base_value = merged.get(key)
+        if isinstance(base_value, dict) and isinstance(value, dict):
+            merged[key] = _deep_merge_dicts(base_value, value)
+        else:
+            merged[key] = value
+    return merged
+
+
 class HSProfiler:
     def __init__(self) -> None:
         self.sections = defaultdict(
@@ -105,7 +124,10 @@ class HSProfiler:
             return
         target = Path(path or output_path())
         target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(json.dumps(self.summary(), indent=2, sort_keys=True), encoding="utf-8")
+        payload = self.summary()
+        if target.exists():
+            payload = _deep_merge_dicts(_load_json_payload(target), payload)
+        target.write_text(json.dumps(payload, indent=2, sort_keys=True), encoding="utf-8")
 
 
 _PROFILER = HSProfiler()

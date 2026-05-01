@@ -6,10 +6,16 @@ https://github.com/FMInference/FlexGen/blob/main/benchmark/hf_ds/hf_opt.py
 """
 
 import argparse
+import atexit
 import gc
 import json
 import os
 import re
+import threading
+import time
+from contextlib import nullcontext
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
 from pathlib import Path
 
 import torch
@@ -42,7 +48,10 @@ from deepspeed.runtime.test.zero_inference.utils import (
     write_benchmark_log,
 )
 
+from deepspeed.runtime.hs_offload import profiler as hs_profiler
+from deepspeed.runtime.hs_offload.profiler import enabled as hs_profile_enabled
 from deepspeed.runtime.hs_offload.profiler import nvtx_range as _hs_nvtx_range
+from deepspeed.runtime.hs_offload.zero_trace_adapter import attach_hs_zero_trace_adapter
 
 
 def semantic_nvtx_range(name: str):
@@ -53,6 +62,109 @@ def semantic_nvtx_mark(name: str) -> None:
     if torch.cuda.is_available():
         torch.cuda.nvtx.mark(str(name))
 
+
+_CPU_Q_ASYNC_EXECUTOR = None
+_CPU_Q_ASYNC_EXECUTOR_LOCK = threading.Lock()
+
+
+def _get_cpu_q_async_workers() -> int:
+    raw = os.environ.get("HS_CPU_Q_ASYNC_WORKERS", "1").strip()
+    try:
+        return max(1, int(raw))
+    except ValueError:
+        return 1
+
+
+def _get_cpu_q_async_executor() -> ThreadPoolExecutor:
+    global _CPU_Q_ASYNC_EXECUTOR
+    with _CPU_Q_ASYNC_EXECUTOR_LOCK:
+        if _CPU_Q_ASYNC_EXECUTOR is None:
+            _CPU_Q_ASYNC_EXECUTOR = ThreadPoolExecutor(
+                max_workers=_get_cpu_q_async_workers(),
+                thread_name_prefix="hs-cpu-q",
+            )
+        return _CPU_Q_ASYNC_EXECUTOR
+
+
+def _shutdown_cpu_q_async_executor() -> None:
+    global _CPU_Q_ASYNC_EXECUTOR
+    with _CPU_Q_ASYNC_EXECUTOR_LOCK:
+        executor = _CPU_Q_ASYNC_EXECUTOR
+        _CPU_Q_ASYNC_EXECUTOR = None
+    if executor is not None:
+        executor.shutdown(wait=True, cancel_futures=False)
+
+
+atexit.register(_shutdown_cpu_q_async_executor)
+
+
+@dataclass
+class _CPUQAsyncSlot:
+    slot_idx: int
+    hidden_cpu: torch.Tensor = None
+    output_cpu: torch.Tensor = None
+    output_gpu: torch.Tensor = None
+    d2h_event: torch.cuda.Event = None
+    h2d_event: torch.cuda.Event = None
+    release_event: torch.cuda.Event = None
+    in_use: bool = False
+    pending_release: bool = False
+
+
+class CPUQAsyncTicket:
+    def __init__(
+        self,
+        owner,
+        slot: _CPUQAsyncSlot,
+        batch_size: int,
+        q_len: int,
+        prefix: str,
+        future,
+    ):
+        self.owner = owner
+        self.slot = slot
+        self.batch_size = int(batch_size)
+        self.q_len = int(q_len)
+        self.prefix = prefix
+        self.future = future
+        self.result_tensor = None
+        self.completed = False
+        self.released = False
+
+    def wait(self) -> torch.Tensor:
+        if self.completed:
+            return self.result_tensor
+
+        wait_started_at = time.perf_counter()
+        with semantic_nvtx_range(f"{self.prefix}_WAIT"):
+            self.result_tensor = self.future.result()
+        wait_elapsed_s = time.perf_counter() - wait_started_at
+
+        self.completed = True
+        self.owner._record_async_wait(wait_elapsed_s)
+        hs_profiler.add_counter("cpu_q_async_wait_count", 1.0)
+        hs_profiler.add_duration("cpu_q_async_wait", wait_elapsed_s)
+        return self.result_tensor
+
+    def release(self, stream: torch.cuda.Stream = None) -> None:
+        if self.released:
+            return
+        if not self.completed:
+            self.wait()
+
+        self.owner._release_async_slot(self.slot, stream=stream)
+        self.released = True
+
+
+class CPUQImmediateTicket:
+    def __init__(self, tensor: torch.Tensor):
+        self.tensor = tensor
+
+    def wait(self) -> torch.Tensor:
+        return self.tensor
+
+    def release(self, stream: torch.cuda.Stream = None) -> None:
+        del stream
 
 def maybe_mkdir(path_str):
     if not path_str:
@@ -87,6 +199,42 @@ def mean_or_none(values):
     if not values:
         return None
     return float(sum(values) / len(values))
+
+
+def build_hs_overlap_profile(
+    cpu_q_async: bool,
+    hidden_prefetch_overlap: bool,
+    async_hidden_offload: bool,
+    async_hidden_compression: bool,
+):
+    enabled_features = []
+    if cpu_q_async:
+        enabled_features.append("cpu_q_async")
+    if hidden_prefetch_overlap:
+        enabled_features.append("hidden_prefetch_overlap")
+    if async_hidden_offload:
+        enabled_features.append("async_hidden_offload")
+    if async_hidden_compression:
+        enabled_features.append("async_hidden_compression")
+
+    if not enabled_features:
+        variant_id = "base"
+        variant_label = "Base"
+    else:
+        variant_id = "base_" + "_".join(enabled_features)
+        variant_label = "Base + " + " + ".join(enabled_features)
+
+    return {
+        "variant_id": variant_id,
+        "variant_label": variant_label,
+        "enabled_features": enabled_features,
+        "flags": {
+            "cpu_q_async": bool(cpu_q_async),
+            "hidden_prefetch_overlap": bool(hidden_prefetch_overlap),
+            "async_hidden_offload": bool(async_hidden_offload),
+            "async_hidden_compression": bool(async_hidden_compression),
+        },
+    }
 
 
 def build_generated_text_report(full_texts, generated_texts, effective_prompt_lens):
@@ -132,6 +280,150 @@ def get_runtime_backend_policy(runtime):
     return runtime.decode_backend_policy()
 
 
+def get_zero_trace_adapter_profile_summary(ds_engine):
+    if ds_engine is None:
+        return None
+    adapter = getattr(ds_engine, "_hs_zero_trace_adapter", None)
+    if adapter is None:
+        root_model = getattr(ds_engine, "module", None)
+        adapter = getattr(root_model, "_hs_zero_trace_adapter", None) if root_model is not None else None
+    if adapter is None or not hasattr(adapter, "profile_summary"):
+        return None
+    return adapter.profile_summary()
+
+
+def _get_zero_trace_forward_events(profile_summary, key: str, forward_idx: int):
+    if not isinstance(profile_summary, dict):
+        return []
+    payload = profile_summary.get(key, {})
+    if not isinstance(payload, dict):
+        return []
+    events = payload.get(str(forward_idx), payload.get(forward_idx, []))
+    return events if isinstance(events, list) else []
+
+
+def _get_zero_trace_forward_event(profile_summary, key: str, forward_idx: int):
+    if not isinstance(profile_summary, dict):
+        return {}
+    payload = profile_summary.get(key, {})
+    if not isinstance(payload, dict):
+        return {}
+    event = payload.get(str(forward_idx), payload.get(forward_idx, {}))
+    return event if isinstance(event, dict) else {}
+
+
+def print_zero_trace_decode_prefetch_summary(profile_summary):
+    if not isinstance(profile_summary, dict):
+        return
+
+    print("[HSZeroTraceAdapter] decode prefetch summary", flush=True)
+    for forward_idx in (1, 2):
+        prefetch_events = _get_zero_trace_forward_events(
+            profile_summary,
+            "decode_prefetch_events_by_forward",
+            forward_idx,
+        )
+        relevant_prefetch = _get_zero_trace_forward_event(
+            profile_summary,
+            "decode_first_relevant_prefetch_by_forward",
+            forward_idx,
+        )
+        relevant_fetch = _get_zero_trace_forward_event(
+            profile_summary,
+            "decode_first_relevant_fetch_by_forward",
+            forward_idx,
+        )
+
+        if not prefetch_events:
+            print(
+                f"[HSZeroTraceAdapter] decode_token_{forward_idx}: no prefetch events captured",
+                flush=True,
+            )
+            continue
+
+        print(
+            f"[HSZeroTraceAdapter] decode_token_{forward_idx}: captured {len(prefetch_events)} prefetch events",
+            flush=True,
+        )
+        for event_idx, event in enumerate(prefetch_events):
+            param_names = event.get("param_names", [])
+            print(
+                f"  prefetch[{event_idx}] step={event.get('step_id')} "
+                f"offset_ms={event.get('offset_ms')} module={event.get('current_submodule_name')} "
+                f"params={param_names}",
+                flush=True,
+            )
+
+        if relevant_prefetch.get("seen"):
+            print(
+                f"  first_relevant_prefetch step={relevant_prefetch.get('step_id')} "
+                f"offset_ms={relevant_prefetch.get('offset_ms')} params={relevant_prefetch.get('param_names', [])}",
+                flush=True,
+            )
+        else:
+            print("  first_relevant_prefetch: not observed", flush=True)
+
+        if relevant_fetch.get("seen"):
+            print(
+                f"  first_relevant_fetch step={relevant_fetch.get('step_id')} "
+                f"offset_ms={relevant_fetch.get('offset_ms')} params={relevant_fetch.get('param_names', [])}",
+                flush=True,
+            )
+        else:
+            print("  first_relevant_fetch: not observed", flush=True)
+
+
+def _bytes_to_mb(value) -> float:
+    return float(value) / (1024.0 * 1024.0)
+
+
+def print_decode_gpu_layer_stats_summary(stats_summary, print_tokens: int = 2):
+    if not isinstance(stats_summary, dict):
+        return
+
+    tokens = stats_summary.get("tokens", {})
+    if not isinstance(tokens, dict) or not tokens:
+        print("[HSGPUStats] no decode GPU layer stats captured", flush=True)
+        return
+
+    sample_interval_ms = stats_summary.get("sample_interval_ms")
+    device_index = stats_summary.get("device_index")
+    print(
+        f"[HSGPUStats] decode layer stats sample_interval_ms={sample_interval_ms} "
+        f"device_index={device_index}",
+        flush=True,
+    )
+
+    token_indices = sorted(int(token_idx) for token_idx in tokens.keys())[: max(int(print_tokens), 0)]
+    for token_idx in token_indices:
+        token_payload = tokens.get(str(token_idx), {})
+        if not isinstance(token_payload, dict):
+            continue
+        decode_past_len = token_payload.get("decode_past_len")
+        print(
+            f"[HSGPUStats] decode_token_{token_idx} decode_past_len={decode_past_len}",
+            flush=True,
+        )
+        layers = token_payload.get("layers", {})
+        for layer_idx in sorted(int(layer_idx) for layer_idx in layers.keys()):
+            layer_payload = layers.get(str(layer_idx), {})
+            if not isinstance(layer_payload, dict):
+                continue
+            print(
+                f"  L{layer_idx:02d} "
+                f"alloc_avg={_bytes_to_mb(layer_payload.get('alloc_bytes_avg', 0.0)):.2f}MB "
+                f"alloc_max={_bytes_to_mb(layer_payload.get('alloc_bytes_max', 0.0)):.2f}MB "
+                f"reserved_avg={_bytes_to_mb(layer_payload.get('reserved_bytes_avg', 0.0)):.2f}MB "
+                f"reserved_max={_bytes_to_mb(layer_payload.get('reserved_bytes_max', 0.0)):.2f}MB "
+                f"gpu_util_avg={float(layer_payload.get('gpu_util_avg', 0.0)):.2f}% "
+                f"gpu_util_max={float(layer_payload.get('gpu_util_max', 0.0)):.2f}% "
+                f"mem_util_avg={float(layer_payload.get('memory_util_avg', 0.0)):.2f}% "
+                f"mem_util_max={float(layer_payload.get('memory_util_max', 0.0)):.2f}% "
+                f"samples={int(layer_payload.get('sample_count', 0))}",
+                flush=True,
+            )
+
+
 def get_nvme_swapper(model):
     from deepspeed.inference.quantization.utils import get_AsyncPartitionedParameterSwapper
 
@@ -156,6 +448,7 @@ def _append_unique_persistent_parameters(owner, params):
 def _release_nvme_partitions_for_resident_params(params):
     try:
         from deepspeed.runtime.zero.offload_config import OffloadDeviceEnum
+        from deepspeed.runtime.swap_tensor.partitioned_param_swapper import PartitionedParamStatus
     except Exception:
         return
 
@@ -165,11 +458,271 @@ def _release_nvme_partitions_for_resident_params(params):
         if (
             getattr(ds_tensor, "final_location", None) == OffloadDeviceEnum.nvme
             and getattr(p, "nvme_swapper", None) is not None
+            and getattr(ds_tensor, "status", None) == PartitionedParamStatus.AVAILABLE
         ):
             nvme_params.append(p)
 
     if nvme_params:
         nvme_params[0].nvme_swapper.remove_partition_and_release_buffers(nvme_params)
+
+
+def _zero_param_status_matches(status, expected_name: str) -> bool:
+    if status is None:
+        return False
+    name = getattr(status, "name", None)
+    if name is not None:
+        return name == expected_name
+    return str(status).endswith(expected_name)
+
+
+def _zero_param_requires_nvme_swap_in(param) -> bool:
+    try:
+        from deepspeed.runtime.zero.offload_config import OffloadDeviceEnum
+        from deepspeed.runtime.swap_tensor.partitioned_param_swapper import PartitionedParamStatus
+    except Exception:
+        return False
+
+    ds_tensor = getattr(param, "ds_tensor", None)
+    return (
+        ds_tensor is not None
+        and getattr(ds_tensor, "final_location", None) == OffloadDeviceEnum.nvme
+        and getattr(param, "nvme_swapper", None) is not None
+        and getattr(ds_tensor, "status", None) == PartitionedParamStatus.NOT_AVAILABLE
+    )
+
+
+def _is_zero_param_available_on_cuda(param) -> bool:
+    data = getattr(param, "data", None)
+    device = getattr(data, "device", None)
+    expected_device_type = "cuda" if torch.cuda.is_available() else getattr(device, "type", None)
+    return (
+        bool(getattr(param, "ds_persist", False))
+        and _zero_param_status_matches(getattr(param, "ds_status", None), "AVAILABLE")
+        and getattr(device, "type", None) == expected_device_type
+    )
+
+
+def _iter_zero_param_all_gather_batches(params):
+    unique_params = []
+    seen = set()
+    for param in params:
+        key = id(param)
+        if key in seen:
+            continue
+        unique_params.append(param)
+        seen.add(key)
+
+    ordered_params = sorted(
+        unique_params,
+        key=lambda p: int(getattr(p, "ds_id", -1)),
+    )
+
+    batches = []
+    current_batch = []
+    current_swapper = None
+    current_swap_budget = 0
+    current_swap_count = 0
+
+    for param in ordered_params:
+        requires_nvme_swap_in = _zero_param_requires_nvme_swap_in(param)
+        param_swapper = getattr(param, "nvme_swapper", None) if requires_nvme_swap_in else None
+        param_swap_budget = (
+            max(1, int(param_swapper.available_swap_in_buffers()))
+            if requires_nvme_swap_in
+            else 0
+        )
+
+        must_flush = False
+        if requires_nvme_swap_in:
+            if current_swapper is not None and param_swapper is not current_swapper:
+                must_flush = True
+            elif current_swap_count >= current_swap_budget:
+                must_flush = True
+
+        if must_flush and current_batch:
+            batches.append(current_batch)
+            current_batch = []
+            current_swapper = None
+            current_swap_budget = 0
+            current_swap_count = 0
+
+        current_batch.append(param)
+        if requires_nvme_swap_in:
+            if current_swapper is None:
+                current_swapper = param_swapper
+                current_swap_budget = param_swap_budget
+            current_swap_count += 1
+
+    if current_batch:
+        batches.append(current_batch)
+    return batches
+
+
+def _materialize_zero_params_in_batches(params):
+    for batch in _iter_zero_param_all_gather_batches(params):
+        if not batch:
+            continue
+        with torch.no_grad():
+            batch[0].all_gather(batch)
+        if torch.cuda.is_available():
+            torch.cuda.synchronize()
+        _release_nvme_partitions_for_resident_params(batch)
+
+
+class DecodeResidencyController:
+    """Arms decode-time K/V residency during prefill and tracks adaptation state."""
+
+    def __init__(
+        self,
+        ds_engine,
+        pattern=r"\.self_attn\.(k_proj|v_proj)\.weight$",
+        debug=False,
+    ):
+        self.ds_engine = ds_engine
+        self.pattern = pattern
+        self.debug = bool(debug)
+        self.prefill_kv_keep_attempted_layer_indices = []
+        self.prefill_kv_keep_committed_layer_indices = []
+        self.prefill_kv_keep_live_bytes = 0
+        self.decode_keep_fallback_layer_indices = []
+        self.decode_keep_transition_ms = 0.0
+        self._decode_layout_prepared = False
+
+        regex = re.compile(pattern)
+        named = list(ds_engine.module.named_parameters())
+        selected = [(name, p) for name, p in named if regex.search(name)]
+        if not selected:
+            sample_names = [name for name, _ in named[:20]]
+            raise RuntimeError(
+                f"--resident-kv did not match any parameters with pattern={pattern!r}. "
+                f"First parameter names: {sample_names}"
+            )
+
+        non_zero = [name for name, p in selected if not hasattr(p, "ds_id")]
+        if non_zero:
+            raise RuntimeError(
+                "--resident-kv must run after deepspeed.initialize() with ZeRO-3. "
+                f"Matched non-ZeRO params: {non_zero[:8]}"
+            )
+
+        self.layer_to_entries = {}
+        self.param_names = []
+        self.param_numel = 0
+        self.approx_live_bytes = 0
+        for name, param in selected:
+            match = re.search(r"\.layers\.(\d+)\.self_attn\.(k_proj|v_proj)\.weight$", name)
+            if match is None:
+                raise RuntimeError(
+                    f"[DecodeResidencyController] Could not infer layer index from resident K/V parameter name {name!r}."
+                )
+            layer_idx = int(match.group(1))
+            self.layer_to_entries.setdefault(layer_idx, []).append((name, param))
+            self.param_names.append(name)
+            numel = int(getattr(param, "ds_numel", param.numel()))
+            self.param_numel += numel
+            self.approx_live_bytes += numel * max(int(param.element_size()), 1)
+
+        self.layer_count = len(self.layer_to_entries)
+        self.optimizer = getattr(ds_engine, "optimizer", None)
+        self.parameter_offload = getattr(self.optimizer, "parameter_offload", None)
+        for layer_idx in sorted(self.layer_to_entries):
+            self._arm_layer_prefill_keep(layer_idx)
+
+    def _layer_params(self, layer_idx: int):
+        return [param for _, param in self.layer_to_entries.get(int(layer_idx), [])]
+
+    def _mark_layer_decode_resident(self, layer_idx: int) -> bool:
+        entries = self.layer_to_entries.get(int(layer_idx))
+        if not entries:
+            return False
+
+        params = [param for _, param in entries]
+        for name, param in entries:
+            param.ds_persist = True
+            param._hs_resident_kv = True
+            param._hs_resident_kv_name = name
+
+        _append_unique_persistent_parameters(self.optimizer, params)
+        _append_unique_persistent_parameters(self.parameter_offload, params)
+        _release_nvme_partitions_for_resident_params(params)
+        return True
+
+    def _arm_layer_prefill_keep(self, layer_idx: int) -> bool:
+        entries = self.layer_to_entries.get(int(layer_idx))
+        if not entries:
+            return False
+        if int(layer_idx) in self.prefill_kv_keep_committed_layer_indices:
+            return True
+
+        params = [param for _, param in entries]
+        self._mark_layer_decode_resident(int(layer_idx))
+
+        if int(layer_idx) not in self.prefill_kv_keep_attempted_layer_indices:
+            self.prefill_kv_keep_attempted_layer_indices.append(int(layer_idx))
+        if int(layer_idx) not in self.prefill_kv_keep_committed_layer_indices:
+            self.prefill_kv_keep_committed_layer_indices.append(int(layer_idx))
+            self.prefill_kv_keep_live_bytes += sum(
+                int(getattr(param, "ds_numel", param.numel())) * max(int(param.element_size()), 1)
+                for param in params
+            )
+
+        if self.debug:
+            print(
+                f"[DecodeResidencyController] layer={int(layer_idx)} armed decode K/V keep for "
+                f"{[name for name, _ in entries]}",
+                flush=True,
+            )
+        return True
+
+    def _layer_needs_decode_fallback(self, layer_idx: int) -> bool:
+        params = self._layer_params(layer_idx)
+        if not params:
+            return False
+        return any(not _is_zero_param_available_on_cuda(param) for param in params)
+
+    def maybe_keep_prefill_kv(self, layer_idx: int) -> bool:
+        return self._arm_layer_prefill_keep(int(layer_idx))
+
+    def prepare_decode_layout_once(self):
+        if self._decode_layout_prepared:
+            return False
+        started_at = time.perf_counter()
+        self.decode_keep_fallback_layer_indices = []
+
+        fallback_params = []
+        for layer_idx in sorted(self.layer_to_entries):
+            if not self._layer_needs_decode_fallback(layer_idx):
+                continue
+            self._mark_layer_decode_resident(layer_idx)
+            fallback_params.extend(self._layer_params(layer_idx))
+            self.decode_keep_fallback_layer_indices.append(int(layer_idx))
+
+        if fallback_params:
+            _materialize_zero_params_in_batches(fallback_params)
+
+        self.decode_keep_transition_ms += float((time.perf_counter() - started_at) * 1000.0)
+        self._decode_layout_prepared = True
+        return True
+
+    def summary(self):
+        return {
+            "enabled": True,
+            "mode": "prefill_keep_decode_adaptation",
+            "pattern": self.pattern,
+            "layer_count": int(self.layer_count),
+            "param_count": len(self.param_names),
+            "param_names": list(self.param_names),
+            "param_numel": int(self.param_numel),
+            "approx_live_bytes": int(self.approx_live_bytes),
+            "prefill_kv_keep_attempted_layers": int(len(self.prefill_kv_keep_attempted_layer_indices)),
+            "prefill_kv_keep_attempted_layer_indices": list(self.prefill_kv_keep_attempted_layer_indices),
+            "prefill_kv_keep_committed_layers": int(len(self.prefill_kv_keep_committed_layer_indices)),
+            "prefill_kv_keep_committed_layer_indices": list(self.prefill_kv_keep_committed_layer_indices),
+            "prefill_kv_keep_live_bytes": int(self.prefill_kv_keep_live_bytes),
+            "decode_keep_fallback_layers": int(len(self.decode_keep_fallback_layer_indices)),
+            "decode_keep_fallback_layer_indices": list(self.decode_keep_fallback_layer_indices),
+            "decode_keep_transition_ms": float(self.decode_keep_transition_ms),
+        }
 
 
 def make_zero_kv_resident(
@@ -286,8 +839,22 @@ def verify_resident_kv_after_generate(model):
                     }
                 )
 
-    print(f"[ResidentKV:post-generate] good={good}, bad={len(bad)}", flush=True)
-    return {"good": good, "bad": len(bad), "bad_params": bad[:16]}
+    controller = getattr(getattr(model, "model", None), "_hs_decode_residency_controller", None)
+    summary = controller.summary() if controller is not None else {}
+
+    print(
+        f"[ResidentKV:post-generate] good={good}, bad={len(bad)}, "
+        f"prefill_kv_keep_attempted_layers={summary.get('prefill_kv_keep_attempted_layers', 0)}, "
+        f"prefill_kv_keep_committed_layers={summary.get('prefill_kv_keep_committed_layers', 0)}, "
+        f"decode_keep_fallback_layers={summary.get('decode_keep_fallback_layers', 0)}",
+        flush=True,
+    )
+    return {
+        "good": good,
+        "bad": len(bad),
+        "bad_params": bad[:16],
+        **summary,
+    }
 
 def patch_zero_parameter_container_for_late_module(module):
     """
@@ -341,6 +908,8 @@ class CPUQProjection(nn.Module):
         name: str = "",
         kernel: str = "fp32",
         strict_int4: bool = False,
+        async_enabled: bool = False,
+        async_slots: int = 2,
     ):
         super().__init__()
         self.name = name
@@ -436,80 +1005,394 @@ class CPUQProjection(nn.Module):
         self.fp32_fallback_calls = 0
 
         self.layer_idx = _infer_layer_idx_from_q_proj_name(name)
+        self.async_enabled = bool(async_enabled)
+        self.async_slots = max(1, int(async_slots))
+        self.async_submit_calls = 0
+        self.async_submit_tokens = 0
+        self.async_wait_calls = 0
+        self.async_release_calls = 0
+        self.async_complete_calls = 0
+        self.async_sync_path_calls = 0
+        self.async_slot_wait_calls = 0
+        self.async_wait_total_s = 0.0
+        self.async_linear_total_s = 0.0
+        self.async_total_total_s = 0.0
+        self.async_slot_wait_total_s = 0.0
+        self.async_inflight_peak = 0
+        self._async_inflight = 0
+        self._async_state_lock = threading.Lock()
+        self._async_copy_stream = None
+        self._async_copy_stream_device = None
+        self._async_slots_state = [_CPUQAsyncSlot(slot_idx=i) for i in range(self.async_slots)]
+        self._async_d2h_event_pairs = []
+        self._async_h2d_event_pairs = []
 
-    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+    @staticmethod
+    def _timing_pair():
+        if not hs_profile_enabled():
+            return None
+        return torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
+
+    @staticmethod
+    def _record_start(pair, stream):
+        if pair is not None:
+            pair[0].record(stream)
+
+    @staticmethod
+    def _record_end(pair, stream, sink):
+        if pair is not None:
+            pair[1].record(stream)
+            sink.append(pair)
+
+    @staticmethod
+    def _event_pairs_time_seconds(event_pairs) -> float:
+        total_ms = 0.0
+        for start_event, end_event in event_pairs:
+            end_event.synchronize()
+            total_ms += float(start_event.elapsed_time(end_event))
+        return total_ms / 1000.0
+
+    def _prefix(self) -> str:
+        if self.layer_idx >= 0:
+            return f"Q_PROJ_CPU_L{self.layer_idx}"
+        return "Q_PROJ_CPU"
+
+    def _target_dtype(self) -> torch.dtype:
+        if self.kernel in ("q4_0", "ggml_q4_0"):
+            return torch.float32
+        return self.compute_dtype
+
+    def _record_forward_invocation(self, hidden_states: torch.Tensor) -> None:
         self.forward_calls += 1
         self.forward_tokens += int(hidden_states.shape[0] * hidden_states.shape[1])
 
+    def _record_async_wait(self, wait_elapsed_s: float) -> None:
+        with self._async_state_lock:
+            self.async_wait_calls += 1
+            self.async_wait_total_s += float(wait_elapsed_s)
+
+    def _record_async_slot_wait(self, slot_wait_s: float) -> None:
+        with self._async_state_lock:
+            self.async_slot_wait_calls += 1
+            self.async_slot_wait_total_s += float(slot_wait_s)
+
+    def _record_async_worker_complete(self, total_s: float, linear_s: float) -> None:
+        with self._async_state_lock:
+            self.async_complete_calls += 1
+            self.async_total_total_s += float(total_s)
+            self.async_linear_total_s += float(linear_s)
+
+    def _ensure_async_copy_stream(self, device: torch.device) -> torch.cuda.Stream:
+        device_key = (device.type, device.index if device.index is not None else 0)
+        if self._async_copy_stream is None or self._async_copy_stream_device != device_key:
+            with torch.cuda.device(device):
+                self._async_copy_stream = torch.cuda.Stream(device=device)
+            self._async_copy_stream_device = device_key
+        return self._async_copy_stream
+
+    def _can_submit_async(self, hidden_states: torch.Tensor) -> bool:
+        return (
+            self.async_enabled
+            and torch.cuda.is_available()
+            and hidden_states.is_cuda
+            and hidden_states.dim() == 3
+            and int(hidden_states.shape[1]) == 1
+        )
+
+    def _ensure_async_slot_buffers(
+        self,
+        slot: _CPUQAsyncSlot,
+        batch_size: int,
+        q_len: int,
+        target_dtype: torch.dtype,
+        out_device: torch.device,
+        out_dtype: torch.dtype,
+    ) -> None:
+        hidden_shape = (int(batch_size), int(q_len), self.in_features)
+        output_shape = (int(batch_size), int(q_len), self.out_features)
+
+        if (
+            slot.hidden_cpu is None
+            or tuple(slot.hidden_cpu.shape) != hidden_shape
+            or slot.hidden_cpu.dtype != target_dtype
+            or not slot.hidden_cpu.is_pinned()
+        ):
+            slot.hidden_cpu = torch.empty(hidden_shape, dtype=target_dtype, device="cpu", pin_memory=True)
+
+        if (
+            slot.output_cpu is None
+            or tuple(slot.output_cpu.shape) != output_shape
+            or slot.output_cpu.dtype != target_dtype
+            or not slot.output_cpu.is_pinned()
+        ):
+            slot.output_cpu = torch.empty(output_shape, dtype=target_dtype, device="cpu", pin_memory=True)
+
+        if (
+            slot.output_gpu is None
+            or tuple(slot.output_gpu.shape) != output_shape
+            or slot.output_gpu.dtype != out_dtype
+            or slot.output_gpu.device != out_device
+        ):
+            slot.output_gpu = torch.empty(output_shape, dtype=out_dtype, device=out_device)
+
+        if slot.d2h_event is None:
+            slot.d2h_event = torch.cuda.Event()
+        if slot.h2d_event is None:
+            slot.h2d_event = torch.cuda.Event()
+
+    def _try_acquire_async_slot_locked(self):
+        for slot in self._async_slots_state:
+            if slot.in_use:
+                continue
+            if slot.release_event is not None:
+                if slot.release_event.query():
+                    slot.release_event = None
+                    slot.pending_release = False
+                else:
+                    continue
+            slot.in_use = True
+            slot.pending_release = False
+            self._async_inflight += 1
+            self.async_inflight_peak = max(self.async_inflight_peak, self._async_inflight)
+            return slot
+        return None
+
+    def _acquire_async_slot(self, prefix: str):
+        with self._async_state_lock:
+            slot = self._try_acquire_async_slot_locked()
+            blocking_event = None
+            blocking_slot = None
+            if slot is None and self._async_slots_state:
+                blocking_slot = self._async_slots_state[0]
+                blocking_event = blocking_slot.release_event
+                if blocking_event is None:
+                    raise RuntimeError(
+                        "[CPUQProjection] All async slots are still live and no release event was recorded. "
+                        "This indicates a missing ticket release on the decode critical path."
+                    )
+
+        if slot is not None:
+            return slot
+
+        wait_started_at = time.perf_counter()
+        with semantic_nvtx_range(f"{prefix}_SLOT_WAIT"):
+            blocking_event.synchronize()
+        wait_elapsed_s = time.perf_counter() - wait_started_at
+        self._record_async_slot_wait(wait_elapsed_s)
+        hs_profiler.add_counter("cpu_q_async_slot_wait_count", 1.0)
+        hs_profiler.add_duration("cpu_q_async_slot_wait", wait_elapsed_s)
+
+        with self._async_state_lock:
+            if blocking_slot is None:
+                raise RuntimeError("[CPUQProjection] Async slot wait completed without a target slot.")
+            blocking_slot.release_event = None
+            blocking_slot.pending_release = False
+            blocking_slot.in_use = True
+            self._async_inflight += 1
+            self.async_inflight_peak = max(self.async_inflight_peak, self._async_inflight)
+            return blocking_slot
+
+    def _release_async_slot(self, slot: _CPUQAsyncSlot, stream: torch.cuda.Stream = None) -> None:
+        if slot.output_gpu is not None and slot.output_gpu.is_cuda:
+            if stream is None:
+                stream = torch.cuda.current_stream(device=slot.output_gpu.device)
+            release_event = torch.cuda.Event()
+            release_event.record(stream)
+        else:
+            release_event = None
+
+        with self._async_state_lock:
+            slot.release_event = release_event
+            slot.pending_release = release_event is not None
+            slot.in_use = False
+            self._async_inflight = max(0, self._async_inflight - 1)
+            self.async_release_calls += 1
+        hs_profiler.add_counter("cpu_q_async_release_count", 1.0)
+
+    def _project_hidden_cpu(self, hidden_cpu: torch.Tensor) -> torch.Tensor:
+        if self.kernel == "q4_0" and hidden_cpu.dim() == 3 and hidden_cpu.shape[1] == 1:
+            batch_size = int(hidden_cpu.shape[0])
+            x = hidden_cpu[:, 0, :].contiguous()
+
+            self.q4_forward_calls += 1
+            self.q4_forward_vectors += batch_size
+
+            q_cpu = self.q4_cpu.q4_0_gemv_batched(
+                self.q_weight,
+                self.q_scales,
+                x,
+            )
+            q_cpu = q_cpu.view(batch_size, 1, self.out_features)
+            if self.bias_cpu is not None:
+                q_cpu = q_cpu + self.bias_cpu.view(1, 1, -1)
+            return q_cpu
+
+        if self.kernel == "ggml_q4_0" and hidden_cpu.dim() == 3 and hidden_cpu.shape[1] == 1:
+            batch_size = int(hidden_cpu.shape[0])
+            x = hidden_cpu[:, 0, :].contiguous()
+
+            self.q4_forward_calls += 1
+            self.q4_forward_vectors += batch_size
+
+            q_cpu = self.q4_cpu.q4_0_gemv_batched(
+                self.q_weight,
+                x,
+            )
+            q_cpu = q_cpu.view(batch_size, 1, self.out_features)
+            if self.bias_cpu is not None:
+                q_cpu = q_cpu + self.bias_cpu.view(1, 1, -1)
+            return q_cpu
+
+        self.fp32_fallback_calls += 1
+        self.fp32_fallback_vectors += int(hidden_cpu.shape[0] * hidden_cpu.shape[1])
+
+        if self.kernel in ("q4_0", "ggml_q4_0") and self.strict_int4:
+            raise RuntimeError(
+                "[CPUQProjection] INT4-only mode hit unsupported fallback path: "
+                f"kernel={self.kernel}, hidden_cpu.shape={tuple(hidden_cpu.shape)}. "
+                "Current INT4 GEMV supports batched decode only: batch>=1, q_len=1. "
+                "Run the decode CPU-Q path with q_len=1, or implement q_len>1 INT4 GEMM."
+            )
+
+        return F.linear(hidden_cpu, self.weight_cpu, self.bias_cpu)
+
+    def _forward_sync_impl(self, hidden_states: torch.Tensor) -> torch.Tensor:
         out_device = hidden_states.device
         out_dtype = hidden_states.dtype
+        prefix = self._prefix()
+        target_dtype = self._target_dtype()
 
-        if self.layer_idx >= 0:
-            prefix = f"Q_PROJ_CPU_L{self.layer_idx}"
-        else:
-            prefix = "Q_PROJ_CPU"
-
-        target_dtype = torch.float32 if self.kernel in ("q4_0", "ggml_q4_0") else self.compute_dtype
-        
         with semantic_nvtx_range(f"{prefix}_D2H"):
-            # Decode q_len=1, so this D2H payload is tiny relative to W_Q.
             hidden_cpu = hidden_states.detach().to("cpu", dtype=target_dtype).contiguous()
 
         with semantic_nvtx_range(f"{prefix}_LINEAR"):
-            # q4_0       : q_weight + q_scales + fp32 activation
-            # ggml_q4_0  : q_weight(block_q4_0 with d scale inside) + q8 activation
-            if self.kernel == "q4_0" and hidden_cpu.dim() == 3 and hidden_cpu.shape[1] == 1:
-                B = int(hidden_cpu.shape[0])
-                x = hidden_cpu[:, 0, :].contiguous()  # [B, H]
+            q_cpu = self._project_hidden_cpu(hidden_cpu)
 
-                self.q4_forward_calls += 1
-                self.q4_forward_vectors += B
-
-                q_cpu = self.q4_cpu.q4_0_gemv_batched(
-                    self.q_weight,
-                    self.q_scales,
-                    x,
-                )
-
-                q_cpu = q_cpu.view(B, 1, self.out_features)
-
-                if self.bias_cpu is not None:
-                    q_cpu = q_cpu + self.bias_cpu.view(1, 1, -1)
-
-            elif self.kernel == "ggml_q4_0" and hidden_cpu.dim() == 3 and hidden_cpu.shape[1] == 1:
-                B = int(hidden_cpu.shape[0])
-                x = hidden_cpu[:, 0, :].contiguous()  # [B, H]
-
-                self.q4_forward_calls += 1
-                self.q4_forward_vectors += B
-
-                q_cpu = self.q4_cpu.q4_0_gemv_batched(
-                    self.q_weight,
-                    x,
-                )
-
-                q_cpu = q_cpu.view(B, 1, self.out_features)
-
-                if self.bias_cpu is not None:
-                    q_cpu = q_cpu + self.bias_cpu.view(1, 1, -1)
-
-            else:
-                self.fp32_fallback_calls += 1
-                self.fp32_fallback_vectors += int(hidden_cpu.shape[0] * hidden_cpu.shape[1])
-
-                if self.kernel in ("q4_0", "ggml_q4_0") and self.strict_int4:
-                    raise RuntimeError(
-                        "[CPUQProjection] INT4-only mode hit unsupported fallback path: "
-                        f"kernel={self.kernel}, hidden_cpu.shape={tuple(hidden_cpu.shape)}. "
-                        "Current INT4 GEMV supports batched decode only: batch>=1, q_len=1. "
-                        "Use --cpu-q-mode decode with q_len=1, or implement q_len>1 INT4 GEMM."
-                    )
-
-                q_cpu = F.linear(hidden_cpu, self.weight_cpu, self.bias_cpu)
-        
         with semantic_nvtx_range(f"{prefix}_H2D"):
-            # Only Q goes back to GPU.
             return q_cpu.to(device=out_device, dtype=out_dtype)
+
+    def _run_async_projection(
+        self,
+        slot: _CPUQAsyncSlot,
+        batch_size: int,
+        q_len: int,
+        prefix: str,
+    ) -> torch.Tensor:
+        worker_started_at = time.perf_counter()
+        slot.d2h_event.synchronize()
+
+        linear_started_at = time.perf_counter()
+        with semantic_nvtx_range(f"{prefix}_LINEAR"):
+            q_cpu = self._project_hidden_cpu(slot.hidden_cpu[:batch_size, :q_len, :])
+        linear_elapsed_s = time.perf_counter() - linear_started_at
+
+        slot.output_cpu[:batch_size, :q_len, :].copy_(q_cpu, non_blocking=False)
+
+        copy_stream = self._ensure_async_copy_stream(slot.output_gpu.device)
+        h2d_events = self._timing_pair()
+        with torch.cuda.device(slot.output_gpu.device), torch.cuda.stream(copy_stream), semantic_nvtx_range(
+            f"{prefix}_H2D"
+        ):
+            self._record_start(h2d_events, copy_stream)
+            slot.output_gpu[:batch_size, :q_len, :].copy_(
+                slot.output_cpu[:batch_size, :q_len, :],
+                non_blocking=True,
+            )
+            slot.h2d_event.record(copy_stream)
+            self._record_end(h2d_events, copy_stream, self._async_h2d_event_pairs)
+        slot.h2d_event.synchronize()
+
+        total_elapsed_s = time.perf_counter() - worker_started_at
+        self._record_async_worker_complete(total_elapsed_s, linear_elapsed_s)
+        hs_profiler.add_counter("cpu_q_async_complete_count", 1.0)
+        hs_profiler.add_duration("cpu_q_async_linear", linear_elapsed_s)
+        hs_profiler.add_duration("cpu_q_async_total", total_elapsed_s)
+        return slot.output_gpu[:batch_size, :q_len, :]
+
+    def submit_async(self, hidden_states: torch.Tensor):
+        self._record_forward_invocation(hidden_states)
+
+        if not self._can_submit_async(hidden_states):
+            with self._async_state_lock:
+                self.async_sync_path_calls += 1
+            hs_profiler.add_counter("cpu_q_async_sync_path_count", 1.0)
+            return CPUQImmediateTicket(self._forward_sync_impl(hidden_states))
+
+        batch_size = int(hidden_states.shape[0])
+        q_len = int(hidden_states.shape[1])
+        prefix = self._prefix()
+        target_dtype = self._target_dtype()
+        out_device = hidden_states.device
+        out_dtype = hidden_states.dtype
+
+        slot = self._acquire_async_slot(prefix)
+        self._ensure_async_slot_buffers(
+            slot=slot,
+            batch_size=batch_size,
+            q_len=q_len,
+            target_dtype=target_dtype,
+            out_device=out_device,
+            out_dtype=out_dtype,
+        )
+
+        copy_stream = self._ensure_async_copy_stream(out_device)
+        d2h_events = self._timing_pair()
+        current_stream = torch.cuda.current_stream(device=out_device)
+        copy_stream.wait_stream(current_stream)
+
+        with torch.cuda.device(out_device), torch.cuda.stream(copy_stream), semantic_nvtx_range(f"{prefix}_D2H"):
+            self._record_start(d2h_events, copy_stream)
+            slot.hidden_cpu[:batch_size, :q_len, :].copy_(
+                hidden_states.detach().to(dtype=target_dtype),
+                non_blocking=True,
+            )
+            slot.d2h_event.record(copy_stream)
+            self._record_end(d2h_events, copy_stream, self._async_d2h_event_pairs)
+
+        future = _get_cpu_q_async_executor().submit(
+            self._run_async_projection,
+            slot,
+            batch_size,
+            q_len,
+            prefix,
+        )
+
+        with self._async_state_lock:
+            self.async_submit_calls += 1
+            self.async_submit_tokens += int(batch_size * q_len)
+        hs_profiler.add_counter("cpu_q_async_submit_count", 1.0)
+        return CPUQAsyncTicket(
+            owner=self,
+            slot=slot,
+            batch_size=batch_size,
+            q_len=q_len,
+            prefix=prefix,
+            future=future,
+        )
+
+    def async_profile_summary(self) -> dict:
+        return {
+            "async_enabled": bool(self.async_enabled),
+            "async_slots": float(self.async_slots),
+            "async_submit_calls": float(self.async_submit_calls),
+            "async_submit_tokens": float(self.async_submit_tokens),
+            "async_wait_calls": float(self.async_wait_calls),
+            "async_release_calls": float(self.async_release_calls),
+            "async_complete_calls": float(self.async_complete_calls),
+            "async_sync_path_calls": float(self.async_sync_path_calls),
+            "async_slot_wait_calls": float(self.async_slot_wait_calls),
+            "async_wait_total_s": float(self.async_wait_total_s),
+            "async_linear_total_s": float(self.async_linear_total_s),
+            "async_total_total_s": float(self.async_total_total_s),
+            "async_slot_wait_total_s": float(self.async_slot_wait_total_s),
+            "async_inflight_peak": float(self.async_inflight_peak),
+            "async_d2h_time_s": self._event_pairs_time_seconds(self._async_d2h_event_pairs),
+            "async_h2d_time_s": self._event_pairs_time_seconds(self._async_h2d_event_pairs),
+        }
+
+    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        self._record_forward_invocation(hidden_states)
+        return self._forward_sync_impl(hidden_states)
 
 def _get_submodule_by_path(root, module_path: str):
     cur = root
@@ -534,191 +1417,194 @@ def _materialize_zero_weight_to_cpu(attn_module, param, dtype=torch.float16):
     return live_weight.detach().to("cpu", dtype=dtype).contiguous()
 
 
-def make_zero_q_cpu_resident(
-    ds_engine,
-    pattern=r"\.self_attn\.q_proj\.weight$",
-    compute_dtype=torch.float32,
-    store_dtype=torch.float16,
-    debug=False,
-    decode_only=False,
-    cpu_q_kernel="fp32",
-    cpu_q_strict_int4=False,
-):
-    """
-    Replace Llama-family q_proj modules with CPU-only projection modules.
+@dataclass
+class _CPUQBlueprint:
+    name: str
+    module_path: str
+    weight_cpu: torch.Tensor
+    bias_cpu: torch.Tensor | None = None
 
-    This prevents W_Q from participating in ZeRO forward fetch, because the new
-    q_proj has no nn.Parameter. The old ZeRO q_proj.weight is materialized once,
-    copied to CPU, then removed from the live module graph.
-    """
-    regex = re.compile(pattern)
-    model = ds_engine.module
-    named = list(model.named_parameters())
-    selected = [(name, p) for name, p in named if regex.search(name)]
 
-    total_q4_weight_bytes = 0
-    total_q4_scale_bytes = 0
-    total_fp32_ref_bytes = 0
+class CPUQBuilder:
+    """Builds decode CPU q_proj sidecars from pre-DeepSpeed HF q_proj weights."""
 
-    if not selected:
-        sample_names = [name for name, _ in named[:20]]
-        raise RuntimeError(
-            f"--cpu-q did not match any parameters with pattern={pattern!r}. "
-            f"First parameter names: {sample_names}"
-        )
+    def __init__(
+        self,
+        model,
+        pattern=r"\.self_attn\.q_proj\.weight$",
+        compute_dtype=torch.float32,
+        store_dtype=torch.float16,
+        debug=False,
+        cpu_q_kernel="fp32",
+        cpu_q_strict_int4=False,
+        cpu_q_async=False,
+        cpu_q_async_slots=2,
+    ):
+        self.pattern = pattern
+        self.compute_dtype = compute_dtype
+        self.store_dtype = store_dtype
+        self.debug = bool(debug)
+        self.cpu_q_kernel = cpu_q_kernel
+        self.cpu_q_strict_int4 = bool(cpu_q_strict_int4)
+        self.cpu_q_async = bool(cpu_q_async)
+        self.cpu_q_async_slots = int(cpu_q_async_slots)
 
-    non_zero = [name for name, p in selected if not hasattr(p, "ds_id")]
-    if non_zero:
-        raise RuntimeError(
-            "--cpu-q must run after deepspeed.initialize() with ZeRO-3. "
-            f"Matched non-ZeRO params: {non_zero[:8]}"
-        )
+        self.blueprints = []
+        self.param_names = []
+        self.param_numel = 0
+        self.wq_cpu_bytes = 0
 
-    params = sorted([p for _, p in selected], key=lambda p: int(getattr(p, "ds_id", -1)))
+        build_started_at = time.perf_counter()
+        regex = re.compile(pattern)
+        named = list(model.named_parameters())
+        selected = [(name, p) for name, p in named if regex.search(name)]
 
-    # One-time gather W_Q so we can copy full weights to CPU.
-    with torch.no_grad():
-        params[0].all_gather(params)
-
-    if torch.cuda.is_available():
-        torch.cuda.synchronize()
-
-    replaced = []
-    total_numel = 0
-    total_cpu_bytes = 0
-
-    with torch.no_grad():
-        for name, p in selected:
-            # name example:
-            #   model.layers.0.self_attn.q_proj.weight
-            module_path = name.rsplit(".", 2)[0]  # model.layers.0.self_attn
-            attn_module = _get_submodule_by_path(model, module_path)
-
-            weight_cpu = _materialize_zero_weight_to_cpu(
-                attn_module,
-                p,
-                dtype=store_dtype,
+        if not selected:
+            sample_names = [name for name, _ in named[:20]]
+            raise RuntimeError(
+                f"--cpu-q did not match any parameters with pattern={pattern!r}. "
+                f"First parameter names: {sample_names}"
             )
 
-            bias_cpu = None
-            old_q_proj = getattr(attn_module, "q_proj")
-            old_bias = getattr(old_q_proj, "bias", None)
-            if old_bias is not None:
-                bias_cpu = old_bias.detach().to("cpu", dtype=store_dtype).contiguous()
+        with torch.no_grad():
+            for name, _ in selected:
+                module_path = name.rsplit(".", 2)[0]
+                attn_module = _get_submodule_by_path(model, module_path)
+                q_proj = getattr(attn_module, "q_proj", None)
+                if q_proj is None or not hasattr(q_proj, "weight"):
+                    raise RuntimeError(
+                        f"[CPUQBuilder] Expected {module_path}.q_proj to have a weight before DeepSpeed initialize()."
+                    )
 
-            cpu_q_proj = CPUQProjection(
-                weight_cpu=weight_cpu,
-                bias_cpu=bias_cpu,
-                compute_dtype=compute_dtype,
-                name=name,
-                kernel=cpu_q_kernel,
-                strict_int4=cpu_q_strict_int4,
-            )
+                params_to_gather = [q_proj.weight]
+                if getattr(q_proj, "bias", None) is not None:
+                    params_to_gather.append(q_proj.bias)
 
-            patch_zero_parameter_container_for_late_module(cpu_q_proj)
+                gather_ctx = nullcontext()
+                if any(hasattr(param, "ds_id") for param in params_to_gather):
+                    gather_ctx = deepspeed.zero.GatheredParameters(params_to_gather, modifier_rank=None)
 
-            if hasattr(cpu_q_proj, "q_weight") and cpu_q_proj.q_weight is not None:
-                total_q4_weight_bytes += int(cpu_q_proj.q_weight.numel() * cpu_q_proj.q_weight.element_size())
+                with gather_ctx:
+                    weight_cpu = _materialize_zero_weight_to_cpu(
+                        attn_module,
+                        q_proj.weight,
+                        dtype=store_dtype,
+                    )
+                    bias_cpu = None
+                    if getattr(q_proj, "bias", None) is not None:
+                        bias_cpu = q_proj.bias.detach().to("cpu", dtype=store_dtype).contiguous()
 
-            if hasattr(cpu_q_proj, "q_scales") and cpu_q_proj.q_scales is not None:
-                total_q4_scale_bytes += int(cpu_q_proj.q_scales.numel() * cpu_q_proj.q_scales.element_size())
+                self.blueprints.append(
+                    _CPUQBlueprint(
+                        name=name,
+                        module_path=module_path,
+                        weight_cpu=weight_cpu,
+                        bias_cpu=bias_cpu,
+                    )
+                )
+                self.param_names.append(name)
+                self.param_numel += int(weight_cpu.numel())
+                self.wq_cpu_bytes += int(weight_cpu.numel() * weight_cpu.element_size())
+                if bias_cpu is not None:
+                    self.wq_cpu_bytes += int(bias_cpu.numel() * bias_cpu.element_size())
 
-            if hasattr(cpu_q_proj, "weight_cpu") and cpu_q_proj.weight_cpu is not None:
-                total_fp32_ref_bytes += int(cpu_q_proj.weight_cpu.numel() * cpu_q_proj.weight_cpu.element_size())
+        self.wq_cpu_build_ms = float((time.perf_counter() - build_started_at) * 1000.0)
 
-            if decode_only:
-                # Keep original ZeRO q_proj for prefill.
-                # Decode path will explicitly call q_proj_cpu.
-                setattr(attn_module, "q_proj_cpu", cpu_q_proj)
-                attn_module._hs_cpu_q_projection = True
-                attn_module._hs_cpu_q_decode_only = True
-                attn_module._hs_cpu_q_projection_name = name
-            else:
-                # Current Phase 1 behavior: replace q_proj for both prefill and decode.
-                setattr(attn_module, "q_proj", cpu_q_proj)
-                attn_module._hs_cpu_q_projection = True
-                attn_module._hs_cpu_q_decode_only = False
-                attn_module._hs_cpu_q_projection_name = name
+    def finalize_and_attach_cpu_q(self, model):
+        total_q4_weight_bytes = 0
+        total_q4_scale_bytes = 0
+        total_fp32_ref_bytes = 0
+        attached = []
 
-            total_numel += int(weight_cpu.numel())
-            if hasattr(cpu_q_proj, "weight_cpu") and cpu_q_proj.weight_cpu is not None:
-                total_cpu_bytes += int(
-                    cpu_q_proj.weight_cpu.numel() * cpu_q_proj.weight_cpu.element_size()
+        with torch.no_grad():
+            for blueprint in self.blueprints:
+                attn_module = _get_submodule_by_path(model, blueprint.module_path)
+                cpu_q_proj = CPUQProjection(
+                    weight_cpu=blueprint.weight_cpu,
+                    bias_cpu=blueprint.bias_cpu,
+                    compute_dtype=self.compute_dtype,
+                    name=blueprint.name,
+                    kernel=self.cpu_q_kernel,
+                    strict_int4=self.cpu_q_strict_int4,
+                    async_enabled=self.cpu_q_async,
+                    async_slots=self.cpu_q_async_slots,
                 )
 
-            replaced.append(name)
+                patch_zero_parameter_container_for_late_module(cpu_q_proj)
 
-            # Free the temporary full GPU copy of the old ZeRO param.
-            try:
-                if hasattr(p, "partition"):
-                    p.partition(free_data=True)
-            except Exception as exc:
-                if debug:
-                    print(f"[CPUQ] warning: failed to partition old {name}: {exc}", flush=True)
+                if hasattr(cpu_q_proj, "q_weight") and cpu_q_proj.q_weight is not None:
+                    total_q4_weight_bytes += int(cpu_q_proj.q_weight.numel() * cpu_q_proj.q_weight.element_size())
 
-    info = {
-        "enabled": True,
-        "decode_only": bool(decode_only),
-        "pattern": pattern,
-        "param_count": len(replaced),
-        "param_names": replaced,
-        "param_numel": total_numel,
-        "cpu_weight_bytes": total_cpu_bytes,
-        "compute_dtype": str(compute_dtype),
-        "store_dtype": str(store_dtype),
-        "kernel": cpu_q_kernel,
-        "q4_weight_bytes": total_q4_weight_bytes,
-        "q4_scale_bytes": total_q4_scale_bytes,
-        "fp32_ref_bytes": total_fp32_ref_bytes,
-    }
+                if hasattr(cpu_q_proj, "q_scales") and cpu_q_proj.q_scales is not None:
+                    total_q4_scale_bytes += int(cpu_q_proj.q_scales.numel() * cpu_q_proj.q_scales.element_size())
 
-    print(
-        f"[CPUQ] replaced {len(replaced)} q_proj modules, "
-        f"decode_only={decode_only}, "
-        f"kernel={cpu_q_kernel}, "
-        f"numel={total_numel:,}, "
-        f"cpu_weight_bytes={total_cpu_bytes / (1024 ** 2):.2f} MiB, "
-        f"compute_dtype={compute_dtype}",
-        flush=True,
+                if hasattr(cpu_q_proj, "weight_cpu") and cpu_q_proj.weight_cpu is not None:
+                    total_fp32_ref_bytes += int(cpu_q_proj.weight_cpu.numel() * cpu_q_proj.weight_cpu.element_size())
+
+                setattr(attn_module, "q_proj_cpu", cpu_q_proj)
+                attn_module._hs_cpu_q_projection = True
+                attn_module._hs_cpu_q_projection_name = blueprint.name
+
+                attached.append(blueprint.name)
+
+        info = {
+            "enabled": True,
+            "pattern": self.pattern,
+            "param_count": len(attached),
+            "param_names": attached,
+            "param_numel": self.param_numel,
+            "wq_cpu_bytes": self.wq_cpu_bytes,
+            "wq_cpu_build_ms": self.wq_cpu_build_ms,
+            "cpu_weight_bytes": self.wq_cpu_bytes,
+            "compute_dtype": str(self.compute_dtype),
+            "store_dtype": str(self.store_dtype),
+            "kernel": self.cpu_q_kernel,
+            "q4_weight_bytes": total_q4_weight_bytes,
+            "q4_scale_bytes": total_q4_scale_bytes,
+            "fp32_ref_bytes": total_fp32_ref_bytes,
+            "async_enabled": bool(self.cpu_q_async),
+            "async_slots": int(self.cpu_q_async_slots),
+        }
+
+        print(
+            f"[CPUQ] attached {len(attached)} q_proj modules, "
+            f"kernel={self.cpu_q_kernel}, "
+            f"async={self.cpu_q_async}, "
+            f"numel={self.param_numel:,}, "
+            f"wq_cpu_bytes={self.wq_cpu_bytes / (1024 ** 2):.2f} MiB, "
+            f"wq_cpu_build_ms={self.wq_cpu_build_ms:.3f}, "
+            f"compute_dtype={self.compute_dtype}",
+            flush=True,
+        )
+
+        if self.debug:
+            for name in attached:
+                print(f"[CPUQBuilder] {name}", flush=True)
+
+        return info
+
+
+def _attach_decode_residency_controller(model, controller):
+    inner_model = getattr(model, "model", None)
+    if inner_model is None:
+        raise RuntimeError("[DecodeResidencyController] Expected a decoder-only model with a .model attribute.")
+
+    inner_model._hs_decode_residency_controller = controller
+    for layer in getattr(inner_model, "layers", []):
+        attn = getattr(layer, "self_attn", None)
+        if attn is not None:
+            attn._hs_decode_residency_controller = controller
+
+
+def _attach_hs_zero_trace_adapter(ds_engine, enabled: bool, debug: bool = False):
+    return attach_hs_zero_trace_adapter(
+        ds_engine,
+        enabled=enabled,
+        debug=debug,
     )
-
-    if debug:
-        for name in replaced:
-            print(f"[CPUQ] {name}", flush=True)
-
-    return info
 
 
 def verify_cpu_q_after_generate(model):
-    good = 0
-    bad = []
-
-    for layer_idx, layer in enumerate(getattr(model.model, "layers", [])):
-        q_proj = getattr(layer.self_attn, "q_proj", None)
-        ok = (
-            getattr(q_proj, "_hs_cpu_q_projection", False)
-            and hasattr(q_proj, "weight_cpu")
-            and q_proj.weight_cpu.device.type == "cpu"
-            and len(list(q_proj.parameters(recurse=False))) == 0
-        )
-        if ok:
-            good += 1
-        else:
-            bad.append(
-                {
-                    "layer": layer_idx,
-                    "type": type(q_proj).__name__,
-                    "has_cpu_weight": hasattr(q_proj, "weight_cpu"),
-                    "param_count": len(list(q_proj.parameters(recurse=False))) if q_proj is not None else None,
-                    "device": str(getattr(getattr(q_proj, "weight_cpu", None), "device", None)),
-                }
-            )
-
-    print(f"[CPUQ:post-generate] good={good}, bad={len(bad)}", flush=True)
-    return {"good": good, "bad": len(bad), "bad_modules": bad[:16]}
-
-
-def verify_decode_only_cpu_q_after_generate(model):
     good = 0
     bad = []
 
@@ -732,12 +1618,27 @@ def verify_decode_only_cpu_q_after_generate(model):
     total_fp32_ref_bytes = 0
     total_q4_weight_bytes = 0
     total_q4_scale_bytes = 0
+    total_async_submit_calls = 0
+    total_async_submit_tokens = 0
+    total_async_wait_calls = 0
+    total_async_release_calls = 0
+    total_async_complete_calls = 0
+    total_async_sync_path_calls = 0
+    total_async_slot_wait_calls = 0
+    total_async_wait_s = 0.0
+    total_async_linear_s = 0.0
+    total_async_total_s = 0.0
+    total_async_slot_wait_s = 0.0
+    total_async_d2h_s = 0.0
+    total_async_h2d_s = 0.0
+    total_async_inflight_peak = 0
 
     layers_with_fp32_ref = []
     layers_with_int4_weight = []
     layers_missing_int4_weight = []
     layers_strict_int4 = []
     layers_non_strict_int4 = []
+    layers_async_enabled = []
 
     q_weight_devices = set()
     q_scale_devices = set()
@@ -767,6 +1668,11 @@ def verify_decode_only_cpu_q_after_generate(model):
         q_weight = getattr(q_proj_cpu, "q_weight", None)
         q_scales = getattr(q_proj_cpu, "q_scales", None)
         fp32_ref = getattr(q_proj_cpu, "weight_cpu", None)
+        async_profile = (
+            q_proj_cpu.async_profile_summary()
+            if q_proj_cpu is not None and hasattr(q_proj_cpu, "async_profile_summary")
+            else {}
+        )
 
         has_int4_weight = torch.is_tensor(q_weight) and q_weight.device.type == "cpu"
         has_q_scales = torch.is_tensor(q_scales) and q_scales.device.type == "cpu"
@@ -792,6 +1698,26 @@ def verify_decode_only_cpu_q_after_generate(model):
             layers_strict_int4.append(layer_idx)
         elif is_int4_kernel:
             layers_non_strict_int4.append(layer_idx)
+        if bool(async_profile.get("async_enabled", False)):
+            layers_async_enabled.append(layer_idx)
+
+        total_async_submit_calls += int(async_profile.get("async_submit_calls", 0))
+        total_async_submit_tokens += int(async_profile.get("async_submit_tokens", 0))
+        total_async_wait_calls += int(async_profile.get("async_wait_calls", 0))
+        total_async_release_calls += int(async_profile.get("async_release_calls", 0))
+        total_async_complete_calls += int(async_profile.get("async_complete_calls", 0))
+        total_async_sync_path_calls += int(async_profile.get("async_sync_path_calls", 0))
+        total_async_slot_wait_calls += int(async_profile.get("async_slot_wait_calls", 0))
+        total_async_wait_s += float(async_profile.get("async_wait_total_s", 0.0))
+        total_async_linear_s += float(async_profile.get("async_linear_total_s", 0.0))
+        total_async_total_s += float(async_profile.get("async_total_total_s", 0.0))
+        total_async_slot_wait_s += float(async_profile.get("async_slot_wait_total_s", 0.0))
+        total_async_d2h_s += float(async_profile.get("async_d2h_time_s", 0.0))
+        total_async_h2d_s += float(async_profile.get("async_h2d_time_s", 0.0))
+        total_async_inflight_peak = max(
+            total_async_inflight_peak,
+            int(async_profile.get("async_inflight_peak", 0)),
+        )
 
         q_proj_cpu_param_count = (
             len(list(q_proj_cpu.parameters(recurse=True)))
@@ -863,7 +1789,7 @@ def verify_decode_only_cpu_q_after_generate(model):
     )
 
     print(
-        f"[CPUQ:decode-only:post-generate] "
+        f"[CPUQ:post-generate] "
         f"good={good}, bad={len(bad)}, "
         f"total_forward_calls={total_forward_calls}, "
         f"total_forward_tokens={total_forward_tokens}, "
@@ -874,13 +1800,18 @@ def verify_decode_only_cpu_q_after_generate(model):
         f"total_fp32_ref_bytes={total_fp32_ref_bytes}, "
         f"total_q4_weight_bytes={total_q4_weight_bytes}, "
         f"total_q4_scale_bytes={total_q4_scale_bytes}, "
+        f"total_async_submit_calls={total_async_submit_calls}, "
+        f"total_async_wait_calls={total_async_wait_calls}, "
+        f"total_async_release_calls={total_async_release_calls}, "
+        f"total_async_sync_path_calls={total_async_sync_path_calls}, "
+        f"total_async_slot_wait_calls={total_async_slot_wait_calls}, "
         f"strict_int4_ok={strict_int4_ok}",
         flush=True,
     )
 
     if layers_with_fp32_ref:
         print(
-            f"[CPUQ:decode-only:fp32-ref-leftover] "
+            f"[CPUQ:fp32-ref-leftover] "
             f"layers={layers_with_fp32_ref[:16]} "
             f"count={len(layers_with_fp32_ref)}",
             flush=True,
@@ -888,7 +1819,7 @@ def verify_decode_only_cpu_q_after_generate(model):
 
     if layers_missing_int4_weight:
         print(
-            f"[CPUQ:decode-only:missing-int4-weight] "
+            f"[CPUQ:missing-int4-weight] "
             f"layers={layers_missing_int4_weight[:16]} "
             f"count={len(layers_missing_int4_weight)}",
             flush=True,
@@ -915,31 +1846,29 @@ def verify_decode_only_cpu_q_after_generate(model):
         "layers_missing_int4_weight": layers_missing_int4_weight,
         "layers_strict_int4": layers_strict_int4,
         "layers_non_strict_int4": layers_non_strict_int4,
+        "layers_async_enabled": layers_async_enabled,
 
         "q_weight_devices": sorted(q_weight_devices),
         "q_scale_devices": sorted(q_scale_devices),
         "fp32_ref_devices": sorted(fp32_ref_devices),
         "kernel_counts": kernel_counts,
 
+        "total_async_submit_calls": total_async_submit_calls,
+        "total_async_submit_tokens": total_async_submit_tokens,
+        "total_async_wait_calls": total_async_wait_calls,
+        "total_async_release_calls": total_async_release_calls,
+        "total_async_complete_calls": total_async_complete_calls,
+        "total_async_sync_path_calls": total_async_sync_path_calls,
+        "total_async_slot_wait_calls": total_async_slot_wait_calls,
+        "total_async_wait_s": total_async_wait_s,
+        "total_async_linear_s": total_async_linear_s,
+        "total_async_total_s": total_async_total_s,
+        "total_async_slot_wait_s": total_async_slot_wait_s,
+        "total_async_d2h_s": total_async_d2h_s,
+        "total_async_h2d_s": total_async_h2d_s,
+        "total_async_inflight_peak": total_async_inflight_peak,
+
         "strict_int4_ok": strict_int4_ok,
-    }
-
-def verify_no_active_q_proj_parameters(model, pattern=r"\.self_attn\.q_proj\.weight$"):
-    regex = re.compile(pattern)
-    leftovers = [name for name, _ in model.named_parameters() if regex.search(name)]
-
-    print(
-        f"[CPUQ:active-param-check] leftover_q_proj_weight_params={len(leftovers)}",
-        flush=True,
-    )
-
-    if leftovers:
-        for name in leftovers[:16]:
-            print(f"[CPUQ:active-param-leftover] {name}", flush=True)
-
-    return {
-        "leftover_count": len(leftovers),
-        "leftovers": leftovers[:16],
     }
 
 
@@ -997,9 +1926,10 @@ def get_ds_model(
     cpu_q_pattern=r"\.self_attn\.q_proj\.weight$",
     cpu_q_debug=False,
     cpu_q_compute_dtype="fp32",
-    cpu_q_mode="all",
     cpu_q_kernel="fp32",
     cpu_q_strict_int4=False,
+    cpu_q_async=False,
+    cpu_q_async_slots=2,
 ):
     config = get_model_config(model_name)
     hidden_size = config.hidden_size
@@ -1022,6 +1952,7 @@ def get_ds_model(
             "stage3_prefetch_bucket_size": 2 * hidden_size * hidden_size, 
             "stage3_param_persistence_threshold": hidden_size,
             "stage3_max_live_parameters": 2 * hidden_size * hidden_size,
+            "log_trace_cache_warnings": bool(cpu_q_debug),
         },
         "steps_per_print": 2000,
         "train_batch_size": batch_size,
@@ -1096,19 +2027,7 @@ def get_ds_model(
 
     model = model.eval()
 
-    ds_engine = deepspeed.initialize(model=model, config_params=ds_config)[0]
-    ds_engine.module.eval()
-    model = ds_engine.module
-
-    resident_kv_info = {"enabled": False}
-    if resident_kv:
-        resident_kv_info = make_zero_kv_resident(
-            ds_engine,
-            pattern=resident_kv_pattern,
-            debug=resident_kv_debug,
-        )
-
-    cpu_q_info = {"enabled": False}
+    cpu_q_builder = None
     if cpu_q:
         dtype_map = {
             "fp32": torch.float32,
@@ -1116,17 +2035,48 @@ def get_ds_model(
             "bf16": torch.bfloat16,
         }
         q_cpu_dtype = dtype_map[cpu_q_compute_dtype]
-
-        cpu_q_info = make_zero_q_cpu_resident(
-            ds_engine,
+        cpu_q_builder = CPUQBuilder(
+            model,
             pattern=cpu_q_pattern,
             compute_dtype=q_cpu_dtype,
             store_dtype=q_cpu_dtype,
             debug=cpu_q_debug,
-            decode_only=(cpu_q_mode == "decode"),
             cpu_q_kernel=cpu_q_kernel,
             cpu_q_strict_int4=cpu_q_strict_int4,
+            cpu_q_async=cpu_q_async,
+            cpu_q_async_slots=cpu_q_async_slots,
         )
+
+    ds_engine = deepspeed.initialize(model=model, config_params=ds_config)[0]
+    ds_engine.module.eval()
+    model = ds_engine.module
+
+    resident_kv_info = {"enabled": False}
+    if resident_kv:
+        decode_residency_controller = DecodeResidencyController(
+            ds_engine,
+            pattern=resident_kv_pattern,
+            debug=resident_kv_debug,
+        )
+        _attach_decode_residency_controller(ds_engine.module, decode_residency_controller)
+        ds_engine._decode_residency_controller = decode_residency_controller
+        resident_kv_info = decode_residency_controller.summary()
+        print(
+            f"[ResidentKV] controller armed for {resident_kv_info['layer_count']} layers, "
+            f"param_count={resident_kv_info['param_count']}, "
+            f"approx_live_bytes={resident_kv_info['approx_live_bytes'] / (1024 ** 2):.2f} MiB",
+            flush=True,
+        )
+
+    cpu_q_info = {"enabled": False}
+    if cpu_q_builder is not None:
+        cpu_q_info = cpu_q_builder.finalize_and_attach_cpu_q(ds_engine.module)
+        zero_trace_adapter = _attach_hs_zero_trace_adapter(
+            ds_engine,
+            enabled=True,
+            debug=cpu_q_debug,
+        )
+        cpu_q_info["zero_trace_adapter_attached"] = bool(zero_trace_adapter is not None)
 
     ds_engine._resident_kv_info = resident_kv_info
     ds_engine._cpu_q_info = cpu_q_info
@@ -1161,6 +2111,9 @@ def run_generation(
     hs_max_gen_len=None,
     hs_outlier_k=None,
     hs_codec_name="fp16",
+    hs_hidden_prefetch_overlap=True,
+    hs_async_hidden_offload=True,
+    hs_async_hidden_compression=False,
     prompt_mode="default",
     local_rank=None,
     artifacts_dir=None,
@@ -1171,6 +2124,9 @@ def run_generation(
     case_key=None,
     decode_trace_steps=0,
     decode_trace_dir=None,
+    decode_gpu_stats=False,
+    decode_gpu_stats_sample_ms=2.0,
+    decode_gpu_stats_print_tokens=2,
     profile_last_decode_steps=0,
     resident_kv=False,
     resident_kv_pattern=r"\.self_attn\.(k_proj|v_proj)\.weight$",
@@ -1179,9 +2135,10 @@ def run_generation(
     cpu_q_pattern=r"\.self_attn\.q_proj\.weight$",
     cpu_q_debug=False,
     cpu_q_compute_dtype="fp32",
-    cpu_q_mode="all",
     cpu_q_kernel="fp32",
     cpu_q_strict_int4=False,
+    cpu_q_async=False,
+    cpu_q_async_slots=2,
 ):
     # Load tokenizer
     config = get_model_config(model_name)    
@@ -1233,13 +2190,20 @@ def run_generation(
             cpu_q_pattern,
             bool(cpu_q_debug),
             cpu_q_compute_dtype,
-            cpu_q_mode,
             cpu_q_kernel=cpu_q_kernel,
             cpu_q_strict_int4=cpu_q_strict_int4,
+            cpu_q_async=cpu_q_async,
+            cpu_q_async_slots=cpu_q_async_slots,
         )
     nvme_swapper = get_nvme_swapper(model)
     resident_kv_info = getattr(ds_engine, "_resident_kv_info", {"enabled": False})
     cpu_q_info = getattr(ds_engine, "_cpu_q_info", {"enabled": False})
+    hs_overlap_profile = build_hs_overlap_profile(
+        cpu_q_async=bool(cpu_q_async),
+        hidden_prefetch_overlap=bool(hs_hidden_prefetch_overlap),
+        async_hidden_offload=bool(hs_async_hidden_offload),
+        async_hidden_compression=bool(hs_async_hidden_compression),
+    )
     
     # ====================================================
     # 新增：初始化 HS Offload
@@ -1256,6 +2220,9 @@ def run_generation(
             device="cpu",
             outlier_k=hs_outlier_k,
             codec_name=hs_codec_name,
+            async_store=bool(hs_async_hidden_offload),
+            async_compression=bool(hs_async_hidden_compression),
+            decode_hidden_prefetch_overlap=bool(hs_hidden_prefetch_overlap),
         )
         ds_engine.set_hidden_state_offload(enabled=True, config=hs_config)
         runtime = ds_engine.hs_runtime
@@ -1320,6 +2287,15 @@ def run_generation(
         decode_trace_recorder = DecodeTraceRecorder(max_decode_steps=int(decode_trace_steps))
         runtime.set_decode_observer(decode_trace_recorder)
 
+    decode_gpu_stats_recorder = None
+    if hs_offload and bool(decode_gpu_stats) and runtime is not None:
+        from deepspeed.runtime.hs_offload.gpu_layer_stats import DecodeGPULayerStatsRecorder
+
+        decode_gpu_stats_recorder = DecodeGPULayerStatsRecorder(
+            sample_interval_ms=float(decode_gpu_stats_sample_ms)
+        )
+        runtime.set_gpu_stats_observer(decode_gpu_stats_recorder)
+
     def build_generate_kwargs():
         generate_kwargs = dict(max_new_tokens=gen_len, do_sample=False, num_beams=1, use_cache=True)
         if prompt_mode == "early_eos":
@@ -1358,25 +2334,29 @@ def run_generation(
         per_loop_token_latency_ms.append(list(getattr(model, "_last_token_latency_ms", [])))
         timer.stop(sync_func=get_accelerator().synchronize)
     costs = timers("generate-forward").costs
-    
+
+    decode_residency_controller = getattr(ds_engine, "_decode_residency_controller", None)
+    if decode_residency_controller is not None:
+        resident_kv_info = decode_residency_controller.summary()
+
     resident_kv_post_generate = None
     if resident_kv:
         resident_kv_post_generate = verify_resident_kv_after_generate(model)
 
     cpu_q_post_generate = None
-    cpu_q_active_param_check = None
     if cpu_q:
-        if cpu_q_mode == "decode":
-            cpu_q_post_generate = verify_decode_only_cpu_q_after_generate(model)
-        else:
-            cpu_q_post_generate = verify_cpu_q_after_generate(model)
-            cpu_q_active_param_check = verify_no_active_q_proj_parameters(
-                model, pattern=cpu_q_pattern
-            )
+        cpu_q_post_generate = verify_cpu_q_after_generate(model)
+    zero_trace_adapter_profile = get_zero_trace_adapter_profile_summary(ds_engine)
+    decode_gpu_layer_stats = (
+        decode_gpu_stats_recorder.summary() if decode_gpu_stats_recorder is not None else None
+    )
 
     if not is_rank0:
         if runtime is not None and decode_trace_recorder is not None:
             runtime.clear_decode_observer()
+        if runtime is not None and decode_gpu_stats_recorder is not None:
+            runtime.clear_gpu_stats_observer()
+            decode_gpu_stats_recorder.close()
         return
 
     def remove_model_hooks(module):
@@ -1394,6 +2374,13 @@ def run_generation(
     # Log output
     print(f"Summary:")
     print(f"costs = {costs}, prefill_timings = {prefill_timings}")
+    if zero_trace_adapter_profile is not None:
+        print_zero_trace_decode_prefetch_summary(zero_trace_adapter_profile)
+    if decode_gpu_layer_stats is not None:
+        print_decode_gpu_layer_stats_summary(
+            decode_gpu_layer_stats,
+            print_tokens=int(decode_gpu_stats_print_tokens),
+        )
     total_latency = costs[-1]
     prefill_latency = prefill_timings[-1]
     remove_model_hooks(model)
@@ -1530,6 +2517,9 @@ def run_generation(
             "adapter.async_kv_offload": bool(async_kv_offload),
             "resident_kv": resident_kv_info,
             "cpu_q": cpu_q_info,
+            "hs_overlap": hs_overlap_profile,
+            "zero_trace_adapter": zero_trace_adapter_profile,
+            "decode_gpu_layer_stats": decode_gpu_layer_stats,
             "run_model": {
                 "task": task_name,
                 "method": method_name or ("hs" if hs_offload else "kv"),
@@ -1552,12 +2542,24 @@ def run_generation(
                 "offload_dir": offload_dir,
                 "loops": int(loops),
                 "profile_last_decode_steps": int(profile_last_decode_steps),
+                "decode_gpu_stats": bool(decode_gpu_stats),
+                "decode_gpu_stats_sample_ms": float(decode_gpu_stats_sample_ms),
+                "decode_gpu_stats_print_tokens": int(decode_gpu_stats_print_tokens),
                 "resident_kv": bool(resident_kv),
                 "cpu_q": bool(cpu_q),
-                "cpu_q_mode": cpu_q_mode,
+                "cpu_q_async": bool(cpu_q_async),
+                "cpu_q_async_slots": int(cpu_q_async_slots),
+                "hs_hidden_prefetch_overlap": bool(hs_hidden_prefetch_overlap),
+                "hs_async_hidden_offload": bool(hs_async_hidden_offload),
+                "hs_async_hidden_compression": bool(hs_async_hidden_compression),
             },
         }
     )
+    hs_num_layers = None
+    if profile_runtime_summary is not None:
+        runtime_num_layers = profile_runtime_summary.get("num_layers")
+        if runtime_num_layers is not None:
+            hs_num_layers = int(runtime_num_layers)
     if hs_offload:
         profile_payload["values"]["hs_config"] = {
             "enabled": True,
@@ -1565,8 +2567,14 @@ def run_generation(
             "device": "cpu",
             "codec_name": hs_codec_name,
             "outlier_k": hs_outlier_k,
+            "num_layers": hs_num_layers,
             "cpu_q_kernel": cpu_q_kernel,
             "cpu_q_strict_int4": bool(cpu_q_strict_int4),
+            "cpu_q_async": bool(cpu_q_async),
+            "cpu_q_async_slots": int(cpu_q_async_slots),
+            "hidden_prefetch_overlap": bool(hs_hidden_prefetch_overlap),
+            "async_hidden_offload": bool(hs_async_hidden_offload),
+            "async_hidden_compression": bool(hs_async_hidden_compression),
         }
     if profile_runtime_summary is not None:
         profile_payload["values"]["hs_runtime"] = profile_runtime_summary
@@ -1615,10 +2623,14 @@ def run_generation(
         "resident_kv_info": resident_kv_info,
         "resident_kv_post_generate": resident_kv_post_generate,
         "cpu_q": bool(cpu_q),
-        "cpu_q_mode": cpu_q_mode,
+        "cpu_q_async": bool(cpu_q_async),
+        "cpu_q_async_slots": int(cpu_q_async_slots),
         "cpu_q_info": cpu_q_info,
         "cpu_q_post_generate": cpu_q_post_generate,
-        "cpu_q_active_param_check": cpu_q_active_param_check,
+        "hs_overlap": hs_overlap_profile,
+        "zero_trace_adapter": zero_trace_adapter_profile,
+        "decode_gpu_layer_stats": decode_gpu_layer_stats,
+        "hs_num_layers": hs_num_layers,
     }
     if profile_runtime_summary is not None:
         metrics_payload["hs_runtime"] = profile_runtime_summary
@@ -1691,6 +2703,9 @@ def run_generation(
 
     if runtime is not None and decode_trace_recorder is not None:
         runtime.clear_decode_observer()
+    if runtime is not None and decode_gpu_stats_recorder is not None:
+        runtime.clear_gpu_stats_observer()
+        decode_gpu_stats_recorder.close()
 
 
 if __name__ == "__main__":
@@ -1735,6 +2750,24 @@ if __name__ == "__main__":
         help="Hidden-state codec name for HS offload. Default keeps the stable correctness path.",
     )
     parser.add_argument(
+        "--hs-hidden-prefetch-overlap",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Enable decode layer i+1 hidden prefetch overlap (Base disables this, cpu_q_async adds it back in the progressive ladder).",
+    )
+    parser.add_argument(
+        "--hs-async-hidden-offload",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Keep hidden block D2H offload asynchronous when a block flush is produced.",
+    )
+    parser.add_argument(
+        "--hs-async-hidden-compression",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Move decode-time hidden block compression onto the background store stream. Requires async hidden offload.",
+    )
+    parser.add_argument(
         "--prompt-mode",
         type=str,
         default="default",
@@ -1749,6 +2782,23 @@ if __name__ == "__main__":
     parser.add_argument("--case-key", type=str, default=None, help="Compact case identifier written to structured output.")
     parser.add_argument("--decode-trace-steps", type=int, default=0, help="Capture this many HS decode steps into a structured trace bundle.")
     parser.add_argument("--decode-trace-dir", type=str, default=None, help="Directory for decode trace artifacts.")
+    parser.add_argument(
+        "--decode-gpu-stats",
+        action="store_true",
+        help="Capture per-decode-token, per-layer GPU memory/utilization samples during HS decode.",
+    )
+    parser.add_argument(
+        "--decode-gpu-stats-sample-ms",
+        type=float,
+        default=2.0,
+        help="Background sampling interval in milliseconds for decode GPU layer stats.",
+    )
+    parser.add_argument(
+        "--decode-gpu-stats-print-tokens",
+        type=int,
+        default=2,
+        help="Print this many decode tokens of per-layer GPU stats after generation.",
+    )
     parser.add_argument("--profile-last-decode-steps", type=int, default=0, help="If > 0, enable cudaProfilerApi capture only for the last N decode steps.")
     parser.add_argument(
         "--resident-kv",
@@ -1772,13 +2822,6 @@ if __name__ == "__main__":
         help="Keep Llama-family self_attn.q_proj weight on CPU and run Q projection on CPU.",
     )
     parser.add_argument(
-        "--cpu-q-mode",
-        type=str,
-        default="all",
-        choices=["all", "decode"],
-        help="all: replace q_proj for prefill+decode; decode: keep original q_proj for prefill and use CPU q_proj only during decode.",
-    )
-    parser.add_argument(
         "--cpu-q-pattern",
         type=str,
         default=r"\.self_attn\.q_proj\.weight$",
@@ -1792,7 +2835,7 @@ if __name__ == "__main__":
     parser.add_argument(
         "--cpu-q-compute-dtype",
         type=str,
-        default="fp32",
+        default="fp16",
         choices=["fp32", "fp16", "bf16"],
         help="CPU dtype used by CPU Q projection. fp32 is safest; fp16/bf16 may be faster if supported.",
     )
@@ -1808,12 +2851,31 @@ if __name__ == "__main__":
         action="store_true",
         help="For q4_0/ggml_q4_0 CPU Q projection, do not keep fp32 fallback weight and raise if fallback path is hit.",
     )
+    parser.add_argument(
+        "--cpu-q-async",
+        action="store_true",
+        help="Enable Milestone 1 async CPU-Q overlap for decode: D2H, CPU GEMV, and H2D run in the background ticket path.",
+    )
+    parser.add_argument(
+        "--cpu-q-async-slots",
+        type=int,
+        default=2,
+        help="Number of per-layer async CPU-Q ring-buffer slots used for decode overlap.",
+    )
     args = parser.parse_args()
 
     if args.hs_offload and args.kv_offload:
         raise ValueError("--hs-offload and standard --kv-offload cannot be enabled at the same time.")
     if args.prompt_mode != "default" and args.batch_size < 2:
         raise ValueError(f"--prompt-mode {args.prompt_mode} requires --batch-size >= 2.")
+    if args.decode_gpu_stats and not args.hs_offload:
+        raise ValueError("--decode-gpu-stats currently requires --hs-offload.")
+    if args.decode_gpu_stats_sample_ms <= 0.0:
+        raise ValueError("--decode-gpu-stats-sample-ms must be positive.")
+    if args.decode_gpu_stats_print_tokens < 0:
+        raise ValueError("--decode-gpu-stats-print-tokens must be non-negative.")
+    if args.hs_async_hidden_compression and not args.hs_async_hidden_offload:
+        raise ValueError("--hs-async-hidden-compression requires --hs-async-hidden-offload.")
     
     deepspeed.init_distributed()    
     num_gpus_per_node = get_accelerator().device_count()
@@ -1844,6 +2906,9 @@ if __name__ == "__main__":
         args.hs_max_gen_len,
         args.hs_outlier_k,
         args.hs_codec_name,
+        args.hs_hidden_prefetch_overlap,
+        args.hs_async_hidden_offload,
+        args.hs_async_hidden_compression,
         args.prompt_mode,
         args.local_rank,
         args.artifacts_dir,
@@ -1854,6 +2919,9 @@ if __name__ == "__main__":
         args.case_key,
         args.decode_trace_steps,
         args.decode_trace_dir,
+        args.decode_gpu_stats,
+        args.decode_gpu_stats_sample_ms,
+        args.decode_gpu_stats_print_tokens,
         args.profile_last_decode_steps,
         args.resident_kv,
         args.resident_kv_pattern,
@@ -1862,7 +2930,8 @@ if __name__ == "__main__":
         args.cpu_q_pattern,
         args.cpu_q_debug,
         args.cpu_q_compute_dtype,
-        args.cpu_q_mode,
         args.cpu_q_kernel,
         args.cpu_q_strict_int4,
+        args.cpu_q_async,
+        args.cpu_q_async_slots,
     )

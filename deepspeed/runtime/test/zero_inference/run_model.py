@@ -683,6 +683,11 @@ def run_generation(
             },
         }
     )
+    hs_num_layers = None
+    if profile_runtime_summary is not None:
+        runtime_num_layers = profile_runtime_summary.get("num_layers")
+        if runtime_num_layers is not None:
+            hs_num_layers = int(runtime_num_layers)
     if hs_offload:
         profile_payload["values"]["hs_config"] = {
             "enabled": True,
@@ -690,6 +695,7 @@ def run_generation(
             "device": "cpu",
             "codec_name": hs_codec_name,
             "outlier_k": hs_outlier_k,
+            "num_layers": hs_num_layers,
         }
     if profile_runtime_summary is not None:
         profile_payload["values"]["hs_runtime"] = profile_runtime_summary
@@ -734,6 +740,7 @@ def run_generation(
         "async_kv_offload": bool(async_kv_offload),
         "quant_bits": int(quant_bits),
         "quant_group_size": int(quant_group_size),
+        "hs_num_layers": hs_num_layers,
     }
     if profile_runtime_summary is not None:
         metrics_payload["hs_runtime"] = profile_runtime_summary

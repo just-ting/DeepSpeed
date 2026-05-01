@@ -13,10 +13,13 @@ class HSOffloadConfig:
     codec_name: str = "fp16"
     outlier_k: Optional[int] = None
     hidden_dim: int = None
+    num_layers: Optional[int] = None
 
     async_store: bool = True
+    async_compression: bool = False
     active_block_on_gpu: bool = True
     stage_slots: int = 2
+    decode_hidden_prefetch_overlap: bool = True
     use_triton_decode: bool = True
     triton_chunk_size: int = 128
     short_context_exact_threshold: int = 16

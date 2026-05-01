@@ -4517,6 +4517,9 @@ class DeepSpeedEngine(Module):
         if config.hidden_dim is None:
             if hasattr(self.module, "config") and hasattr(self.module.config, "hidden_size"):
                 config.hidden_dim = self.module.config.hidden_size
+        if config.num_layers is None:
+            if hasattr(self.module, "config") and hasattr(self.module.config, "num_hidden_layers"):
+                config.num_layers = self.module.config.num_hidden_layers
 
         self.hs_config = config
         self.hs_runtime = HSOffloadRuntime(self.hs_config)

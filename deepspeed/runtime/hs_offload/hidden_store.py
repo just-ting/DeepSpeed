@@ -40,6 +40,12 @@ class CPUHiddenStore:
         self.block_size = config.block_size
         self.hidden_dim = config.hidden_dim
         self.codec_name = config.codec_name
+        self.async_offload_enabled = bool(getattr(config, "async_store", True))
+        self.async_compression_enabled = bool(getattr(config, "async_compression", False))
+        if self.async_compression_enabled and not self.async_offload_enabled:
+            raise ValueError(
+                "[HSOffload] async_compression requires async_store/async offload to stay enabled."
+            )
 
         # Initialize Codec
         if self.codec_name not in CODEC_REGISTRY:
@@ -55,10 +61,21 @@ class CPUHiddenStore:
                     f"[HSOffload] Ignoring outlier_k={configured_outlier_k} for codec {self.codec_name}; "
                     "the codec constructor does not accept outlier_k."
                 )
-        self.codec = codec_cls(self.hidden_dim, self.block_size, 32, **codec_kwargs)
+        configured_num_layers = getattr(config, "num_layers", None)
+        if configured_num_layers is None:
+            logger.warning(
+                "[HSOffload] num_layers was not provided in HSOffloadConfig; "
+                "falling back to codec num_layers=32. Prefer wiring model.config.num_hidden_layers."
+            )
+            configured_num_layers = 32
+        self.num_layers = int(configured_num_layers)
+        self.codec = codec_cls(self.hidden_dim, self.block_size, self.num_layers, **codec_kwargs)
         self.outlier_k = codec_kwargs.get("outlier_k", None)
         outlier_msg = f", outlier_k={self.outlier_k}" if self.outlier_k is not None else ""
-        logger.info(f"[HSOffload] CPUHiddenStore initialized with codec: {self.codec_name}{outlier_msg}")
+        logger.info(
+            f"[HSOffload] CPUHiddenStore initialized with codec: {self.codec_name}, "
+            f"num_layers={self.num_layers}{outlier_msg}"
+        )
 
         # Store structure: layer_idx -> TList[Tensor of shape [seq_len, hidden_size]]
         self.store = {}
@@ -78,6 +95,10 @@ class CPUHiddenStore:
         self._encoded_output_bytes = 0
         self._encoded_block_count = 0
         self._d2h_copy_bytes = 0
+        self._sync_offload_count = 0
+        self._async_offload_count = 0
+        self._async_compression_count = 0
+        self._sync_compression_count = 0
 
     @staticmethod
     def _timing_pair():
@@ -208,6 +229,35 @@ class CPUHiddenStore:
             global_block_id=int(global_block_id),
         )    
 
+    def _sync_copy_encoded_to_cpu(self, encoded_gpu, layer_idx: int, batch_idx: int, global_block_id: int) -> EncodedChunk:
+        payload_gpu = encoded_gpu.payload.contiguous().clone()
+        anchor_gpu = encoded_gpu.anchor.contiguous().clone() if encoded_gpu.anchor is not None else None
+
+        payload_cpu = torch.empty_like(payload_gpu, device="cpu", pin_memory=True)
+        anchor_cpu = torch.empty_like(anchor_gpu, device="cpu", pin_memory=True) if anchor_gpu is not None else None
+
+        current_stream = torch.cuda.current_stream()
+        d2h_events = self._timing_pair()
+        self._record_start(d2h_events, current_stream)
+        with nvtx_range(f"HS_STORE_D2H_SYNC_L{int(layer_idx)}"):
+            payload_cpu.copy_(payload_gpu, non_blocking=False)
+            if anchor_cpu is not None:
+                anchor_cpu.copy_(anchor_gpu, non_blocking=False)
+        self._record_end(d2h_events, current_stream, self._d2h_event_pairs)
+
+        self._d2h_copy_bytes += int(payload_cpu.numel() * payload_cpu.element_size())
+        if anchor_cpu is not None:
+            self._d2h_copy_bytes += int(anchor_cpu.numel() * anchor_cpu.element_size())
+
+        return EncodedChunk(
+            payload=payload_cpu,
+            actual_bytes=encoded_gpu.actual_bytes,
+            anchor=anchor_cpu,
+            ready_event=None,
+            batch_idx=int(batch_idx),
+            global_block_id=int(global_block_id),
+        )
+
     def _encode_with_profiling(self, chunk_gpu: torch.Tensor, layer_idx: int, global_block_id: int):
         start_event = torch.cuda.Event(enable_timing=True)
         end_event = torch.cuda.Event(enable_timing=True)
@@ -220,6 +270,92 @@ class CPUHiddenStore:
         self._encoded_output_bytes += int(encoded_gpu.actual_bytes)
         self._encoded_block_count += 1
         return encoded_gpu
+
+    def _async_encode_and_copy_to_cpu(
+        self,
+        chunk_gpu: torch.Tensor,
+        layer_idx: int,
+        batch_idx: int,
+        global_block_id: int,
+    ) -> EncodedChunk:
+        payload_cpu = None
+        anchor_cpu = None
+
+        current_stream = torch.cuda.current_stream()
+        self.offload_stream.wait_stream(current_stream)
+
+        start_event = torch.cuda.Event(enable_timing=True)
+        end_event = torch.cuda.Event(enable_timing=True)
+        ready_event = torch.cuda.Event()
+
+        with torch.cuda.stream(self.offload_stream):
+            start_event.record(self.offload_stream)
+            with nvtx_range(f"HS_STORE_ENCODE_ASYNC_L{int(layer_idx)}"):
+                encoded_gpu = self.codec.encode(chunk_gpu, layer_idx, global_block_id)
+            end_event.record(self.offload_stream)
+
+            payload_gpu = encoded_gpu.payload
+            anchor_gpu = encoded_gpu.anchor
+            payload_cpu = torch.empty_like(payload_gpu, device="cpu", pin_memory=True)
+            anchor_cpu = torch.empty_like(anchor_gpu, device="cpu", pin_memory=True) if anchor_gpu is not None else None
+
+            d2h_events = self._timing_pair()
+            self._record_start(d2h_events, self.offload_stream)
+            with nvtx_range(f"HS_STORE_D2H_L{int(layer_idx)}"):
+                payload_cpu.copy_(payload_gpu, non_blocking=True)
+                if anchor_cpu is not None:
+                    anchor_cpu.copy_(anchor_gpu, non_blocking=True)
+            self._record_end(d2h_events, self.offload_stream, self._d2h_event_pairs)
+            ready_event.record(self.offload_stream)
+
+            chunk_gpu.record_stream(self.offload_stream)
+            payload_gpu.record_stream(self.offload_stream)
+            if anchor_gpu is not None:
+                anchor_gpu.record_stream(self.offload_stream)
+
+        self._encode_event_pairs.append((start_event, end_event))
+        self._encoded_input_bytes += int(chunk_gpu.numel() * chunk_gpu.element_size())
+        self._encoded_output_bytes += int(encoded_gpu.actual_bytes)
+        self._encoded_block_count += 1
+        self._d2h_copy_bytes += int(payload_cpu.numel() * payload_cpu.element_size())
+        if anchor_cpu is not None:
+            self._d2h_copy_bytes += int(anchor_cpu.numel() * anchor_cpu.element_size())
+
+        return EncodedChunk(
+            payload=payload_cpu,
+            actual_bytes=encoded_gpu.actual_bytes,
+            anchor=anchor_cpu,
+            ready_event=ready_event,
+            batch_idx=int(batch_idx),
+            global_block_id=int(global_block_id),
+        )
+
+    def _encode_and_store_chunk(
+        self,
+        chunk_gpu: torch.Tensor,
+        layer_idx: int,
+        batch_idx: int,
+        global_block_id: int,
+        async_compression: bool = False,
+    ) -> EncodedChunk:
+        if async_compression:
+            self._async_offload_count += 1
+            self._async_compression_count += 1
+            return self._async_encode_and_copy_to_cpu(
+                chunk_gpu=chunk_gpu,
+                layer_idx=layer_idx,
+                batch_idx=batch_idx,
+                global_block_id=global_block_id,
+            )
+
+        self._sync_compression_count += 1
+        encoded_gpu = self._encode_with_profiling(chunk_gpu, layer_idx, global_block_id)
+        if self.async_offload_enabled:
+            self._async_offload_count += 1
+            return self._async_copy_encoded_to_cpu(encoded_gpu, layer_idx, batch_idx, global_block_id)
+
+        self._sync_offload_count += 1
+        return self._sync_copy_encoded_to_cpu(encoded_gpu, layer_idx, batch_idx, global_block_id)
     
     def append_prefill(self, layer_idx: int, h_norm_seq: torch.Tensor):
         """
@@ -241,8 +377,13 @@ class CPUHiddenStore:
 
                 local_block_id = int(self.encoded_block_counts[layer_idx][batch_idx].item())
                 global_block_id = self._make_codec_block_id(batch_idx, local_block_id)
-                encoded_gpu = self._encode_with_profiling(chunk_gpu, layer_idx, global_block_id)
-                encoded_cpu = self._async_copy_encoded_to_cpu(encoded_gpu, layer_idx, batch_idx, global_block_id)
+                encoded_cpu = self._encode_and_store_chunk(
+                    chunk_gpu=chunk_gpu,
+                    layer_idx=layer_idx,
+                    batch_idx=batch_idx,
+                    global_block_id=global_block_id,
+                    async_compression=False,
+                )
                 self.store[layer_idx].append(encoded_cpu)
                 self.encoded_block_counts[layer_idx][batch_idx] += 1
 
@@ -281,15 +422,22 @@ class CPUHiddenStore:
 
             # Block is full -> GPU encode + Async D2H
             if int(self.active_block_lens[layer_idx][batch_idx].item()) == self.block_size:
-                chunk_gpu = self.active_blocks_gpu[layer_idx][batch_idx]
+                if self.async_compression_enabled:
+                    chunk_gpu = self.active_blocks_gpu[layer_idx][batch_idx].clone()
+                else:
+                    chunk_gpu = self.active_blocks_gpu[layer_idx][batch_idx]
                 local_block_id = int(self.encoded_block_counts[layer_idx][batch_idx].item())
                 global_block_id = self._make_codec_block_id(batch_idx, local_block_id)
-                encoded_gpu = self._encode_with_profiling(chunk_gpu, layer_idx, global_block_id)
-                encoded_cpu = self._async_copy_encoded_to_cpu(encoded_gpu, layer_idx, batch_idx, global_block_id)
+                encoded_cpu = self._encode_and_store_chunk(
+                    chunk_gpu=chunk_gpu,
+                    layer_idx=layer_idx,
+                    batch_idx=batch_idx,
+                    global_block_id=global_block_id,
+                    async_compression=self.async_compression_enabled,
+                )
                 self.store[layer_idx].append(encoded_cpu)
                 self.encoded_block_counts[layer_idx][batch_idx] += 1
 
-                self.active_blocks_gpu[layer_idx][batch_idx] = torch.empty_like(self.active_blocks_gpu[layer_idx][batch_idx])
                 self.active_block_lens[layer_idx][batch_idx] = 0
 
         if layer_idx == 0:
@@ -409,6 +557,7 @@ class CPUHiddenStore:
         return self._seq_lens.clone()
 
     def reset(self):
+        self.offload_stream.synchronize()
         self.store.clear()
         self.active_blocks_gpu.clear()
         self.active_block_lens.clear()
@@ -475,6 +624,12 @@ class CPUHiddenStore:
             "compression_time_s": self.compression_time_seconds(),
             "offload_d2h_time_s": self._event_pairs_time_seconds(self._d2h_event_pairs),
             "offload_d2h_bytes": float(self._d2h_copy_bytes),
+            "async_hidden_offload_enabled": float(self.async_offload_enabled),
+            "async_hidden_compression_enabled": float(self.async_compression_enabled),
+            "sync_hidden_offload_count": float(self._sync_offload_count),
+            "async_hidden_offload_count": float(self._async_offload_count),
+            "sync_hidden_compression_count": float(self._sync_compression_count),
+            "async_hidden_compression_count": float(self._async_compression_count),
         }
         profile.update(self.compression_summary())
         return profile
@@ -486,3 +641,7 @@ class CPUHiddenStore:
         self._encoded_output_bytes = 0
         self._encoded_block_count = 0
         self._d2h_copy_bytes = 0
+        self._sync_offload_count = 0
+        self._async_offload_count = 0
+        self._async_compression_count = 0
+        self._sync_compression_count = 0

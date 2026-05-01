@@ -15,10 +15,30 @@ from __future__ import annotations
 import pytest
 import torch
 
+from deepspeed.runtime.hs_offload.config import HSOffloadConfig
 from deepspeed.runtime.hs_offload.hidden_store import CPUHiddenStore
+from deepspeed.runtime.hs_offload.staging import GPUStageManager
 
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="HS hidden-store tests require CUDA.")
+
+
+def _make_store_test_config(async_store: bool, async_compression: bool):
+    return HSOffloadConfig(
+        enabled=True,
+        max_gen_len=64,
+        store_dtype=torch.float16,
+        device="cpu",
+        block_size=1,
+        codec_name="fp16",
+        hidden_dim=16,
+        stage_slots=2,
+        async_store=bool(async_store),
+        async_compression=bool(async_compression),
+        decode_hidden_prefetch_overlap=True,
+        use_triton_decode=True,
+        triton_chunk_size=32,
+    )
 
 
 def test_hidden_store_tracks_padded_timeline_window(hs_test_config):
@@ -61,3 +81,62 @@ def test_hidden_store_seq_lens_are_per_sample(hs_test_config):
     assert seq_lens is not None
     assert seq_lens.tolist() == [6, 6]
     assert store.seq_len() == 6
+
+
+def test_hidden_store_uses_configured_num_layers_for_codec():
+    hs_test_config = _make_store_test_config(async_store=False, async_compression=False)
+    hs_test_config.num_layers = 13
+
+    store = CPUHiddenStore(hs_test_config)
+
+    assert store.num_layers == 13
+    assert store.codec.num_layers == 13
+
+
+def test_hidden_store_sync_offload_flush_has_no_ready_event():
+    hs_test_config = _make_store_test_config(async_store=False, async_compression=False)
+    store = CPUHiddenStore(hs_test_config)
+    prefill_hidden = torch.empty(1, 0, hs_test_config.hidden_dim, device="cuda", dtype=torch.float16)
+    decode_hidden = torch.randn(1, 1, hs_test_config.hidden_dim, device="cuda", dtype=torch.float16)
+
+    store.append_prefill(0, prefill_hidden)
+    store.append_decode_token(0, decode_hidden)
+
+    assert len(store.store[0]) == 1
+    assert store.store[0][0].ready_event is None
+
+
+def test_hidden_store_async_offload_flush_has_ready_event():
+    hs_test_config = _make_store_test_config(async_store=True, async_compression=False)
+    store = CPUHiddenStore(hs_test_config)
+    prefill_hidden = torch.empty(1, 0, hs_test_config.hidden_dim, device="cuda", dtype=torch.float16)
+    decode_hidden = torch.randn(1, 1, hs_test_config.hidden_dim, device="cuda", dtype=torch.float16)
+
+    store.append_prefill(0, prefill_hidden)
+    store.append_decode_token(0, decode_hidden)
+
+    assert len(store.store[0]) == 1
+    assert store.store[0][0].ready_event is not None
+
+
+def test_hidden_store_async_compression_preserves_flushed_blocks_after_active_block_reuse():
+    hs_test_config = _make_store_test_config(async_store=True, async_compression=True)
+    store = CPUHiddenStore(hs_test_config)
+    staging = GPUStageManager(hs_test_config)
+
+    prefill_hidden = torch.empty(1, 0, hs_test_config.hidden_dim, device="cuda", dtype=torch.float16)
+    token0 = torch.randn(1, 1, hs_test_config.hidden_dim, device="cuda", dtype=torch.float16)
+    token1 = torch.randn(1, 1, hs_test_config.hidden_dim, device="cuda", dtype=torch.float16)
+
+    store.append_prefill(0, prefill_hidden)
+    store.append_decode_token(0, token0)
+    first_chunk = store.store[0][0]
+    assert first_chunk.ready_event is not None
+
+    store.append_decode_token(0, token1)
+    past_hiddens = store.get_past_hiddens(0)
+    restored = staging.async_restore_and_decode(past_hiddens, store.codec)
+    staging.sync_compute_stream(restored.slot_idx)
+
+    expected = torch.cat([token0, token1], dim=1)
+    assert torch.allclose(restored.restored_hidden[:, :2], expected, atol=0.0, rtol=0.0)

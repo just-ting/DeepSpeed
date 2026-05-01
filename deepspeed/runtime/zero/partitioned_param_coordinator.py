@@ -9,7 +9,7 @@ from collections import UserDict
 from contextlib import contextmanager, nullcontext
 import os
 import threading
-from typing import Deque, Set
+from typing import Deque, Set, Tuple
 
 from deepspeed import comm as dist
 from deepspeed.utils import z3_leaf_module
@@ -84,6 +84,22 @@ class ZeRoTraceMode(Enum):
     COMPLETE = 2
     # Recorded trace does not match current forward+backward or forward pass.
     INVALID = 3
+
+
+@dataclass(frozen=True)
+class HSParamTraceEntry:
+    """Serializable hs-offload trace entry."""
+
+    param: Parameter
+    step_id_last_used_at: int
+
+
+@dataclass(frozen=True)
+class HSCompleteTrace:
+    """Immutable snapshot of a COMPLETE ZeRO execution trace."""
+
+    submodule_order: Tuple[Module, ...]
+    param_order: Tuple[HSParamTraceEntry, ...]
 
 
 class InflightParamRegistry(UserDict):
@@ -241,6 +257,127 @@ class PartitionedParameterCoordinator:
         self.__param_order = []
         self.__most_recent_step_id_param_fetched_for = collections.defaultdict(lambda: int(-1e10))
         self.__param_queue = None
+        self._hs_clear_release_plan_cache()
+
+    def hs_export_complete_trace(self) -> HSCompleteTrace:
+        if not self.is_complete_trace():
+            raise RuntimeError("hs_export_complete_trace() requires a COMPLETE trace")
+
+        return HSCompleteTrace(
+            submodule_order=tuple(self.__submodule_order),
+            param_order=tuple(
+                HSParamTraceEntry(
+                    param=param_in_trace.param,
+                    step_id_last_used_at=int(param_in_trace.step_id_last_used_at),
+                )
+                for param_in_trace in self.__param_order
+            ),
+        )
+
+    def _hs_build_param_trace_from_module_order(self, submodule_order: Tuple[Module, ...]) -> Tuple[__ParamInTrace, ...]:
+        param_order = []
+        for step_id, sub_module in enumerate(submodule_order):
+            for param in sorted(set(iter_params(sub_module, recurse=z3_leaf_module(sub_module))), key=lambda p: p.ds_id):
+                param_order.append(__class__.__ParamInTrace(param=param, step_id_last_used_at=int(step_id)))
+        return tuple(param_order)
+
+    def hs_build_complete_trace_from_module_order(self, submodule_order) -> HSCompleteTrace:
+        normalized_submodule_order = tuple(submodule_order)
+        param_order = self._hs_build_param_trace_from_module_order(normalized_submodule_order)
+        return HSCompleteTrace(
+            submodule_order=normalized_submodule_order,
+            param_order=tuple(
+                HSParamTraceEntry(
+                    param=param_in_trace.param,
+                    step_id_last_used_at=int(param_in_trace.step_id_last_used_at),
+                )
+                for param_in_trace in param_order
+            ),
+        )
+
+    def hs_install_complete_trace(self, trace: HSCompleteTrace) -> None:
+        normalized_submodule_order = tuple(trace.submodule_order)
+        normalized_param_order = tuple(
+            __class__.__ParamInTrace(
+                param=entry.param,
+                step_id_last_used_at=int(entry.step_id_last_used_at),
+            )
+            for entry in trace.param_order
+        )
+
+        self.__submodule_order = normalized_submodule_order
+        self.__param_order = normalized_param_order
+        self.__trace_mode = ZeRoTraceMode.COMPLETE
+        self._hs_reset_runtime_state_for_installed_trace()
+
+    def hs_invalidate_trace(self) -> bool:
+        if self.is_invalid_trace():
+            return False
+        self._invalidate_trace()
+        return True
+
+    def hs_set_trace_adapter(self, adapter) -> None:
+        self._hs_zero_trace_adapter = adapter
+
+    def _hs_notify_trace_adapter(self, event_name: str, current_submodule: Module, params, forward: bool) -> None:
+        adapter = getattr(self, "_hs_zero_trace_adapter", None)
+        if adapter is None:
+            return
+
+        callback = getattr(adapter, "_hs_on_zero_param_event", None)
+        if callback is None:
+            return
+
+        ordered_params = tuple(sorted({param for param in params}, key=lambda param: getattr(param, "ds_id", -1)))
+        try:
+            callback(
+                event_name=event_name,
+                current_submodule=current_submodule,
+                params=ordered_params,
+                forward=bool(forward),
+                step_id=int(self.__step_id),
+                trace_mode=self.__trace_mode,
+            )
+        except Exception as exc:
+            if self.__log_trace_cache_warnings:
+                logger.warning("[HSZeroTraceAdapter] trace event observer failed: %s", exc)
+
+    def _hs_notify_trace_adapter_mismatch(self, expected_submodule: Module, actual_submodule: Module) -> None:
+        adapter = getattr(self, "_hs_zero_trace_adapter", None)
+        if adapter is None:
+            return
+
+        callback = getattr(adapter, "_hs_on_zero_trace_mismatch", None)
+        if callback is None:
+            return
+
+        try:
+            callback(
+                expected_submodule=expected_submodule,
+                actual_submodule=actual_submodule,
+                step_id=int(self.__step_id),
+                trace_mode=self.__trace_mode,
+            )
+        except Exception as exc:
+            if self.__log_trace_cache_warnings:
+                logger.warning("[HSZeroTraceAdapter] trace mismatch observer failed: %s", exc)
+
+    def _hs_reset_runtime_state_for_installed_trace(self) -> None:
+        self._clean_inflight_param_registry()
+        self.__param_queue = collections.deque(self.__param_order)
+        self.__most_recent_step_id_param_fetched_for = collections.defaultdict(lambda: int(-1e10))
+        self.__step_id_module_fetched_for = collections.defaultdict(lambda: collections.deque())
+        self.__step_id = 0
+        self.__n_available_params = 0
+        self.__profiler.reset_events()
+        self.__ongoing_fetch_events.clear()
+        self.__ongoing_fetch_leaf_module_events.clear()
+        self.__leased_param_owner_counts.clear()
+        self.__lease_pending_releases.clear()
+        self._hs_clear_release_plan_cache()
+
+    def _hs_clear_release_plan_cache(self) -> None:
+        self.__params_to_release.cache_clear()
 
     def is_complete_trace(self) -> bool:
         return self.__trace_mode == ZeRoTraceMode.COMPLETE
@@ -277,6 +414,10 @@ class PartitionedParameterCoordinator:
 
             if sub_module != self.__submodule_order[self.__step_id]:
                 expected_module_id = self.__submodule_order[self.__step_id].ds_id
+                self._hs_notify_trace_adapter_mismatch(
+                    expected_submodule=self.__submodule_order[self.__step_id],
+                    actual_submodule=sub_module,
+                )
                 print_rank_0(
                     f"Invalidate trace cache @ step {self.__step_id}: "
                     f"expected module {expected_module_id}, but got module {sub_module.ds_id}",
@@ -441,6 +582,12 @@ class PartitionedParameterCoordinator:
                     debug_rank0(f"-fetch: {param.ds_summary()}")
             prefix = "W_FETCH_SUBMIT" if forward else "W_BWD_FETCH_SUBMIT"
             with _zero_nvtx_range(_zero_module_nvtx_name(prefix, current_submodule, self.__step_id, fetch_numel)):
+                self._hs_notify_trace_adapter(
+                    event_name="fetch_submit",
+                    current_submodule=current_submodule,
+                    params=tuple(param for param in params_to_fetch if param.ds_status == ZeroParamStatus.NOT_AVAILABLE),
+                    forward=forward,
+                )
                 self.__all_gather_params(params_to_fetch, forward)
             self.__profiler.stop_event(event_name, fetch_numel)
 
@@ -555,6 +702,12 @@ class PartitionedParameterCoordinator:
                     with _zero_nvtx_range(
                         _zero_module_nvtx_name(prefix, current_submodule, self.__step_id, numel_prefetching)
                     ):
+                        self._hs_notify_trace_adapter(
+                            event_name="prefetch_submit",
+                            current_submodule=current_submodule,
+                            params=params_to_prefetch,
+                            forward=forward,
+                        )
                         self.__all_gather_params(params_to_prefetch, forward)
                     self.__profiler.stop_event(event_name, numel_prefetching)
 
@@ -573,15 +726,7 @@ class PartitionedParameterCoordinator:
             params_to_release = (self.__params_to_release(submodule, self.__step_id) if self.is_complete_trace() else set(
                 p.ds_id for p in iter_params(submodule, recurse=z3_leaf_module(submodule))))
         else:
-            # HS resident K/V:
-            # During RECORD/INVALID trace, DeepSpeed used to release every param in
-            # the submodule. That would evict params manually marked ds_persist=True
-            # before the trace becomes COMPLETE.
-            params_to_release = set(
-                p.ds_id
-                for p in iter_params(submodule, recurse=z3_leaf_module(submodule))
-                if not getattr(p, "ds_persist", False)
-            )
+            params_to_release = set(p.ds_id for p in iter_params(submodule, recurse=z3_leaf_module(submodule)))
 
         free_data = not z3_leaf_module(submodule) or not self.fast_sharding_for_leaf_module
         if not free_data:
@@ -735,6 +880,8 @@ class PartitionedParameterCoordinator:
         for param_in_trace in self.__param_queue:
             param = param_in_trace.param
             if param.nvme_swapper is None:
+                continue
+            if param.ds_status != ZeroParamStatus.NOT_AVAILABLE:
                 continue
             if (numel_considered > 2 * numel_in_flight
                     or len(swap_in_params) >= param.nvme_swapper.available_swap_in_buffers()):

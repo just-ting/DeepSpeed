@@ -96,12 +96,16 @@ class HSOffloadRuntime:
         self.allow_batched_triton_decode = False
         self.triton_chunk_size = int(getattr(config, "triton_chunk_size", 128))
         self.short_context_exact_threshold = int(getattr(config, "short_context_exact_threshold", 16))
+        self.decode_hidden_prefetch_overlap = bool(getattr(config, "decode_hidden_prefetch_overlap", True))
+        self.async_hidden_offload = bool(getattr(config, "async_store", True))
+        self.async_hidden_compression = bool(getattr(config, "async_compression", False))
         self.decode_backend_mode = "auto"
         self._triton_decode_logged = False
         self._triton_decode_disabled_logged = False
         self._short_decode_logged = False
         self._batched_decode_rebuild_logged = False
         self._decode_observer = None
+        self._gpu_stats_observer = None
         self._last_completed_decode_past_len = 0
         self.reset_decode_backend_stats()
         
@@ -123,6 +127,7 @@ class HSOffloadRuntime:
         self._active_forward_event = None
         self._prefill_forward_count = 0
         self._decode_forward_count = 0
+        self._decode_forward_index_in_generation = 0
         self._submitted_decode_layer_work_count = 0
         self._consumed_decode_layer_work_count = 0
 
@@ -191,6 +196,32 @@ class HSOffloadRuntime:
     def clear_decode_observer(self):
         self._decode_observer = None
 
+    def set_gpu_stats_observer(self, observer):
+        self._gpu_stats_observer = observer
+        if observer is not None and hasattr(observer, "reset"):
+            observer.reset()
+
+    def clear_gpu_stats_observer(self):
+        self._gpu_stats_observer = None
+
+    def begin_decode_layer_observation(self, layer_idx: int):
+        if self._gpu_stats_observer is None or self.mode != "decode":
+            return
+        self._gpu_stats_observer.begin_layer(
+            decode_token_idx=int(self._decode_forward_index_in_generation),
+            decode_past_len=int(self.decode_past_len),
+            layer_idx=int(layer_idx),
+        )
+
+    def end_decode_layer_observation(self, layer_idx: int):
+        if self._gpu_stats_observer is None or self.mode != "decode":
+            return
+        self._gpu_stats_observer.end_layer(
+            decode_token_idx=int(self._decode_forward_index_in_generation),
+            decode_past_len=int(self.decode_past_len),
+            layer_idx=int(layer_idx),
+        )
+
     def observe_decode_tensor(self, layer_idx: int, tensor_name: str, tensor: Optional[torch.Tensor]):
         if self._decode_observer is None:
             return
@@ -223,7 +254,8 @@ class HSOffloadRuntime:
     def begin_decode_step(self, step: int):
         self._set_mode("decode", decode_past_len=step)
         self._clear_prefetched_restores()
-        self._issue_prefetch(layer_idx=0)
+        if self.decode_hidden_prefetch_overlap:
+            self._issue_prefetch(layer_idx=0)
 
     def end_decode_step(self):
         self._last_completed_decode_past_len = int(self.decode_past_len)
@@ -246,6 +278,7 @@ class HSOffloadRuntime:
         position_ids = position_ids.detach().clone()
         if is_decoding_stage:
             self._decode_forward_count += 1
+            self._decode_forward_index_in_generation += 1
             self.begin_decode_step(past_key_values_length)
             if self.position_ids_history is None:
                 self.position_ids_history = position_ids
@@ -333,7 +366,8 @@ class HSOffloadRuntime:
                 f"HS_RESTORE_SYNC_L{int(restore_ticket.layer_idx)}_S{int(staged_restore.slot_idx)}"
             ):
                 self.staging.sync_compute_stream(staged_restore.slot_idx)
-            self._issue_prefetch(restore_ticket.layer_idx + 1)
+            if self.decode_hidden_prefetch_overlap:
+                self._issue_prefetch(restore_ticket.layer_idx + 1)
             restore_ticket.synchronized = True
 
         restore_ticket.consumed = True
@@ -476,10 +510,56 @@ class HSOffloadRuntime:
 
         return torch.cat(k_chunks, dim=2), torch.cat(v_chunks, dim=2)
 
+    def _resolve_decode_query_states(
+        self,
+        attn_module,
+        key_states: torch.Tensor,
+        query_states=None,
+        query_states_ticket=None,
+        wait_query_fn=None,
+    ) -> torch.Tensor:
+        if query_states is None:
+            if query_states_ticket is None or wait_query_fn is None:
+                raise RuntimeError(
+                    "[HSOffload] Deferred decode query projection is missing its ticket or wait callback."
+                )
+            query_states = wait_query_fn(query_states_ticket)
+
+        bsz = int(key_states.size(0))
+        q_len = int(key_states.size(2))
+        layer_idx = int(attn_module.layer_idx)
+        expected_hidden = int(attn_module.num_heads * attn_module.head_dim)
+
+        if query_states.dim() == 3:
+            expected_shape = (bsz, q_len, expected_hidden)
+            if tuple(query_states.size()) != expected_shape:
+                raise RuntimeError(
+                    "[HSOffload] Deferred query projection shape mismatch before reshape: "
+                    f"{tuple(query_states.size())} != {expected_shape}."
+                )
+            query_states = query_states.view(bsz, q_len, attn_module.num_heads, attn_module.head_dim).transpose(1, 2)
+        elif query_states.dim() == 4:
+            expected_shape = (bsz, attn_module.num_heads, q_len, attn_module.head_dim)
+            if tuple(query_states.size()) != expected_shape:
+                raise RuntimeError(
+                    "[HSOffload] Deferred query projection shape mismatch after reshape: "
+                    f"{tuple(query_states.size())} != {expected_shape}."
+                )
+        else:
+            raise RuntimeError(
+                "[HSOffload] Deferred query projection returned an unsupported tensor rank: "
+                f"{query_states.dim()}."
+            )
+
+        self.observe_decode_tensor(layer_idx, "query_states_pre_rope", query_states)
+        return query_states
+
     def _prepare_decode_attention_short_exact(
         self,
         attn_module,
         query_states,
+        query_states_ticket,
+        wait_query_fn,
         key_states,
         value_states,
         position_ids,
@@ -491,10 +571,9 @@ class HSOffloadRuntime:
         compute_dtype=None,
     ):
         past_len = int(past_lens.max().item())
-        kv_seq_len = self._decode_kv_seq_len(query_states.size(0), query_states.shape[2], attention_mask, past_lens)
+        kv_seq_len = self._decode_kv_seq_len(key_states.size(0), key_states.shape[2], attention_mask, past_lens)
         rope_seq_len = int(self.position_ids_history.max().item()) + 1
         cos, sin, _, _ = self._get_cached_rope(attn_module, rope_seq_len, value_states.device, value_states.dtype)
-        query_states, key_states = rope_apply_fn(query_states, key_states, cos, sin, position_ids)
 
         layer_idx = int(attn_module.layer_idx)
         with nvtx_range(f"HS_KV_ONLY_PROJ_L{layer_idx}"):
@@ -505,6 +584,14 @@ class HSOffloadRuntime:
                 compute_dtype or value_states.dtype,
                 project_past_kv_fn=project_past_kv_fn,
             )
+        query_states = self._resolve_decode_query_states(
+            attn_module=attn_module,
+            key_states=key_states,
+            query_states=query_states,
+            query_states_ticket=query_states_ticket,
+            wait_query_fn=wait_query_fn,
+        )
+        query_states, key_states = rope_apply_fn(query_states, key_states, cos, sin, position_ids)
         past_position_ids = self.position_ids_history[:, :past_len].to(query_states.device)
         _, k_past = rope_apply_fn(k_past, k_past, cos, sin, past_position_ids)
 
@@ -562,6 +649,8 @@ class HSOffloadRuntime:
         self,
         attn_module,
         query_states,
+        query_states_ticket,
+        wait_query_fn,
         key_states,
         value_states,
         position_ids,
@@ -574,14 +663,11 @@ class HSOffloadRuntime:
     ):
         self._decode_backend_stats["rebuild_decode_calls"] += 1
         past_len = int(past_lens.max().item())
-        kv_seq_len = self._decode_kv_seq_len(query_states.size(0), query_states.shape[2], attention_mask, past_lens)
+        kv_seq_len = self._decode_kv_seq_len(key_states.size(0), key_states.shape[2], attention_mask, past_lens)
         rope_seq_len = int(self.position_ids_history.max().item()) + 1
 
         cos, sin, _, _ = self._get_cached_rope(attn_module, rope_seq_len, value_states.device, value_states.dtype)
-        query_states, key_states = rope_apply_fn(query_states, key_states, cos, sin, position_ids)
         layer_idx = int(attn_module.layer_idx)
-        self.observe_decode_tensor(layer_idx, "query_states_after_rope", query_states)
-        self.observe_decode_tensor(layer_idx, "key_states_after_rope", key_states)
 
         with nvtx_range(f"HS_KV_ONLY_PROJ_L{layer_idx}"):
             k_past, v_past = self._project_past_kv_for_decode(
@@ -591,6 +677,16 @@ class HSOffloadRuntime:
                 compute_dtype or value_states.dtype,
                 project_past_kv_fn=project_past_kv_fn,
             )
+        query_states = self._resolve_decode_query_states(
+            attn_module=attn_module,
+            key_states=key_states,
+            query_states=query_states,
+            query_states_ticket=query_states_ticket,
+            wait_query_fn=wait_query_fn,
+        )
+        query_states, key_states = rope_apply_fn(query_states, key_states, cos, sin, position_ids)
+        self.observe_decode_tensor(layer_idx, "query_states_after_rope", query_states)
+        self.observe_decode_tensor(layer_idx, "key_states_after_rope", key_states)
         if self.position_ids_history.size(1) < past_len:
             raise RuntimeError(
                 f"[HSOffload] position_ids_history is shorter than restored past_len: {self.position_ids_history.size(1)} < {past_len}."
@@ -781,6 +877,8 @@ class HSOffloadRuntime:
         context: HSDecodeContext,
         attn_module,
         query_states,
+        query_states_ticket,
+        wait_query_fn,
         key_states,
         value_states,
         position_ids,
@@ -791,7 +889,6 @@ class HSOffloadRuntime:
         compute_dtype=None,
     ):
         layer_idx = int(attn_module.layer_idx)
-        self.observe_decode_tensor(layer_idx, "query_states_pre_rope", query_states)
         self.observe_decode_tensor(layer_idx, "key_states_pre_rope", key_states)
         self.observe_decode_tensor(layer_idx, "value_states", value_states)
         selected_backend = context.selected_backend
@@ -805,6 +902,8 @@ class HSOffloadRuntime:
             return self._prepare_decode_attention_short_exact(
                 attn_module=attn_module,
                 query_states=query_states,
+                query_states_ticket=query_states_ticket,
+                wait_query_fn=wait_query_fn,
                 key_states=key_states,
                 value_states=value_states,
                 position_ids=position_ids,
@@ -833,6 +932,8 @@ class HSOffloadRuntime:
         return self._prepare_decode_attention_rebuild(
             attn_module=attn_module,
             query_states=query_states,
+            query_states_ticket=query_states_ticket,
+            wait_query_fn=wait_query_fn,
             key_states=key_states,
             value_states=value_states,
             position_ids=position_ids,
@@ -868,6 +969,8 @@ class HSOffloadRuntime:
             context=context,
             attn_module=attn_module,
             query_states=query_states,
+            query_states_ticket=None,
+            wait_query_fn=None,
             key_states=key_states,
             value_states=value_states,
             position_ids=position_ids,
@@ -891,6 +994,7 @@ class HSOffloadRuntime:
         self._active_forward_event = None
         self._prefill_forward_count = 0
         self._decode_forward_count = 0
+        self._decode_forward_index_in_generation = 0
         self._submitted_decode_layer_work_count = 0
         self._consumed_decode_layer_work_count = 0
 
@@ -910,10 +1014,14 @@ class HSOffloadRuntime:
                 "decode_forward_avg_gpu_time_s": decode_forward_time_s / max(self._decode_forward_count, 1),
                 "decode_layer_work_submit_count": float(self._submitted_decode_layer_work_count),
                 "decode_layer_work_consume_count": float(self._consumed_decode_layer_work_count),
+                "num_layers": float(self.store.num_layers),
                 "cpu_encoded_bytes": float(self.store.cpu_encoded_bytes()),
                 "gpu_active_tail_live_bytes": float(self.store.gpu_active_tail_live_bytes()),
                 "gpu_active_tail_alloc_bytes": float(self.store.gpu_active_tail_alloc_bytes()),
                 "stored_seq_len": float(self.store.seq_len()),
+                "decode_hidden_prefetch_overlap_enabled": float(self.decode_hidden_prefetch_overlap),
+                "async_hidden_offload_enabled": float(self.async_hidden_offload),
+                "async_hidden_compression_enabled": float(self.async_hidden_compression),
             }
         )
         for key, value in self.decode_backend_stats().items():
@@ -941,18 +1049,67 @@ class HSOffloadRuntime:
         """
         Layer-level RoPE Cache
         """
-        key = (kv_seq_len, device.index if device.index is not None else 0, str(dtype))
+        key = (
+            type(rotary_emb).__name__,
+            int(getattr(rotary_emb, "dim", 0)),
+            float(getattr(rotary_emb, "base", 0.0)),
+            float(getattr(rotary_emb, "scaling_factor", 1.0)),
+            int(getattr(rotary_emb, "max_position_embeddings", 0)),
+            int(kv_seq_len),
+            str(device),
+            str(dtype),
+        )
         if self._rope_cache_key != key:
-            v_dummy = torch.empty(1, kv_seq_len, 1, rotary_emb.dim, device=device, dtype=dtype)
-            cos, sin = rotary_emb(v_dummy, seq_len=kv_seq_len)
-            
-            self._rope_cache = (
-                cos[0, 0, :, :].contiguous(), 
-                sin[0, 0, :, :].contiguous()
+            self._rope_cache = self._hs_build_rope_cache_from_rotary_embedding(
+                rotary_emb=rotary_emb,
+                kv_seq_len=int(kv_seq_len),
+                device=device,
+                dtype=dtype,
             )
             self._rope_cache_key = key
             
         return self._rope_cache
+
+    @staticmethod
+    def _hs_build_rope_cache_from_rotary_embedding(rotary_emb, kv_seq_len: int, device, dtype):
+        if kv_seq_len <= 0:
+            raise ValueError(f"[HSOffload] kv_seq_len must be positive, got {kv_seq_len}.")
+
+        cos_cached = getattr(rotary_emb, "cos_cached", None)
+        sin_cached = getattr(rotary_emb, "sin_cached", None)
+        max_seq_len_cached = int(getattr(rotary_emb, "max_seq_len_cached", 0) or 0)
+        if cos_cached is not None and sin_cached is not None and kv_seq_len <= max_seq_len_cached:
+            return (
+                cos_cached[0, 0, :kv_seq_len, ...].to(device=device, dtype=dtype).contiguous(),
+                sin_cached[0, 0, :kv_seq_len, ...].to(device=device, dtype=dtype).contiguous(),
+            )
+
+        dim = int(getattr(rotary_emb, "dim", 0) or 0)
+        base = float(getattr(rotary_emb, "base", 10000.0))
+        max_position_embeddings = int(getattr(rotary_emb, "max_position_embeddings", kv_seq_len) or kv_seq_len)
+        scaling_factor = float(getattr(rotary_emb, "scaling_factor", 1.0))
+        rotary_type = type(rotary_emb).__name__
+
+        if dim > 0:
+            if rotary_type == "LlamaDynamicNTKScalingRotaryEmbedding" and kv_seq_len > max_position_embeddings:
+                base = base * (
+                    (scaling_factor * kv_seq_len / max_position_embeddings) - (scaling_factor - 1.0)
+                ) ** (dim / (dim - 2))
+
+            inv_freq = 1.0 / (
+                base ** (torch.arange(0, dim, 2, device=device, dtype=torch.float32) / float(dim))
+            )
+            positions = torch.arange(kv_seq_len, device=device, dtype=inv_freq.dtype)
+            if rotary_type == "LlamaLinearScalingRotaryEmbedding":
+                positions = positions / scaling_factor
+            freqs = torch.einsum("i,j->ij", positions, inv_freq)
+            emb = torch.cat((freqs, freqs), dim=-1)
+            return emb.cos().to(dtype=dtype).contiguous(), emb.sin().to(dtype=dtype).contiguous()
+
+        # Fallback for non-Llama rotary stubs used by tests or custom integrations.
+        v_dummy = torch.empty(1, kv_seq_len, 1, getattr(rotary_emb, "dim", 1), device=device, dtype=dtype)
+        cos, sin = rotary_emb(v_dummy, seq_len=kv_seq_len)
+        return cos[0, 0, :, :].contiguous(), sin[0, 0, :, :].contiguous()
 
     def reset(self):
         self.store.reset()
@@ -968,8 +1125,11 @@ class HSOffloadRuntime:
         self._short_decode_logged = False
         self._batched_decode_rebuild_logged = False
         self._last_completed_decode_past_len = 0
+        self._decode_forward_index_in_generation = 0
         self._submitted_decode_layer_work_count = 0
         self._consumed_decode_layer_work_count = 0
         self.reset_decode_backend_stats()
         if self._decode_observer is not None and hasattr(self._decode_observer, "reset"):
             self._decode_observer.reset()
+        if self._gpu_stats_observer is not None and hasattr(self._gpu_stats_observer, "reset"):
+            self._gpu_stats_observer.reset()

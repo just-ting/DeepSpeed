@@ -1,5 +1,168 @@
 {
-  "counters": {},
-  "sections": {},
-  "values": {}
+  "counters": {
+    "lm_eval.generate_until.calls": 1.0,
+    "lm_eval.model_generate.calls": 3.0,
+    "lm_eval.tok_batch_encode.calls": 3.0
+  },
+  "sections": {
+    "adapter.config_load": {
+      "avg_s": 0.0007240190170705318,
+      "count": 1,
+      "first_s": 0.0007240190170705318,
+      "max_s": 0.0007240190170705318,
+      "total_s": 0.0007240190170705318
+    },
+    "adapter.deepspeed_initialize": {
+      "avg_s": 0.6102864530403167,
+      "count": 1,
+      "first_s": 0.6102864530403167,
+      "max_s": 0.6102864530403167,
+      "total_s": 0.6102864530403167
+    },
+    "adapter.distributed_init": {
+      "avg_s": 9.660143405199051e-06,
+      "count": 1,
+      "first_s": 9.660143405199051e-06,
+      "max_s": 9.660143405199051e-06,
+      "total_s": 9.660143405199051e-06
+    },
+    "adapter.hf_deepspeed_config": {
+      "avg_s": 0.0007714999374002218,
+      "count": 1,
+      "first_s": 0.0007714999374002218,
+      "max_s": 0.0007714999374002218,
+      "total_s": 0.0007714999374002218
+    },
+    "adapter.hflm_super_init": {
+      "avg_s": 0.008602147921919823,
+      "count": 1,
+      "first_s": 0.008602147921919823,
+      "max_s": 0.008602147921919823,
+      "total_s": 0.008602147921919823
+    },
+    "adapter.model_from_pretrained": {
+      "avg_s": 287.1270053181797,
+      "count": 1,
+      "first_s": 287.1270053181797,
+      "max_s": 287.1270053181797,
+      "total_s": 287.1270053181797
+    },
+    "adapter.set_hidden_state_offload": {
+      "avg_s": 0.000573999946936965,
+      "count": 1,
+      "first_s": 0.000573999946936965,
+      "max_s": 0.000573999946936965,
+      "total_s": 0.000573999946936965
+    },
+    "adapter.tokenizer_load": {
+      "avg_s": 0.03860293701291084,
+      "count": 1,
+      "first_s": 0.03860293701291084,
+      "max_s": 0.03860293701291084,
+      "total_s": 0.03860293701291084
+    },
+    "lm_eval.generate_until_total": {
+      "avg_s": 72.2520574699156,
+      "count": 1,
+      "first_s": 72.2520574699156,
+      "max_s": 72.2520574699156,
+      "total_s": 72.2520574699156
+    },
+    "lm_eval.model_generate": {
+      "avg_s": 24.049931825449068,
+      "count": 3,
+      "first_s": 56.16670239018276,
+      "max_s": 56.16670239018276,
+      "total_s": 72.14979547634721
+    },
+    "lm_eval.tok_batch_encode": {
+      "avg_s": 0.0014863410809387763,
+      "count": 3,
+      "first_s": 0.003271145047619939,
+      "max_s": 0.003271145047619939,
+      "total_s": 0.004459023242816329
+    }
+  },
+  "values": {
+    "adapter.async_kv_offload": false,
+    "adapter.hs_codec_name": "fp16",
+    "adapter.hs_device": "cpu",
+    "adapter.hs_outlier_k": 32,
+    "adapter.kv_offload": false,
+    "adapter.pin_kv_cache": false,
+    "adapter.pretrained": "/home/share/models/Llama-2-70b-hf",
+    "adapter.quant_bits": 4,
+    "adapter.quant_group_size": 64,
+    "adapter.short_context_exact_threshold": 16,
+    "hs_config": {
+      "block_size": 64,
+      "codec_name": "fp16",
+      "device": "cpu",
+      "hidden_dim": 8192,
+      "max_gen_len": 4096,
+      "outlier_k": 32,
+      "stage_slots": 2
+    },
+    "hs_runtime": {
+      "compressed_block_count": 2320.0,
+      "compressed_input_bytes": 2432696320.0,
+      "compressed_output_bytes": 2432696320.0,
+      "compressed_size_ratio": 1.0,
+      "compression_ratio": 1.0,
+      "compression_savings": 0.0,
+      "compression_time_s": 0.01798595193293295,
+      "cpu_encoded_bytes": 587202560.0,
+      "decode_backend_batched_fused_decode_calls": 0.0,
+      "decode_backend_fused_decode_calls": 0.0,
+      "decode_backend_rebuild_decode_calls": 320.0,
+      "decode_backend_short_exact_decode_calls": 0.0,
+      "decode_backend_triton_kernel_decode_calls": 0.0,
+      "decode_forward_avg_gpu_time_s": 1.6326934438852163,
+      "decode_forward_count": 13.0,
+      "decode_forward_gpu_time_s": 21.225014770507812,
+      "decode_layer_work_consume_count": 320.0,
+      "decode_layer_work_submit_count": 320.0,
+      "decoded_block_count": 10240.0,
+      "decompression_time_s": 0.003376927934761625,
+      "gpu_active_tail_alloc_bytes": 83886080.0,
+      "gpu_active_tail_live_bytes": 64225280.0,
+      "offload_d2h_bytes": 2432696320.0,
+      "offload_d2h_time_s": 0.1042466564886272,
+      "prefill_forward_avg_gpu_time_s": 1.8808440348307292,
+      "prefill_forward_count": 3.0,
+      "prefill_forward_gpu_time_s": 5.6425321044921875,
+      "restore_active_tail_copy_time_s": 0.003893920081201941,
+      "restore_call_count": 1040.0,
+      "restore_compute_wait_time_s": 0.006730432038544678,
+      "restore_h2d_time_s": 0.4770839043147862,
+      "restore_slot_copy_time_s": 0.3547871425929479,
+      "restore_total_time_s": 0.8740336025357246,
+      "restore_zero_time_s": 0.017365568006411196,
+      "restored_token_count": 691040.0,
+      "stored_seq_len": 497.0
+    },
+    "hs_runtime.decode_backend_policy": {
+      "allow_batched_triton_decode": false,
+      "mode": "auto",
+      "short_context_exact_threshold": 16,
+      "triton_decode_enabled": false
+    },
+    "hs_runtime.decode_backend_stats": {
+      "batched_fused_decode_calls": 0,
+      "fused_decode_calls": 0,
+      "rebuild_decode_calls": 320,
+      "short_exact_decode_calls": 0,
+      "triton_kernel_decode_calls": 0
+    },
+    "lm_eval.generate_until.request_count": 3.0,
+    "lm_eval.model_generate.context_token_slots": 1952.0,
+    "lm_eval.model_generate.generated_tokens": 16.0,
+    "lm_eval.model_generate.last_context_len": 493.0,
+    "lm_eval.model_generate.last_generated_tokens": 5.0,
+    "lm_eval.model_generate.last_output_len": 498.0,
+    "lm_eval.model_generate.max_new_token_budget": 768.0,
+    "lm_eval.tok_batch_encode.attention_tokens": 1952.0,
+    "lm_eval.tok_batch_encode.batch_size_total": 3.0,
+    "lm_eval.tok_batch_encode.input_token_slots": 1952.0
+  }
 }

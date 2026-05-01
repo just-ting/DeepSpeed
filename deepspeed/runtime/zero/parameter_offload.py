@@ -128,6 +128,7 @@ class DeepSpeedZeRoOffload(object):
         self.zero_quantized_weights = zero_quantized_weights
         self.zero_quantized_nontrainable_weights = zero_quantized_nontrainable_weights
         self.log_trace_cache_warnings = log_trace_cache_warnings
+        self._hs_forward_start_hook = None
 
         if offload_param_config is not None and offload_param_config.device != OffloadDeviceEnum.none:
             self.offload_device = offload_param_config.device
@@ -205,6 +206,10 @@ class DeepSpeedZeRoOffload(object):
     def get_param_coordinator(self):
         return self.param_coordinator
 
+    def hs_set_forward_start_hook(self, hook):
+        self._hs_forward_start_hook = hook
+        return hook
+
     def empty_partition_cache(self):
         self.partition_all_parameters()
 
@@ -254,11 +259,25 @@ class DeepSpeedZeRoOffload(object):
 
         #reset step if in inference mode
         @instrument_w_nvtx
-        def _start_of_forward_hook(module, *args):
+        def _start_of_forward_hook(module, args, kwargs):
 
             self.get_param_coordinator().reset_step()
+            if self._hs_forward_start_hook is not None:
+                self._hs_forward_start_hook(module, args, kwargs)
 
-        self.fwd_pre_hook = self.module.register_forward_pre_hook(_start_of_forward_hook)
+        try:
+            self.fwd_pre_hook = self.module.register_forward_pre_hook(
+                _start_of_forward_hook,
+                with_kwargs=True,
+            )
+        except TypeError:
+            @instrument_w_nvtx
+            def _legacy_start_of_forward_hook(module, *args):
+                self.get_param_coordinator().reset_step()
+                if self._hs_forward_start_hook is not None:
+                    self._hs_forward_start_hook(module, args, {})
+
+            self.fwd_pre_hook = self.module.register_forward_pre_hook(_legacy_start_of_forward_hook)
 
         #likely one of them should be enough but just to be safe
         self._register_deepspeed_module(self.module)

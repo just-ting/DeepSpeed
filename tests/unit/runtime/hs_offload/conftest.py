@@ -23,6 +23,9 @@ def make_test_config(
     block_size: int = 4,
     codec_name: str = "fp16",
     stage_slots: int = 2,
+    async_store: bool = True,
+    async_compression: bool = False,
+    decode_hidden_prefetch_overlap: bool = True,
 ):
     return HSOffloadConfig(
         enabled=True,
@@ -33,6 +36,9 @@ def make_test_config(
         codec_name=codec_name,
         hidden_dim=hidden_dim,
         stage_slots=stage_slots,
+        async_store=async_store,
+        async_compression=async_compression,
+        decode_hidden_prefetch_overlap=decode_hidden_prefetch_overlap,
         use_triton_decode=True,
         triton_chunk_size=32,
     )
