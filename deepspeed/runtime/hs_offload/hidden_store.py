@@ -2,7 +2,7 @@ import inspect
 import torch
 from copy import deepcopy
 from dataclasses import dataclass
-from typing import Dict, List, Optional
+from typing import Any, Dict, List, Optional
 from deepspeed.utils import logger
 from .codecs import CODEC_REGISTRY
 from .profiler import enabled as hs_profile_enabled
@@ -10,12 +10,15 @@ from .profiler import nvtx_range
 
 @dataclass
 class EncodedChunk:
-    payload: torch.Tensor
+    payload: Optional[torch.Tensor]
     actual_bytes: int
     anchor: Optional[torch.Tensor] = None
     ready_event: Optional[torch.cuda.Event] = None # Check D2H
     batch_idx: int = 0
     global_block_id: int = 0
+    source_layer_idx: Optional[int] = None
+    is_alias: bool = False
+    chunk_kind: str = "encoded"
 
 
 @dataclass
@@ -25,6 +28,7 @@ class LayerPastHiddens:
     active_blocks_gpu: Optional[torch.Tensor]
     active_block_lens: Optional[torch.Tensor]
     past_lens: torch.Tensor
+    logical_chunks_by_layer: Optional[Dict[int, List[List[EncodedChunk]]]] = None
 
     @property
     def batch_size(self) -> int:
@@ -46,6 +50,17 @@ class CPUHiddenStore:
             raise ValueError(
                 "[HSOffload] async_compression requires async_store/async offload to stay enabled."
             )
+        self.layer_alias_enabled = bool(getattr(config, "layer_alias_enabled", False))
+        configured_alias_threshold = getattr(config, "layer_alias_threshold", None)
+        self.layer_alias_threshold = None
+        if self.layer_alias_enabled:
+            if configured_alias_threshold is None:
+                raise ValueError("[HSOffload] layer_alias_enabled requires layer_alias_threshold to be set.")
+            self.layer_alias_threshold = float(configured_alias_threshold)
+            if not -1.0 <= self.layer_alias_threshold <= 1.0:
+                raise ValueError(
+                    f"[HSOffload] layer_alias_threshold must be in [-1, 1], got {self.layer_alias_threshold}."
+                )
 
         # Initialize Codec
         if self.codec_name not in CODEC_REGISTRY:
@@ -61,6 +76,15 @@ class CPUHiddenStore:
                     f"[HSOffload] Ignoring outlier_k={configured_outlier_k} for codec {self.codec_name}; "
                     "the codec constructor does not accept outlier_k."
                 )
+        configured_group_size = getattr(config, "quant_group_size", None)
+        if configured_group_size is not None:
+            if "group_size" in inspect.signature(codec_cls).parameters:
+                codec_kwargs["group_size"] = int(configured_group_size)
+            else:
+                logger.info(
+                    f"[HSOffload] Ignoring quant_group_size={configured_group_size} for codec {self.codec_name}; "
+                    "the codec constructor does not accept group_size."
+                )
         configured_num_layers = getattr(config, "num_layers", None)
         if configured_num_layers is None:
             logger.warning(
@@ -72,13 +96,19 @@ class CPUHiddenStore:
         self.codec = codec_cls(self.hidden_dim, self.block_size, self.num_layers, **codec_kwargs)
         self.outlier_k = codec_kwargs.get("outlier_k", None)
         outlier_msg = f", outlier_k={self.outlier_k}" if self.outlier_k is not None else ""
+        alias_msg = (
+            f", layer_alias_threshold={self.layer_alias_threshold:.6f}"
+            if self.layer_alias_enabled and self.layer_alias_threshold is not None
+            else ""
+        )
         logger.info(
             f"[HSOffload] CPUHiddenStore initialized with codec: {self.codec_name}, "
-            f"num_layers={self.num_layers}{outlier_msg}"
+            f"num_layers={self.num_layers}{outlier_msg}{alias_msg}"
         )
 
         # Store structure: layer_idx -> TList[Tensor of shape [seq_len, hidden_size]]
         self.store = {}
+        self.logical_chunks_by_batch = {}
         # Process FP16 active blocks that do not yet contain 64 tokens
         self.offload_stream = torch.cuda.Stream()
         self.active_blocks_gpu = {}
@@ -99,6 +129,15 @@ class CPUHiddenStore:
         self._async_offload_count = 0
         self._async_compression_count = 0
         self._sync_compression_count = 0
+        self._logical_block_count = 0
+        self._aliased_block_count = 0
+        self._physical_layers_with_storage = set()
+        self._layers_with_alias = set()
+        self._physical_block_count_by_layer: Dict[int, int] = {}
+        self._logical_block_count_by_layer: Dict[int, int] = {}
+        self._aliased_block_count_by_layer: Dict[int, int] = {}
+        self._prefill_prev_layer_hidden: Optional[torch.Tensor] = None
+        self._prefill_prev_layer_idx: Optional[int] = None
 
     @staticmethod
     def _timing_pair():
@@ -144,11 +183,129 @@ class CPUHiddenStore:
         return int(global_block_id) & 0xFFFFFFFF
 
     def _group_encoded_chunks(self, layer_idx: int) -> List[List[EncodedChunk]]:
-        batch_size = int(self.batch_size or 0)
-        encoded_chunks = [[] for _ in range(batch_size)]
-        for chunk in self.store.get(layer_idx, []):
-            encoded_chunks[chunk.batch_idx].append(chunk)
-        return encoded_chunks
+        grouped = self.logical_chunks_by_batch.get(layer_idx)
+        if grouped is None:
+            return []
+        return [list(batch_chunks) for batch_chunks in grouped]
+
+    @staticmethod
+    def _chunk_kind(chunk: EncodedChunk) -> str:
+        kind = getattr(chunk, "chunk_kind", None)
+        if kind:
+            return str(kind)
+        return "alias" if getattr(chunk, "is_alias", False) else "encoded"
+
+    def _append_logical_chunk(self, layer_idx: int, batch_idx: int, chunk: EncodedChunk) -> None:
+        chunk.source_layer_idx = int(layer_idx) if chunk.source_layer_idx is None else int(chunk.source_layer_idx)
+        self.store[layer_idx].append(chunk)
+        self.logical_chunks_by_batch[layer_idx][batch_idx].append(chunk)
+        self._logical_block_count += 1
+        self._logical_block_count_by_layer[layer_idx] = self._logical_block_count_by_layer.get(layer_idx, 0) + 1
+
+        chunk_kind = self._chunk_kind(chunk)
+        if chunk_kind == "alias":
+            self._aliased_block_count += 1
+            self._layers_with_alias.add(int(layer_idx))
+            self._aliased_block_count_by_layer[layer_idx] = self._aliased_block_count_by_layer.get(layer_idx, 0) + 1
+        else:
+            self._physical_layers_with_storage.add(int(layer_idx))
+            self._physical_block_count_by_layer[layer_idx] = self._physical_block_count_by_layer.get(layer_idx, 0) + 1
+
+    def _logical_chunk_for(self, layer_idx: int, batch_idx: int, local_block_id: int) -> Optional[EncodedChunk]:
+        grouped = self.logical_chunks_by_batch.get(layer_idx)
+        if grouped is None or batch_idx >= len(grouped):
+            return None
+        batch_chunks = grouped[batch_idx]
+        if local_block_id < 0 or local_block_id >= len(batch_chunks):
+            return None
+        return batch_chunks[local_block_id]
+
+    def _resolve_logical_chunk(
+        self,
+        layer_idx: int,
+        chunk: EncodedChunk,
+        depth: int = 0,
+        visited: Optional[set[tuple[int, int, int]]] = None,
+    ) -> EncodedChunk:
+        if self._chunk_kind(chunk) != "alias":
+            return chunk
+
+        if chunk.source_layer_idx is None:
+            raise RuntimeError(f"[HSOffload] Alias chunk for layer {layer_idx} is missing source_layer_idx metadata.")
+        if depth > self.num_layers:
+            raise RuntimeError(f"[HSOffload] Alias resolution exceeded num_layers for layer {layer_idx}.")
+
+        batch_idx = int(chunk.batch_idx)
+        local_block_id = self._local_block_id_from_global(chunk.global_block_id)
+        source_layer_idx = int(chunk.source_layer_idx)
+        visit_key = (source_layer_idx, batch_idx, local_block_id)
+        if visited is None:
+            visited = set()
+        if visit_key in visited:
+            raise RuntimeError(f"[HSOffload] Detected alias cycle while resolving layer {layer_idx}: {visit_key}.")
+        visited.add(visit_key)
+
+        source_chunk = self._logical_chunk_for(source_layer_idx, batch_idx, local_block_id)
+        if source_chunk is None:
+            raise RuntimeError(
+                "[HSOffload] Alias source chunk is missing from logical metadata: "
+                f"target_layer={layer_idx}, source_layer={source_layer_idx}, batch={batch_idx}, block={local_block_id}."
+            )
+        return self._resolve_logical_chunk(source_layer_idx, source_chunk, depth + 1, visited)
+
+    @staticmethod
+    def _flatten_block_for_similarity(block: torch.Tensor) -> torch.Tensor:
+        return block.detach().float().reshape(-1)
+
+    def _block_cosine_similarity(self, candidate: torch.Tensor, reference: torch.Tensor) -> float:
+        candidate_flat = self._flatten_block_for_similarity(candidate)
+        reference_flat = self._flatten_block_for_similarity(reference)
+        if candidate_flat.numel() == 0 or reference_flat.numel() == 0:
+            raise ValueError("[HSOffload] Cannot compute alias cosine on empty blocks.")
+        eps = 1e-12
+        return float(
+            torch.nn.functional.cosine_similarity(
+                candidate_flat.unsqueeze(0),
+                reference_flat.unsqueeze(0),
+                dim=1,
+                eps=eps,
+            ).item()
+        )
+
+    def _should_alias_block(
+        self,
+        layer_idx: int,
+        batch_idx: int,
+        local_block_id: int,
+        candidate_block: torch.Tensor,
+        reference_block: Optional[torch.Tensor],
+    ) -> bool:
+        if not self.layer_alias_enabled or self.layer_alias_threshold is None:
+            return False
+        if layer_idx <= 0 or reference_block is None:
+            return False
+        if self._logical_chunk_for(layer_idx - 1, batch_idx, local_block_id) is None:
+            return False
+        cosine = self._block_cosine_similarity(candidate_block, reference_block)
+        return cosine >= self.layer_alias_threshold
+
+    def _make_alias_chunk(
+        self,
+        batch_idx: int,
+        global_block_id: int,
+        source_layer_idx: int,
+    ) -> EncodedChunk:
+        return EncodedChunk(
+            payload=None,
+            actual_bytes=0,
+            anchor=None,
+            ready_event=None,
+            batch_idx=int(batch_idx),
+            global_block_id=int(global_block_id),
+            source_layer_idx=int(source_layer_idx),
+            is_alias=True,
+            chunk_kind="alias",
+        )
 
     def _clone_codec_state_value(self, value):
         if torch.is_tensor(value):
@@ -178,6 +335,7 @@ class CPUHiddenStore:
             return
 
         self.store[layer_idx] = []
+        self.logical_chunks_by_batch[layer_idx] = [[] for _ in range(batch_size)]
         self.encoded_block_counts[layer_idx] = torch.zeros(batch_size, dtype=torch.long)
         self.active_block_lens[layer_idx] = torch.zeros(batch_size, dtype=torch.long)
         self.active_blocks_gpu[layer_idx] = torch.empty(
@@ -365,6 +523,9 @@ class CPUHiddenStore:
         batch_size, seq_len, _ = h_gpu.shape
         self._ensure_batch_size(batch_size)
         self._init_layer_state(layer_idx, h_gpu.device, batch_size)
+        prev_layer_hidden = None
+        if self._prefill_prev_layer_idx is not None and int(self._prefill_prev_layer_idx) == int(layer_idx) - 1:
+            prev_layer_hidden = self._prefill_prev_layer_hidden
 
         num_full_blocks = seq_len // self.block_size
         remainder = seq_len % self.block_size
@@ -377,14 +538,24 @@ class CPUHiddenStore:
 
                 local_block_id = int(self.encoded_block_counts[layer_idx][batch_idx].item())
                 global_block_id = self._make_codec_block_id(batch_idx, local_block_id)
-                encoded_cpu = self._encode_and_store_chunk(
-                    chunk_gpu=chunk_gpu,
-                    layer_idx=layer_idx,
-                    batch_idx=batch_idx,
-                    global_block_id=global_block_id,
-                    async_compression=False,
-                )
-                self.store[layer_idx].append(encoded_cpu)
+                reference_block = None
+                if prev_layer_hidden is not None:
+                    reference_block = prev_layer_hidden[batch_idx, start_idx:end_idx]
+                if self._should_alias_block(layer_idx, batch_idx, local_block_id, chunk_gpu, reference_block):
+                    logical_chunk = self._make_alias_chunk(
+                        batch_idx=batch_idx,
+                        global_block_id=global_block_id,
+                        source_layer_idx=layer_idx - 1,
+                    )
+                else:
+                    logical_chunk = self._encode_and_store_chunk(
+                        chunk_gpu=chunk_gpu,
+                        layer_idx=layer_idx,
+                        batch_idx=batch_idx,
+                        global_block_id=global_block_id,
+                        async_compression=False,
+                    )
+                self._append_logical_chunk(layer_idx, batch_idx, logical_chunk)
                 self.encoded_block_counts[layer_idx][batch_idx] += 1
 
         if remainder > 0:
@@ -398,6 +569,8 @@ class CPUHiddenStore:
         if layer_idx == 0:
             self._seq_lens = torch.full((batch_size,), seq_len, dtype=torch.long)
             self._seq_len = int(self._seq_lens.max().item())
+        self._prefill_prev_layer_hidden = h_gpu.detach().clone()
+        self._prefill_prev_layer_idx = int(layer_idx)
 
     def append_decode_token(self, layer_idx: int, h_cur_token: torch.Tensor):
         """
@@ -422,20 +595,26 @@ class CPUHiddenStore:
 
             # Block is full -> GPU encode + Async D2H
             if int(self.active_block_lens[layer_idx][batch_idx].item()) == self.block_size:
-                if self.async_compression_enabled:
-                    chunk_gpu = self.active_blocks_gpu[layer_idx][batch_idx].clone()
-                else:
-                    chunk_gpu = self.active_blocks_gpu[layer_idx][batch_idx]
                 local_block_id = int(self.encoded_block_counts[layer_idx][batch_idx].item())
                 global_block_id = self._make_codec_block_id(batch_idx, local_block_id)
-                encoded_cpu = self._encode_and_store_chunk(
-                    chunk_gpu=chunk_gpu,
-                    layer_idx=layer_idx,
-                    batch_idx=batch_idx,
-                    global_block_id=global_block_id,
-                    async_compression=self.async_compression_enabled,
-                )
-                self.store[layer_idx].append(encoded_cpu)
+                chunk_gpu = self.active_blocks_gpu[layer_idx][batch_idx]
+                reference_block = self.active_blocks_gpu[layer_idx - 1][batch_idx] if layer_idx > 0 else None
+                if self._should_alias_block(layer_idx, batch_idx, local_block_id, chunk_gpu, reference_block):
+                    logical_chunk = self._make_alias_chunk(
+                        batch_idx=batch_idx,
+                        global_block_id=global_block_id,
+                        source_layer_idx=layer_idx - 1,
+                    )
+                else:
+                    encode_chunk = chunk_gpu.clone() if self.async_compression_enabled else chunk_gpu
+                    logical_chunk = self._encode_and_store_chunk(
+                        chunk_gpu=encode_chunk,
+                        layer_idx=layer_idx,
+                        batch_idx=batch_idx,
+                        global_block_id=global_block_id,
+                        async_compression=self.async_compression_enabled,
+                    )
+                self._append_logical_chunk(layer_idx, batch_idx, logical_chunk)
                 self.encoded_block_counts[layer_idx][batch_idx] += 1
 
                 self.active_block_lens[layer_idx][batch_idx] = 0
@@ -484,6 +663,7 @@ class CPUHiddenStore:
             active_blocks_gpu=active_block_gpu,
             active_block_lens=active_len,
             past_lens=past_lens.clone(),
+            logical_chunks_by_layer=self.logical_chunks_by_batch,
         )
 
     def reorder_state(self, beam_idx: torch.LongTensor):
@@ -506,24 +686,32 @@ class CPUHiddenStore:
         for layer_idx in list(self.store.keys()):
             grouped_chunks = self._group_encoded_chunks(layer_idx)
             reordered_chunks = []
+            reordered_grouped_chunks = [[] for _ in range(new_batch_size)]
             for new_batch_idx, old_batch_idx_tensor in enumerate(beam_idx_cpu):
                 old_batch_idx = int(old_batch_idx_tensor.item())
                 for chunk in grouped_chunks[old_batch_idx]:
                     local_block_id = self._local_block_id_from_global(chunk.global_block_id)
                     new_global_block_id = self._make_codec_block_id(new_batch_idx, local_block_id)
-                    block_id_map[int(new_global_block_id)] = int(chunk.global_block_id)
+                    if self._chunk_kind(chunk) == "encoded":
+                        block_id_map[int(new_global_block_id)] = int(chunk.global_block_id)
+                    reordered_chunk = EncodedChunk(
+                        payload=chunk.payload,
+                        actual_bytes=chunk.actual_bytes,
+                        anchor=chunk.anchor,
+                        ready_event=chunk.ready_event,
+                        batch_idx=int(new_batch_idx),
+                        global_block_id=int(new_global_block_id),
+                        source_layer_idx=int(chunk.source_layer_idx) if chunk.source_layer_idx is not None else int(layer_idx),
+                        is_alias=bool(chunk.is_alias),
+                        chunk_kind=self._chunk_kind(chunk),
+                    )
+                    reordered_grouped_chunks[new_batch_idx].append(reordered_chunk)
                     reordered_chunks.append(
-                        EncodedChunk(
-                            payload=chunk.payload,
-                            actual_bytes=chunk.actual_bytes,
-                            anchor=chunk.anchor,
-                            ready_event=chunk.ready_event,
-                            batch_idx=int(new_batch_idx),
-                            global_block_id=int(new_global_block_id),
-                        )
+                        reordered_chunk
                     )
 
             self.store[layer_idx] = reordered_chunks
+            self.logical_chunks_by_batch[layer_idx] = reordered_grouped_chunks
 
             active_block_gpu = self.active_blocks_gpu.get(layer_idx)
             if active_block_gpu is not None:
@@ -559,12 +747,15 @@ class CPUHiddenStore:
     def reset(self):
         self.offload_stream.synchronize()
         self.store.clear()
+        self.logical_chunks_by_batch.clear()
         self.active_blocks_gpu.clear()
         self.active_block_lens.clear()
         self.encoded_block_counts.clear()
         self.batch_size = None
         self._seq_len = 0
         self._seq_lens = None
+        self._prefill_prev_layer_hidden = None
+        self._prefill_prev_layer_idx = None
 
         if hasattr(self.codec, "reset"):
             self.codec.reset()
@@ -605,18 +796,94 @@ class CPUHiddenStore:
         return total_ms / 1000.0
 
     def compression_summary(self) -> Dict[str, float]:
-        input_bytes = float(self._encoded_input_bytes)
-        output_bytes = float(self._encoded_output_bytes)
-        compressed_size_ratio = output_bytes / input_bytes if input_bytes > 0 else 0.0
+        codec_input_bytes = float(self._encoded_input_bytes)
+        codec_output_bytes = float(self._encoded_output_bytes)
+        stored_output_bytes = float(self.cpu_encoded_bytes())
+        codec_compressed_size_ratio = codec_output_bytes / codec_input_bytes if codec_input_bytes > 0 else 0.0
+        logical_block_count = float(self._logical_block_count)
+        aliased_block_count = float(self._aliased_block_count)
+        hidden_input_bytes = float(
+            self._logical_block_count
+            * self.block_size
+            * self.hidden_dim
+            * torch.tensor([], dtype=self.config.store_dtype).element_size()
+        )
+        if getattr(self.config, "num_attention_heads", None) and getattr(self.config, "num_key_value_heads", None):
+            num_attention_heads = int(self.config.num_attention_heads)
+            num_key_value_heads = int(self.config.num_key_value_heads)
+            if self.hidden_dim % num_attention_heads != 0:
+                raise RuntimeError(
+                    "[HSOffload] hidden_dim must be divisible by num_attention_heads to estimate KV cache bytes: "
+                    f"{self.hidden_dim} % {num_attention_heads} != 0."
+                )
+            head_dim = self.hidden_dim // num_attention_heads
+            kv_bytes_per_token_per_layer = (
+                2 * num_key_value_heads * head_dim * torch.tensor([], dtype=self.config.store_dtype).element_size()
+            )
+        else:
+            kv_bytes_per_token_per_layer = 2 * self.hidden_dim * torch.tensor([], dtype=self.config.store_dtype).element_size()
+        kv_input_bytes = float(self._logical_block_count * self.block_size * kv_bytes_per_token_per_layer)
+        hidden_storage_size_ratio = stored_output_bytes / hidden_input_bytes if hidden_input_bytes > 0 else 0.0
+        kv_storage_size_ratio = stored_output_bytes / kv_input_bytes if kv_input_bytes > 0 else 0.0
         return {
-            "compressed_input_bytes": float(self._encoded_input_bytes),
-            "compressed_output_bytes": float(self._encoded_output_bytes),
+            "compressed_input_bytes": codec_input_bytes,
+            "compressed_output_bytes": codec_output_bytes,
             "compressed_block_count": float(self._encoded_block_count),
-            # Conventional compression ratio: original bytes / compressed bytes.
-            "compression_ratio": input_bytes / output_bytes if output_bytes > 0 else 0.0,
-            # Size ratio is also recorded to avoid ambiguity around "compression rate".
-            "compressed_size_ratio": compressed_size_ratio,
-            "compression_savings": 1.0 - compressed_size_ratio if input_bytes > 0 else 0.0,
+            "logical_block_count": logical_block_count,
+            "hidden_input_bytes": hidden_input_bytes,
+            "kv_input_bytes": kv_input_bytes,
+            "codec_input_bytes": codec_input_bytes,
+            "codec_output_bytes": codec_output_bytes,
+            "stored_output_bytes": stored_output_bytes,
+            "aliased_block_count": aliased_block_count,
+            "aliased_block_ratio": aliased_block_count / logical_block_count if logical_block_count > 0 else 0.0,
+            "physical_stored_layer_count": float(len(self._physical_layers_with_storage)),
+            "aliased_layer_count": float(len(self._layers_with_alias)),
+            "aliased_only_layer_count": float(len(self._layers_with_alias - self._physical_layers_with_storage)),
+            "layer_alias_enabled": float(self.layer_alias_enabled),
+            "layer_alias_threshold": float(self.layer_alias_threshold) if self.layer_alias_threshold is not None else 0.0,
+            # User-facing compression metrics compare HS storage directly against an exact KV cache.
+            "compression_ratio": kv_input_bytes / stored_output_bytes if stored_output_bytes > 0 else 0.0,
+            "compressed_size_ratio": kv_storage_size_ratio,
+            "compression_savings": 1.0 - kv_storage_size_ratio if kv_input_bytes > 0 else 0.0,
+            "hidden_storage_ratio": hidden_input_bytes / stored_output_bytes if stored_output_bytes > 0 else 0.0,
+            "hidden_storage_size_ratio": hidden_storage_size_ratio,
+            "hidden_storage_savings": 1.0 - hidden_storage_size_ratio if hidden_input_bytes > 0 else 0.0,
+            "codec_compression_ratio": codec_input_bytes / codec_output_bytes if codec_output_bytes > 0 else 0.0,
+            "codec_compressed_size_ratio": codec_compressed_size_ratio,
+            "codec_compression_savings": 1.0 - codec_compressed_size_ratio if codec_input_bytes > 0 else 0.0,
+        }
+
+    def layer_alias_summary(self) -> Dict[str, Any]:
+        if not self.layer_alias_enabled:
+            return {
+                "enabled": False,
+                "mode": "completed_blocks_only",
+            }
+
+        all_layer_ids = sorted(set(self.store.keys()) | self._physical_layers_with_storage | self._layers_with_alias)
+        per_layer = []
+        for layer_idx in all_layer_ids:
+            logical_blocks = int(self._logical_block_count_by_layer.get(layer_idx, 0))
+            physical_blocks = int(self._physical_block_count_by_layer.get(layer_idx, 0))
+            aliased_blocks = int(self._aliased_block_count_by_layer.get(layer_idx, 0))
+            per_layer.append(
+                {
+                    "layer_idx": int(layer_idx),
+                    "logical_block_count": logical_blocks,
+                    "physical_block_count": physical_blocks,
+                    "aliased_block_count": aliased_blocks,
+                    "aliased_block_ratio": float(aliased_blocks / logical_blocks) if logical_blocks > 0 else 0.0,
+                }
+            )
+
+        return {
+            "enabled": True,
+            "threshold": float(self.layer_alias_threshold),
+            "mode": "completed_blocks_only",
+            "physical_stored_layers": sorted(int(x) for x in self._physical_layers_with_storage),
+            "aliased_layers": sorted(int(x) for x in self._layers_with_alias),
+            "per_layer": per_layer,
         }
 
     def compression_profile(self) -> Dict[str, float]:
@@ -645,3 +912,10 @@ class CPUHiddenStore:
         self._async_offload_count = 0
         self._async_compression_count = 0
         self._sync_compression_count = 0
+        self._logical_block_count = 0
+        self._aliased_block_count = 0
+        self._physical_layers_with_storage.clear()
+        self._layers_with_alias.clear()
+        self._physical_block_count_by_layer.clear()
+        self._logical_block_count_by_layer.clear()
+        self._aliased_block_count_by_layer.clear()

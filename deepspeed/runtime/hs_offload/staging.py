@@ -1,6 +1,6 @@
 import torch
 from dataclasses import dataclass
-from typing import List
+from typing import Dict, List, Optional, Set, Tuple
 from deepspeed.accelerator import get_accelerator
 from .hidden_store import LayerPastHiddens
 from .profiler import enabled as hs_profile_enabled
@@ -94,6 +94,100 @@ class GPUStageManager:
         self.slot_batch_size = batch_size
         self.current_slot_idx = 0
 
+    @staticmethod
+    def _chunk_kind(chunk) -> str:
+        kind = getattr(chunk, "chunk_kind", None)
+        if kind:
+            return str(kind)
+        return "alias" if getattr(chunk, "is_alias", False) else "encoded"
+
+    @staticmethod
+    def _local_block_id_from_global(global_block_id: int) -> int:
+        return int(global_block_id) & 0xFFFFFFFF
+
+    @staticmethod
+    def _logical_chunk_for(
+        logical_chunks_by_layer: Optional[Dict[int, List[List]]],
+        layer_idx: int,
+        batch_idx: int,
+        local_block_id: int,
+    ):
+        if logical_chunks_by_layer is None:
+            return None
+        grouped = logical_chunks_by_layer.get(int(layer_idx))
+        if grouped is None or int(batch_idx) >= len(grouped):
+            return None
+        batch_chunks = grouped[int(batch_idx)]
+        if int(local_block_id) < 0 or int(local_block_id) >= len(batch_chunks):
+            return None
+        return batch_chunks[int(local_block_id)]
+
+    def _restore_encoded_chunk(self, chunk, fallback_layer_idx: int, codec) -> torch.Tensor:
+        chunk_id = getattr(chunk, "global_block_id", "na")
+        if hasattr(chunk, "ready_event") and chunk.ready_event is not None:
+            self.restore_stream.wait_event(chunk.ready_event)
+
+        h2d_events = self._timing_pair()
+        self._record_start(h2d_events, self.restore_stream)
+        with nvtx_range(f"HS_RESTORE_H2D_L{int(fallback_layer_idx)}_C{chunk_id}"):
+            payload_gpu = chunk.payload.to(self.device, non_blocking=True)
+            anchor_gpu = chunk.anchor.to(self.device, non_blocking=True) if chunk.anchor is not None else None
+        self._record_end(h2d_events, self.restore_stream, self._h2d_event_pairs)
+
+        start_event = torch.cuda.Event(enable_timing=True)
+        end_event = torch.cuda.Event(enable_timing=True)
+        start_event.record(self.restore_stream)
+        decode_layer_idx = int(getattr(chunk, "source_layer_idx", fallback_layer_idx))
+        with nvtx_range(f"HS_RESTORE_DECODE_L{int(fallback_layer_idx)}_C{chunk_id}"):
+            decoded = codec.decode(payload_gpu, anchor_gpu, decode_layer_idx, chunk.global_block_id)
+        end_event.record(self.restore_stream)
+        self._decode_event_pairs.append((start_event, end_event))
+        self._decoded_block_count += 1
+        return decoded
+
+    def _restore_logical_chunk(
+        self,
+        chunk,
+        layer_idx: int,
+        batch_idx: int,
+        local_block_id: int,
+        logical_chunks_by_layer: Optional[Dict[int, List[List]]],
+        codec,
+        visiting: Optional[Set[Tuple[int, int, int]]] = None,
+    ) -> torch.Tensor:
+        visit_key = (int(layer_idx), int(batch_idx), int(local_block_id))
+        if visiting is None:
+            visiting = set()
+        if visit_key in visiting:
+            raise RuntimeError(f"[HSOffload] Detected restore cycle while resolving hidden chunk {visit_key}.")
+        visiting.add(visit_key)
+        try:
+            chunk_kind = self._chunk_kind(chunk)
+            if chunk_kind == "encoded":
+                return self._restore_encoded_chunk(chunk, fallback_layer_idx=layer_idx, codec=codec)
+            if chunk_kind == "alias":
+                source_layer_idx = getattr(chunk, "source_layer_idx", None)
+                if source_layer_idx is None:
+                    raise RuntimeError(f"[HSOffload] Alias chunk for layer {layer_idx} is missing source_layer_idx metadata.")
+                source_chunk = self._logical_chunk_for(logical_chunks_by_layer, int(source_layer_idx), batch_idx, local_block_id)
+                if source_chunk is None:
+                    raise RuntimeError(
+                        "[HSOffload] Alias source chunk is missing from logical metadata: "
+                        f"target_layer={layer_idx}, source_layer={source_layer_idx}, batch={batch_idx}, block={local_block_id}."
+                    )
+                return self._restore_logical_chunk(
+                    chunk=source_chunk,
+                    layer_idx=int(source_layer_idx),
+                    batch_idx=batch_idx,
+                    local_block_id=local_block_id,
+                    logical_chunks_by_layer=logical_chunks_by_layer,
+                    codec=codec,
+                    visiting=visiting,
+                )
+            raise RuntimeError(f"[HSOffload] Unsupported hidden chunk kind during restore: {chunk_kind!r}.")
+        finally:
+            visiting.remove(visit_key)
+
     def async_restore_and_decode(self, past_hiddens: LayerPastHiddens, codec):
         batch_size = past_hiddens.batch_size
         if past_hiddens.past_lens.numel() != batch_size:
@@ -128,33 +222,22 @@ class GPUStageManager:
                 self._record_start(zero_events, self.restore_stream)
                 out_buffer[:, :max_past_len].zero_()
                 self._record_end(zero_events, self.restore_stream, self._zero_event_pairs)
+            logical_chunks_by_layer = past_hiddens.logical_chunks_by_layer
             for batch_idx, batch_chunks in enumerate(past_hiddens.encoded_chunks_by_batch):
                 offset = 0
 
                 # Process the complete block
                 for chunk in batch_chunks:
                     chunk_id = getattr(chunk, "global_block_id", "na")
-                    # Assure the chunk in CPU
-                    if hasattr(chunk, "ready_event") and chunk.ready_event is not None:
-                        self.restore_stream.wait_event(chunk.ready_event)
-
-                    # Async H2D (1D byte array)
-                    h2d_events = self._timing_pair()
-                    self._record_start(h2d_events, self.restore_stream)
-                    with nvtx_range(f"HS_RESTORE_H2D_L{layer_idx}_B{int(batch_idx)}_C{chunk_id}"):
-                        payload_gpu = chunk.payload.to(self.device, non_blocking=True)
-                        anchor_gpu = chunk.anchor.to(self.device, non_blocking=True) if chunk.anchor is not None else None
-                    self._record_end(h2d_events, self.restore_stream, self._h2d_event_pairs)
-
-                    # Decode in GPU ([block_size, hidden_dim])
-                    start_event = torch.cuda.Event(enable_timing=True)
-                    end_event = torch.cuda.Event(enable_timing=True)
-                    start_event.record(self.restore_stream)
-                    with nvtx_range(f"HS_RESTORE_DECODE_L{layer_idx}_B{int(batch_idx)}_C{chunk_id}"):
-                        decoded = codec.decode(payload_gpu, anchor_gpu, past_hiddens.layer_idx, chunk.global_block_id)
-                    end_event.record(self.restore_stream)
-                    self._decode_event_pairs.append((start_event, end_event))
-                    self._decoded_block_count += 1
+                    local_block_id = self._local_block_id_from_global(int(chunk.global_block_id))
+                    decoded = self._restore_logical_chunk(
+                        chunk=chunk,
+                        layer_idx=layer_idx,
+                        batch_idx=batch_idx,
+                        local_block_id=local_block_id,
+                        logical_chunks_by_layer=logical_chunks_by_layer,
+                        codec=codec,
+                    )
                     chunk_len = decoded.size(0)
 
                     # Write to slot

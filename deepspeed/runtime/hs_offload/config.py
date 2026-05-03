@@ -14,6 +14,10 @@ class HSOffloadConfig:
     outlier_k: Optional[int] = None
     hidden_dim: int = None
     num_layers: Optional[int] = None
+    num_attention_heads: Optional[int] = None
+    num_key_value_heads: Optional[int] = None
+    layer_alias_enabled: bool = False
+    layer_alias_threshold: Optional[float] = None
 
     async_store: bool = True
     async_compression: bool = False

@@ -4520,6 +4520,15 @@ class DeepSpeedEngine(Module):
         if config.num_layers is None:
             if hasattr(self.module, "config") and hasattr(self.module.config, "num_hidden_layers"):
                 config.num_layers = self.module.config.num_hidden_layers
+        if config.num_attention_heads is None:
+            if hasattr(self.module, "config") and hasattr(self.module.config, "num_attention_heads"):
+                config.num_attention_heads = self.module.config.num_attention_heads
+        if config.num_key_value_heads is None:
+            if hasattr(self.module, "config"):
+                if hasattr(self.module.config, "num_key_value_heads"):
+                    config.num_key_value_heads = self.module.config.num_key_value_heads
+                elif hasattr(self.module.config, "num_attention_heads"):
+                    config.num_key_value_heads = self.module.config.num_attention_heads
 
         self.hs_config = config
         self.hs_runtime = HSOffloadRuntime(self.hs_config)

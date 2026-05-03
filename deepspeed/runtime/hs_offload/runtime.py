@@ -1031,6 +1031,9 @@ class HSOffloadRuntime:
     def compression_summary(self):
         return self.store.compression_summary()
 
+    def layer_alias_summary(self):
+        return self.store.layer_alias_summary()
+
     def reorder_state(self, beam_idx: torch.LongTensor):
         self.store.reorder_state(beam_idx)
 

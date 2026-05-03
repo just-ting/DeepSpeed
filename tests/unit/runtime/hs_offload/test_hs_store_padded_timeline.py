@@ -14,7 +14,6 @@ from __future__ import annotations
 
 import pytest
 import torch
-
 from deepspeed.runtime.hs_offload.config import HSOffloadConfig
 from deepspeed.runtime.hs_offload.hidden_store import CPUHiddenStore
 from deepspeed.runtime.hs_offload.staging import GPUStageManager
@@ -140,3 +139,46 @@ def test_hidden_store_async_compression_preserves_flushed_blocks_after_active_bl
 
     expected = torch.cat([token0, token1], dim=1)
     assert torch.allclose(restored.restored_hidden[:, :2], expected, atol=0.0, rtol=0.0)
+
+
+def test_hidden_store_layer_alias_reuses_previous_layer_block_storage():
+    hs_test_config = _make_store_test_config(async_store=False, async_compression=False)
+    hs_test_config.block_size = 2
+    hs_test_config.hidden_dim = 8
+    hs_test_config.layer_alias_enabled = True
+    hs_test_config.layer_alias_threshold = 0.999
+
+    store = CPUHiddenStore(hs_test_config)
+    staging = GPUStageManager(hs_test_config)
+
+    prefill_hidden = torch.randn(1, 4, hs_test_config.hidden_dim, device="cuda", dtype=torch.float16)
+    aliased_hidden = prefill_hidden.clone()
+
+    store.append_prefill(0, prefill_hidden)
+    store.append_prefill(1, aliased_hidden)
+
+    assert len(store.store[0]) == 2
+    assert len(store.store[1]) == 2
+    assert all(not chunk.is_alias for chunk in store.store[0])
+    assert all(chunk.is_alias for chunk in store.store[1])
+
+    expected_bytes = sum(chunk.actual_bytes for chunk in store.store[0])
+    assert store.cpu_encoded_bytes() == expected_bytes
+
+    compression_summary = store.compression_summary()
+    assert compression_summary["compressed_block_count"] == 2.0
+    assert compression_summary["logical_block_count"] == 4.0
+    assert compression_summary["aliased_block_count"] == 2.0
+    assert compression_summary["physical_stored_layer_count"] == 1.0
+    assert compression_summary["aliased_only_layer_count"] == 1.0
+
+    past_hiddens = store.get_past_hiddens(1)
+    restored = staging.async_restore_and_decode(past_hiddens, store.codec)
+    staging.sync_compute_stream(restored.slot_idx)
+
+    assert torch.allclose(restored.restored_hidden[:, :4], prefill_hidden, atol=0.0, rtol=0.0)
+
+    alias_summary = store.layer_alias_summary()
+    assert alias_summary["enabled"] is True
+    assert alias_summary["physical_stored_layers"] == [0]
+    assert alias_summary["aliased_layers"] == [1]

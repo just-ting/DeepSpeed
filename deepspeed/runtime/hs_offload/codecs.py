@@ -584,10 +584,10 @@ class DSInt4Codec(Codec):
     def __init__(self, hidden_dim: int, chunk_tokens: int, num_layers: int):
         super().__init__(hidden_dim, chunk_tokens, num_layers)
         self.quant_config = {
-            'num_bits': 4,              
-            'group_size': 128,         
-            'group_dim': 1,              
-            'symmetric': False           
+            'num_bits': 4,
+            'group_size': 128,
+            'group_dim': 1,
+            'symmetric': False
         }
         self.quantizer = Quantizer(self.quant_config)
         self.dequantizer = DeQuantizer(self.quant_config, dtype=torch.float16)
@@ -604,7 +604,7 @@ class DSInt4Codec(Codec):
 
     def decode(self, compressed: torch.Tensor, anchor: Optional[torch.Tensor], layer_idx: int, global_block_id: int) -> torch.Tensor:
         num_groups = self.hidden_dim // self.quant_config['group_size']
-        scale_bytes_len = self.chunk_tokens * num_groups * 2 
+        scale_bytes_len = self.chunk_tokens * num_groups * 2
         min_bytes_len = self.chunk_tokens * num_groups * 2
 
         p_scale = scale_bytes_len
@@ -612,7 +612,7 @@ class DSInt4Codec(Codec):
 
         scale = compressed[:p_scale].contiguous().view(torch.float16).reshape(self.chunk_tokens, num_groups)
         quant_min = compressed[p_scale:p_min].contiguous().view(torch.float16).reshape(self.chunk_tokens, num_groups)
-        
+
         quantized_dim = self.hidden_dim // 2
         quantized = compressed[p_min:].contiguous().reshape(self.chunk_tokens, quantized_dim)
 
@@ -1773,6 +1773,87 @@ class DSSymInt4Codec(Codec):
 
         return get_quantizer_module().dequantize_symmetric_int4_to_half_experimental(
             packed, scale, self.chunk_tokens, self.hidden_dim)
+    
+"""
+HS Grouped Asymmetric INT2 With Outliers
+"""
+class GroupedAsymINT2OutlierCodec(Codec):
+    def __init__(self, hidden_dim: int, chunk_tokens: int, num_layers: int, outlier_k: int = 64, group_size: int = 64):
+        super().__init__(hidden_dim, chunk_tokens, num_layers)
+        assert hidden_dim % 4 == 0, "hidden_dim must be divisible by 4 for INT2 packing"
+        assert hidden_dim % group_size == 0, "hidden_dim must be divisible by group_size"
+        self.outlier_k = outlier_k
+        self.group_size = group_size
+        self.num_groups = hidden_dim // group_size
+
+    def encode(self, chunk_to_compress: torch.Tensor, layer_idx: int, global_block_id: int) -> EncodedChunk:
+        body, outlier_indices, outlier_vals = _extract_token_outliers(chunk_to_compress, self.outlier_k)
+
+        # body shape: [chunk_tokens, num_groups, group_size]
+        body_grouped = body.view(self.chunk_tokens, self.num_groups, self.group_size)
+
+        min_val = body_grouped.amin(dim=-1, keepdim=True).to(torch.float16)
+        max_val = body_grouped.amax(dim=-1, keepdim=True).to(torch.float16)
+        # INT2 range is 0~3, so divide by 3.0
+        scale = ((max_val - min_val) / 3.0).clamp(min=1e-5).to(torch.float16)
+
+        quantized_grouped = torch.round((body_grouped - min_val) / scale).clamp(0, 3).to(torch.uint8)
+
+        quantized_flat = quantized_grouped.view(self.chunk_tokens, self.hidden_dim)
+        packed = _pack_uint2_sequential(quantized_flat)
+
+        scale_bytes = scale.contiguous().view(torch.uint8).reshape(-1)
+        min_bytes = min_val.contiguous().view(torch.uint8).reshape(-1)
+        idx_bytes = outlier_indices.contiguous().view(torch.uint8).reshape(-1)
+        val_bytes = outlier_vals.contiguous().view(torch.uint8).reshape(-1)
+        packed_bytes = packed.contiguous().view(torch.uint8).reshape(-1)
+
+        # Payload structure: [Scale][Min][Outlier_Idx][Outlier_Val][Packed_INT2]
+        payload = torch.cat([scale_bytes, min_bytes, idx_bytes, val_bytes, packed_bytes], dim=0)
+        return EncodedChunk(payload=payload, actual_bytes=payload.numel())
+
+    def decode(self, compressed: torch.Tensor, anchor: Optional[torch.Tensor], layer_idx: int, global_block_id: int) -> torch.Tensor:
+        # Calculate byte lengths for each section
+        scale_bytes_len = self.chunk_tokens * self.num_groups * 2   # FP16
+        min_bytes_len = self.chunk_tokens * self.num_groups * 2     # FP16
+        idx_bytes_len = self.chunk_tokens * self.outlier_k * 2      # INT16
+        val_bytes_len = self.chunk_tokens * self.outlier_k * 2      # FP16
+        packed_bytes_len = self.chunk_tokens * (self.hidden_dim // 4)
+
+        p_scale = scale_bytes_len
+        p_min = p_scale + min_bytes_len
+        p_idx = p_min + idx_bytes_len
+        p_val = p_idx + val_bytes_len
+
+        # 1. Parse Payload
+        # [chunk_tokens, num_groups, 1]
+        scale = compressed[:p_scale].contiguous().view(torch.float16).reshape(self.chunk_tokens, self.num_groups, 1)
+        min_val = compressed[p_scale:p_min].contiguous().view(torch.float16).reshape(self.chunk_tokens, self.num_groups, 1)
+        outlier_indices = compressed[p_min:p_idx].contiguous().view(torch.int16).reshape(self.chunk_tokens, self.outlier_k)
+        outlier_vals = compressed[p_idx:p_val].contiguous().view(torch.float16).reshape(self.chunk_tokens, self.outlier_k)
+        packed = compressed[p_val : p_val + packed_bytes_len].contiguous().view(torch.uint8).reshape(self.chunk_tokens, self.hidden_dim // 4)
+
+        # 2. Bit-Unpacking
+        q0 = (packed >> 6) & 0x03
+        q1 = (packed >> 4) & 0x03
+        q2 = (packed >> 2) & 0x03
+        q3 = packed & 0x03
+
+        quantized_flat = torch.empty((self.chunk_tokens, self.hidden_dim), dtype=torch.float16, device=packed.device)
+        quantized_flat[:, 0::4] = q0.to(torch.float16)
+        quantized_flat[:, 1::4] = q1.to(torch.float16)
+        quantized_flat[:, 2::4] = q2.to(torch.float16)
+        quantized_flat[:, 3::4] = q3.to(torch.float16)
+
+        # 3. Dequantize
+        quantized_grouped = quantized_flat.view(self.chunk_tokens, self.num_groups, self.group_size)
+        dequantized_grouped = quantized_grouped * scale + min_val
+        dequantized = dequantized_grouped.view(self.chunk_tokens, self.hidden_dim)
+
+        # 4. Outliers
+        dequantized.scatter_(1, outlier_indices.to(torch.int64), outlier_vals)
+
+        return dequantized
 
 CODEC_REGISTRY = {
     "fp16": FP16Codec,
@@ -1803,5 +1884,6 @@ CODEC_REGISTRY = {
     "ds_sym_int8": DSSymInt8Codec,
     "ds_sym_int4": DSSymInt4Codec,
     "sym_int2_outlier_last4_int8": SymINT2OutlierLast4Int8Codec,
-    "asym_int2_outlier_last4_fp16": AsymINT2OutlierLast4FP16Codec
+    "asym_int2_outlier_last4_fp16": AsymINT2OutlierLast4FP16Codec,
+    "grouped_asym_int2_outlier": GroupedAsymINT2OutlierCodec,
 }
