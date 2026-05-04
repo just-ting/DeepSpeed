@@ -1,3 +1,4 @@
+import os
 import math
 import torch
 from dataclasses import dataclass
@@ -21,10 +22,11 @@ class HSAttentionRecomputeState:
 
 @dataclass
 class HSDecodeContext:
-    h_gpu_past: torch.Tensor
+    h_gpu_past: Optional[torch.Tensor]
     past_lens: torch.Tensor
     restored_past_len: int
     selected_backend: str
+    compressed_past: Optional[Any] = None
 
 
 @dataclass
@@ -104,6 +106,9 @@ class HSOffloadRuntime:
         self._triton_decode_disabled_logged = False
         self._short_decode_logged = False
         self._batched_decode_rebuild_logged = False
+        self._compressed_staging_logged = False
+        self._m3_score_shadow_done = False
+        self._m3_score_shadow_error_logged = False
         self._decode_observer = None
         self._gpu_stats_observer = None
         self._last_completed_decode_past_len = 0
@@ -167,6 +172,8 @@ class HSOffloadRuntime:
             "batched_fused_decode_calls": 0,
             "rebuild_decode_calls": 0,
             "short_exact_decode_calls": 0,
+            "m3b_compressed_score_attn_calls": 0,
+            "m3c_compressed_score_v_rebuild_calls": 0,
         }
 
     def decode_backend_stats(self):
@@ -573,7 +580,12 @@ class HSOffloadRuntime:
         past_len = int(past_lens.max().item())
         kv_seq_len = self._decode_kv_seq_len(key_states.size(0), key_states.shape[2], attention_mask, past_lens)
         rope_seq_len = int(self.position_ids_history.max().item()) + 1
-        cos, sin, _, _ = self._get_cached_rope(attn_module, rope_seq_len, value_states.device, value_states.dtype)
+        cos, sin, cos_2d, sin_2d = self._get_cached_rope(
+            attn_module,
+            rope_seq_len,
+            value_states.device,
+            value_states.dtype,
+        )
 
         layer_idx = int(attn_module.layer_idx)
         with nvtx_range(f"HS_KV_ONLY_PROJ_L{layer_idx}"):
@@ -632,9 +644,10 @@ class HSOffloadRuntime:
         rope_apply_fn,
         project_past_kv_fn=None,
         compute_dtype=None,
+        compressed_past=None,
     ):
         del attn_module, query_states, key_states, value_states, position_ids
-        del attention_mask, past_lens, h_gpu_past, rope_apply_fn
+        del attention_mask, past_lens, h_gpu_past, rope_apply_fn, compressed_past
         if not self._triton_decode_disabled_logged:
             logger.warning(
                 "[HSOffload] Disabling Triton fused decode backend on the HS decode path because the current "
@@ -645,6 +658,449 @@ class HSOffloadRuntime:
         self.triton_decode_enabled = False
         return None
 
+    def _maybe_prepare_decode_attention_m3c_v_rebuild(
+        self,
+        attn_module,
+        compressed_past,
+        query_states,
+        key_states,
+        value_states,
+        h_gpu_past,
+        attention_mask,
+        kv_seq_len,
+        past_len,
+        cos,
+        sin,
+        cos_2d,
+        sin_2d,
+        rope_apply_fn,
+        project_past_kv_fn=None,
+        compute_dtype=None,
+        output_attentions=False,
+    ):
+        if os.environ.get("HS_M3C_COMPRESSED_SCORE_V_REBUILD", "0") != "1":
+            return None
+
+        if output_attentions:
+            return None
+
+        if compressed_past is None:
+            return None
+
+        if str(getattr(compressed_past, "codec_name", "")) != "grouped_asym_int2_outlier":
+            return None
+
+        if query_states.dim() != 4 or key_states.dim() != 4 or value_states.dim() != 4:
+            return None
+
+        if int(query_states.size(0)) != 1 or int(query_states.size(2)) != 1:
+            return None
+
+        layer_idx = int(attn_module.layer_idx)
+        max_layer = int(os.environ.get("HS_M3C_COMPRESSED_SCORE_V_REBUILD_MAX_LAYER", "0"))
+        if layer_idx > max_layer:
+            return None
+
+        try:
+            score_ret = self._m3_run_compressed_score_kernel_fp16_wk(
+                attn_module=attn_module,
+                compressed_past=compressed_past,
+                query_states=query_states,
+                cos_2d=cos_2d,
+                sin_2d=sin_2d,
+            )
+
+            if score_ret is None:
+                return None
+
+            scores_encoded, encoded_len = score_ret
+            encoded_len = int(encoded_len)
+
+            if encoded_len > past_len:
+                raise RuntimeError(
+                    f"[M3C] encoded_len exceeds past_len: {encoded_len} > {past_len}."
+                )
+
+            target_dtype = compute_dtype or value_states.dtype
+
+            v_past, k_tail = self._m3_project_v_past_and_k_tail(
+                attn_module=attn_module,
+                h_gpu_past=h_gpu_past,
+                past_len=past_len,
+                encoded_len=encoded_len,
+                target_dtype=target_dtype,
+            )
+
+            tail_len = past_len - encoded_len
+
+            if tail_len > 0:
+                tail_position_ids = self.position_ids_history[:, encoded_len:past_len].to(
+                    query_states.device
+                )
+                _, k_tail = rope_apply_fn(k_tail, k_tail, cos, sin, tail_position_ids)
+
+                k_tail_rep = self._repeat_kv_like_llama(
+                    k_tail,
+                    attn_module.num_key_value_groups,
+                )
+
+                scores_tail = torch.matmul(
+                    query_states,
+                    k_tail_rep.transpose(2, 3),
+                )[0, :, 0, :].float() / math.sqrt(attn_module.head_dim)
+
+                scores_past = torch.cat(
+                    [scores_encoded.float(), scores_tail.float()],
+                    dim=-1,
+                )
+            else:
+                scores_past = scores_encoded.float()
+
+            current_k = self._repeat_kv_like_llama(
+                key_states,
+                attn_module.num_key_value_groups,
+            )
+
+            scores_current = torch.matmul(
+                query_states,
+                current_k.transpose(2, 3),
+            )[0, :, 0, :].float() / math.sqrt(attn_module.head_dim)
+
+            scores_full_before_mask = torch.cat(
+                [scores_past, scores_current],
+                dim=-1,
+            ).view(1, attn_module.num_heads, 1, kv_seq_len)
+
+            if attention_mask is not None:
+                scores_full = scores_full_before_mask + attention_mask.float()
+            else:
+                scores_full = scores_full_before_mask
+
+            attn_weights = torch.softmax(
+                scores_full,
+                dim=-1,
+                dtype=torch.float32,
+            ).to(query_states.dtype)
+
+            full_v = torch.cat([v_past, value_states], dim=2)
+            full_v = self._repeat_kv_like_llama(
+                full_v,
+                attn_module.num_key_value_groups,
+            )
+
+            attn_output = torch.matmul(attn_weights, full_v)
+
+            if os.environ.get("HS_M3C_COMPRESSED_SCORE_V_REBUILD_COMPARE", "1") == "1":
+                # Correctness oracle only. This intentionally materializes full K/V.
+                k_ref, v_ref = self._project_past_kv_for_decode(
+                    attn_module=attn_module,
+                    h_gpu_past=h_gpu_past,
+                    past_len=past_len,
+                    target_dtype=target_dtype,
+                    project_past_kv_fn=project_past_kv_fn,
+                )
+
+                past_position_ids = self.position_ids_history[:, :past_len].to(
+                    query_states.device
+                )
+                _, k_ref = rope_apply_fn(k_ref, k_ref, cos, sin, past_position_ids)
+
+                full_k_ref = torch.cat([k_ref, key_states], dim=2)
+                full_k_ref = self._repeat_kv_like_llama(
+                    full_k_ref,
+                    attn_module.num_key_value_groups,
+                )
+
+                scores_ref = torch.matmul(
+                    query_states,
+                    full_k_ref.transpose(2, 3),
+                ).float() / math.sqrt(attn_module.head_dim)
+
+                if attention_mask is not None:
+                    scores_ref_masked = scores_ref + attention_mask.float()
+                else:
+                    scores_ref_masked = scores_ref
+
+                full_v_ref = torch.cat([v_ref, value_states], dim=2)
+                full_v_ref = self._repeat_kv_like_llama(
+                    full_v_ref,
+                    attn_module.num_key_value_groups,
+                )
+
+                attn_weights_ref = torch.softmax(
+                    scores_ref_masked,
+                    dim=-1,
+                    dtype=torch.float32,
+                ).to(query_states.dtype)
+
+                attn_output_ref = torch.matmul(attn_weights_ref, full_v_ref)
+
+                score_diff = (scores_full.float() - scores_ref_masked.float()).abs()
+                output_diff = (attn_output.float() - attn_output_ref.float()).abs()
+
+                score_max_abs = float(score_diff.max().item())
+                score_mean_abs = float(score_diff.mean().item())
+                output_max_abs = float(output_diff.max().item())
+                output_mean_abs = float(output_diff.mean().item())
+
+                print(
+                    "[M3CCompressedScoreVRebuild] "
+                    f"layer={layer_idx}, "
+                    f"past_len={past_len}, "
+                    f"encoded_len={encoded_len}, "
+                    f"tail_len={tail_len}, "
+                    f"kv_seq_len={kv_seq_len}, "
+                    f"score_max_abs={score_max_abs:.6e}, "
+                    f"score_mean_abs={score_mean_abs:.6e}, "
+                    f"output_max_abs={output_max_abs:.6e}, "
+                    f"output_mean_abs={output_mean_abs:.6e}, "
+                    f"attn_output_shape={tuple(attn_output.shape)}",
+                    flush=True,
+                )
+
+                if (
+                    not math.isfinite(score_max_abs)
+                    or not math.isfinite(score_mean_abs)
+                    or not math.isfinite(output_max_abs)
+                    or not math.isfinite(output_mean_abs)
+                ):
+                    raise RuntimeError(
+                        "[M3CCompressedScoreVRebuild] non-finite compare result"
+                    )
+
+                atol = float(os.environ.get("HS_M3C_COMPRESSED_SCORE_V_REBUILD_ATOL", "5e-2"))
+                if output_max_abs > atol:
+                    print(
+                        "[M3CCompressedScoreVRebuild] WARNING: output mismatch exceeds tolerance "
+                        f"output_max_abs={output_max_abs:.6e}, atol={atol:.6e}",
+                        flush=True,
+                    )
+                    if os.environ.get("HS_M3C_COMPRESSED_SCORE_V_REBUILD_STRICT", "0") == "1":
+                        raise RuntimeError(
+                            "[M3CCompressedScoreVRebuild] output mismatch exceeds tolerance"
+                        )
+            else:
+                print(
+                    "[M3CCompressedScoreVRebuild] "
+                    f"layer={layer_idx}, past_len={past_len}, encoded_len={encoded_len}, "
+                    f"tail_len={tail_len}, kv_seq_len={kv_seq_len}, "
+                    f"attn_output_shape={tuple(attn_output.shape)}",
+                    flush=True,
+                )
+
+            self._decode_backend_stats["m3c_compressed_score_v_rebuild_calls"] += 1
+
+            return HSAttentionRecomputeState(
+                attn_output=attn_output,
+                kv_seq_len=kv_seq_len,
+            )
+
+        except Exception as exc:
+            print(
+                "[M3CCompressedScoreVRebuild] ERROR: falling back to rebuild path: "
+                f"{type(exc).__name__}: {exc}",
+                flush=True,
+            )
+            if os.environ.get("HS_M3C_COMPRESSED_SCORE_V_REBUILD_STRICT", "0") == "1":
+                raise
+            return None
+
+    def _maybe_prepare_decode_attention_compressed_score(
+        self,
+        attn_module,
+        compressed_past,
+        query_states,
+        key_states,
+        value_states,
+        k_past,
+        v_past,
+        attention_mask,
+        kv_seq_len,
+        cos_2d,
+        sin_2d,
+        output_attentions=False,
+    ):
+        if os.environ.get("HS_M3_COMPRESSED_SCORE_ATTN", "0") != "1":
+            return None
+
+        if output_attentions:
+            return None
+
+        if compressed_past is None:
+            return None
+
+        if str(getattr(compressed_past, "codec_name", "")) != "grouped_asym_int2_outlier":
+            return None
+
+        if query_states.dim() != 4 or key_states.dim() != 4 or value_states.dim() != 4:
+            return None
+
+        if int(query_states.size(0)) != 1 or int(query_states.size(2)) != 1:
+            return None
+
+        layer_idx = int(attn_module.layer_idx)
+        max_layer = int(os.environ.get("HS_M3_COMPRESSED_SCORE_ATTN_MAX_LAYER", "0"))
+        if layer_idx > max_layer:
+            return None
+
+        past_len = int(k_past.size(2))
+        if past_len <= 0:
+            return None
+
+        try:
+            score_ret = self._m3_run_compressed_score_kernel_fp16_wk(
+                attn_module=attn_module,
+                compressed_past=compressed_past,
+                query_states=query_states,
+                cos_2d=cos_2d,
+                sin_2d=sin_2d,
+            )
+
+            if score_ret is None:
+                return None
+
+            scores_encoded, encoded_len = score_ret
+
+            if encoded_len > past_len:
+                raise RuntimeError(
+                    f"[M3CompressedScoreAttn] encoded_len exceeds past_len: {encoded_len} > {past_len}"
+                )
+
+            # Handle active tail tokens that are not encoded chunks yet.
+            # For now, tail scores are computed from rebuilt k_past.
+            if encoded_len < past_len:
+                k_tail = k_past[:, :, encoded_len:past_len, :]
+                k_tail = self._repeat_kv_like_llama(k_tail, attn_module.num_key_value_groups)
+                scores_tail = torch.matmul(
+                    query_states,
+                    k_tail.transpose(2, 3),
+                )[0, :, 0, :].float() / math.sqrt(attn_module.head_dim)
+
+                scores_past = torch.cat(
+                    [scores_encoded.float(), scores_tail.float()],
+                    dim=-1,
+                )
+            else:
+                scores_past = scores_encoded.float()
+
+            current_k = self._repeat_kv_like_llama(
+                key_states,
+                attn_module.num_key_value_groups,
+            )
+
+            scores_current = torch.matmul(
+                query_states,
+                current_k.transpose(2, 3),
+            )[0, :, 0, :].float() / math.sqrt(attn_module.head_dim)
+
+            scores_full = torch.cat(
+                [scores_past, scores_current],
+                dim=-1,
+            ).view(1, attn_module.num_heads, 1, kv_seq_len)
+
+            if attention_mask is not None:
+                scores_full = scores_full + attention_mask.float()
+
+            attn_weights = torch.softmax(
+                scores_full,
+                dim=-1,
+                dtype=torch.float32,
+            ).to(query_states.dtype)
+
+            full_v = torch.cat([v_past, value_states], dim=2)
+            full_v = self._repeat_kv_like_llama(
+                full_v,
+                attn_module.num_key_value_groups,
+            )
+
+            attn_output = torch.matmul(attn_weights, full_v)
+
+            if os.environ.get("HS_M3_COMPRESSED_SCORE_ATTN_COMPARE", "1") == "1":
+                full_k_ref = torch.cat([k_past, key_states], dim=2)
+                full_k_ref = self._repeat_kv_like_llama(
+                    full_k_ref,
+                    attn_module.num_key_value_groups,
+                )
+
+                scores_ref = torch.matmul(
+                    query_states,
+                    full_k_ref.transpose(2, 3),
+                ).float() / math.sqrt(attn_module.head_dim)
+
+                if attention_mask is not None:
+                    scores_ref_masked = scores_ref + attention_mask.float()
+                else:
+                    scores_ref_masked = scores_ref
+
+                attn_weights_ref = torch.softmax(
+                    scores_ref_masked,
+                    dim=-1,
+                    dtype=torch.float32,
+                ).to(query_states.dtype)
+
+                attn_output_ref = torch.matmul(attn_weights_ref, full_v)
+
+                score_diff = (
+                    scores_full.float() - scores_ref_masked.float()
+                ).abs()
+
+                output_diff = (
+                    attn_output.float() - attn_output_ref.float()
+                ).abs()
+
+                score_max_abs = float(score_diff.max().item())
+                score_mean_abs = float(score_diff.mean().item())
+                output_max_abs = float(output_diff.max().item())
+                output_mean_abs = float(output_diff.mean().item())
+
+                print(
+                    "[M3CompressedScoreAttn] "
+                    f"layer={layer_idx}, "
+                    f"past_len={past_len}, "
+                    f"encoded_len={encoded_len}, "
+                    f"kv_seq_len={kv_seq_len}, "
+                    f"score_max_abs={score_max_abs:.6e}, "
+                    f"score_mean_abs={score_mean_abs:.6e}, "
+                    f"output_max_abs={output_max_abs:.6e}, "
+                    f"output_mean_abs={output_mean_abs:.6e}, "
+                    f"attn_output_shape={tuple(attn_output.shape)}",
+                    flush=True,
+                )
+
+                atol = float(os.environ.get("HS_M3_COMPRESSED_SCORE_ATTN_ATOL", "5e-2"))
+                if output_max_abs > atol:
+                    print(
+                        "[M3CompressedScoreAttn] WARNING: output mismatch exceeds tolerance "
+                        f"output_max_abs={output_max_abs:.6e}, atol={atol:.6e}",
+                        flush=True,
+                    )
+                    if os.environ.get("HS_M3_COMPRESSED_SCORE_ATTN_STRICT", "0") == "1":
+                        raise RuntimeError(
+                            "[M3CompressedScoreAttn] output mismatch exceeds tolerance"
+                        )
+            else:
+                print(
+                    "[M3CompressedScoreAttn] "
+                    f"layer={layer_idx}, past_len={past_len}, encoded_len={encoded_len}, "
+                    f"kv_seq_len={kv_seq_len}, attn_output_shape={tuple(attn_output.shape)}",
+                    flush=True,
+                )
+
+            return HSAttentionRecomputeState(
+                attn_output=attn_output,
+                kv_seq_len=kv_seq_len,
+            )
+
+        except Exception as exc:
+            print(
+                "[M3CompressedScoreAttn] ERROR: falling back to rebuild path: "
+                f"{type(exc).__name__}: {exc}",
+                flush=True,
+            )
+            if os.environ.get("HS_M3_COMPRESSED_SCORE_ATTN_STRICT", "0") == "1":
+                raise
+            return None
+        
     def _prepare_decode_attention_rebuild(
         self,
         attn_module,
@@ -660,15 +1116,91 @@ class HSOffloadRuntime:
         rope_apply_fn,
         project_past_kv_fn=None,
         compute_dtype=None,
+        compressed_past=None,
+        output_attentions=False,
     ):
         self._decode_backend_stats["rebuild_decode_calls"] += 1
+
         past_len = int(past_lens.max().item())
-        kv_seq_len = self._decode_kv_seq_len(key_states.size(0), key_states.shape[2], attention_mask, past_lens)
+        kv_seq_len = self._decode_kv_seq_len(
+            key_states.size(0),
+            key_states.shape[2],
+            attention_mask,
+            past_lens,
+        )
         rope_seq_len = int(self.position_ids_history.max().item()) + 1
 
-        cos, sin, _, _ = self._get_cached_rope(attn_module, rope_seq_len, value_states.device, value_states.dtype)
+        cos, sin, cos_2d, sin_2d = self._get_cached_rope(
+            attn_module,
+            rope_seq_len,
+            value_states.device,
+            value_states.dtype,
+        )
         layer_idx = int(attn_module.layer_idx)
 
+        # M3C needs q_rope/current k_rope before full K/V rebuild.
+        m3c_enabled = os.environ.get("HS_M3C_COMPRESSED_SCORE_V_REBUILD", "0") == "1"
+
+        if m3c_enabled:
+            query_states = self._resolve_decode_query_states(
+                attn_module=attn_module,
+                key_states=key_states,
+                query_states=query_states,
+                query_states_ticket=query_states_ticket,
+                wait_query_fn=wait_query_fn,
+            )
+            query_states, key_states = rope_apply_fn(
+                query_states,
+                key_states,
+                cos,
+                sin,
+                position_ids,
+            )
+
+            self.observe_decode_tensor(layer_idx, "query_states_after_rope", query_states)
+            self.observe_decode_tensor(layer_idx, "key_states_after_rope", key_states)
+
+            if self.position_ids_history.size(1) < past_len:
+                raise RuntimeError(
+                    f"[HSOffload] position_ids_history is shorter than restored past_len: "
+                    f"{self.position_ids_history.size(1)} < {past_len}."
+                )
+
+            m3c_state = self._maybe_prepare_decode_attention_m3c_v_rebuild(
+                attn_module=attn_module,
+                compressed_past=compressed_past,
+                query_states=query_states,
+                key_states=key_states,
+                value_states=value_states,
+                h_gpu_past=h_gpu_past,
+                attention_mask=attention_mask,
+                kv_seq_len=kv_seq_len,
+                past_len=past_len,
+                cos=cos,
+                sin=sin,
+                cos_2d=cos_2d,
+                sin_2d=sin_2d,
+                rope_apply_fn=rope_apply_fn,
+                project_past_kv_fn=project_past_kv_fn,
+                compute_dtype=compute_dtype,
+                output_attentions=output_attentions,
+            )
+
+            if m3c_state is not None:
+                self.observe_decode_tensor(layer_idx, "attn_output", m3c_state.attn_output)
+                return m3c_state
+
+            # Fallback below needs query/key already RoPE-applied.
+            query_already_rope = True
+        else:
+            query_already_rope = False
+
+        # ------------------------------------------------------------------
+        # Original full K/V rebuild fallback path.
+        # This block is intentionally placed AFTER the M3C attempt.
+        # If M3C succeeds, we returned above and never materialize full K_past.
+        # If M3C is disabled or falls back, we rebuild full K/V exactly as before.
+        # ------------------------------------------------------------------
         with nvtx_range(f"HS_KV_ONLY_PROJ_L{layer_idx}"):
             k_past, v_past = self._project_past_kv_for_decode(
                 attn_module,
@@ -677,22 +1209,57 @@ class HSOffloadRuntime:
                 compute_dtype or value_states.dtype,
                 project_past_kv_fn=project_past_kv_fn,
             )
-        query_states = self._resolve_decode_query_states(
-            attn_module=attn_module,
-            key_states=key_states,
-            query_states=query_states,
-            query_states_ticket=query_states_ticket,
-            wait_query_fn=wait_query_fn,
-        )
-        query_states, key_states = rope_apply_fn(query_states, key_states, cos, sin, position_ids)
-        self.observe_decode_tensor(layer_idx, "query_states_after_rope", query_states)
-        self.observe_decode_tensor(layer_idx, "key_states_after_rope", key_states)
+
+        if not query_already_rope:
+            query_states = self._resolve_decode_query_states(
+                attn_module=attn_module,
+                key_states=key_states,
+                query_states=query_states,
+                query_states_ticket=query_states_ticket,
+                wait_query_fn=wait_query_fn,
+            )
+
+            query_states, key_states = rope_apply_fn(
+                query_states,
+                key_states,
+                cos,
+                sin,
+                position_ids,
+            )
+
+            self.observe_decode_tensor(layer_idx, "query_states_after_rope", query_states)
+            self.observe_decode_tensor(layer_idx, "key_states_after_rope", key_states)
+
         if self.position_ids_history.size(1) < past_len:
             raise RuntimeError(
-                f"[HSOffload] position_ids_history is shorter than restored past_len: {self.position_ids_history.size(1)} < {past_len}."
+                f"[HSOffload] position_ids_history is shorter than restored past_len: "
+                f"{self.position_ids_history.size(1)} < {past_len}."
             )
+
         past_position_ids = self.position_ids_history[:, :past_len].to(query_states.device)
         _, k_past = rope_apply_fn(k_past, k_past, cos, sin, past_position_ids)
+
+        m3_state = self._maybe_prepare_decode_attention_compressed_score(
+            attn_module=attn_module,
+            compressed_past=compressed_past,
+            query_states=query_states,
+            key_states=key_states,
+            value_states=value_states,
+            k_past=k_past,
+            v_past=v_past,
+            attention_mask=attention_mask,
+            kv_seq_len=kv_seq_len,
+            cos_2d=cos_2d,
+            sin_2d=sin_2d,
+            output_attentions=output_attentions,
+        )
+
+        if m3_state is not None:
+            self.observe_decode_tensor(layer_idx, "k_past", k_past)
+            self.observe_decode_tensor(layer_idx, "v_past", v_past)
+            self.observe_decode_tensor(layer_idx, "attn_output", m3_state.attn_output)
+            return m3_state
+
         self.observe_decode_tensor(layer_idx, "k_past", k_past)
         self.observe_decode_tensor(layer_idx, "v_past", v_past)
 
@@ -702,7 +1269,379 @@ class HSOffloadRuntime:
             value_states=torch.cat([v_past, value_states], dim=2),
             kv_seq_len=kv_seq_len,
         )
+    
+    def _maybe_shadow_compressed_score_kernel(
+        self,
+        attn_module,
+        compressed_past,
+        query_states,
+        k_past,
+        cos_2d,
+        sin_2d,
+    ):
+        if os.environ.get("HS_M3_SCORE_SHADOW", "0") != "1":
+            return
+        if self._m3_score_shadow_done:
+            return
+        if compressed_past is None:
+            return
+        if str(getattr(compressed_past, "codec_name", "")) != "grouped_asym_int2_outlier":
+            return
+        if query_states is None or k_past is None:
+            return
+        if query_states.dim() != 4 or k_past.dim() != 4:
+            return
+        if int(query_states.size(0)) != 1 or int(query_states.size(2)) != 1:
+            return
+        if int(k_past.size(0)) != 1:
+            return
 
+        layer_idx = int(attn_module.layer_idx)
+        max_layer = int(os.environ.get("HS_M3_SCORE_SHADOW_MAX_LAYER", "0"))
+        if layer_idx > max_layer:
+            return
+
+        try:
+            import _grouped_asym_int2_outlier_cuda as ext
+
+            chunks = compressed_past.chunks_by_batch[0]
+            if not chunks:
+                return
+
+            encoded_len = max(int(c.token_start) + int(c.token_len) for c in chunks)
+            if encoded_len <= 0:
+                return
+
+            device = query_states.device
+
+            payload_lens = [int(c.payload.numel()) for c in chunks]
+            if len(set(payload_lens)) != 1:
+                raise RuntimeError(
+                    f"[M3ScoreShadow] Non-uniform payload sizes are not supported yet: {payload_lens}"
+                )
+
+            payloads = torch.stack(
+                [c.payload.contiguous() for c in chunks],
+                dim=0,
+            ).contiguous()
+
+            token_starts = torch.tensor(
+                [int(c.token_start) for c in chunks],
+                device=device,
+                dtype=torch.int32,
+            )
+            token_lens = torch.tensor(
+                [int(c.token_len) for c in chunks],
+                device=device,
+                dtype=torch.int32,
+            )
+
+            token_positions = self.position_ids_history[0, :encoded_len].to(
+                device=device,
+                dtype=torch.long,
+            ).contiguous()
+
+            q_rope = query_states[0, :, 0, :].to(torch.float16).contiguous()
+
+            k_proj = getattr(attn_module, "k_proj", None)
+            k_weight = getattr(k_proj, "weight", None)
+            if k_weight is None:
+                return
+
+            # This is shadow-only. It may dequantize W_K once for checking.
+            wk = attn_module._hs_materialize_projection_weight(k_weight)
+            wk = wk.to(device=device, dtype=torch.float16).contiguous()
+
+            cos_2d = cos_2d.to(device=device, dtype=torch.float16).contiguous()
+            sin_2d = sin_2d.to(device=device, dtype=torch.float16).contiguous()
+
+            scores_cuda = ext.score_fp16_wk(
+                payloads,
+                token_starts,
+                token_lens,
+                token_positions,
+                q_rope,
+                wk,
+                cos_2d,
+                sin_2d,
+                int(encoded_len),
+                int(compressed_past.hidden_dim),
+                int(compressed_past.group_size),
+                int(compressed_past.outlier_k),
+                int(attn_module.num_heads),
+                int(attn_module.num_key_value_heads),
+                int(attn_module.head_dim),
+                float(1.0 / math.sqrt(attn_module.head_dim)),
+            )
+
+            k_ref = k_past[:, :, :encoded_len, :]
+            k_ref = self._repeat_kv_like_llama(k_ref, attn_module.num_key_value_groups)
+
+            scores_ref = torch.matmul(
+                query_states,
+                k_ref.transpose(2, 3),
+            )[0, :, 0, :].float() / math.sqrt(attn_module.head_dim)
+
+            diff = (scores_cuda.float() - scores_ref.float()).abs()
+            max_abs = float(diff.max().item())
+            mean_abs = float(diff.mean().item())
+
+            print(
+                "[M3ScoreShadow] "
+                f"layer={layer_idx}, "
+                f"encoded_len={encoded_len}, "
+                f"chunks={len(chunks)}, "
+                f"max_abs={max_abs:.6e}, "
+                f"mean_abs={mean_abs:.6e}, "
+                f"scores_shape={tuple(scores_cuda.shape)}",
+                flush=True,
+            )
+
+            atol = float(os.environ.get("HS_M3_SCORE_SHADOW_ATOL", "5e-2"))
+            if max_abs > atol:
+                print(
+                    "[M3ScoreShadow] WARNING: score mismatch exceeds tolerance "
+                    f"max_abs={max_abs:.6e}, atol={atol:.6e}",
+                    flush=True,
+                )
+
+            self._m3_score_shadow_done = True
+
+        except Exception as exc:
+            if not self._m3_score_shadow_error_logged:
+                print(
+                    "[M3ScoreShadow] ERROR: compressed score shadow check failed: "
+                    f"{type(exc).__name__}: {exc}",
+                    flush=True,
+                )
+                self._m3_score_shadow_error_logged = True
+            if os.environ.get("HS_M3_SCORE_SHADOW_STRICT", "0") == "1":
+                raise
+    
+    def _m3_materialize_projection_weight(
+        self,
+        attn_module,
+        proj_name: str,
+        device,
+        dtype,
+    ) -> torch.Tensor:
+        proj = getattr(attn_module, proj_name, None)
+        if proj is None:
+            raise RuntimeError(f"[M3C] attention module has no {proj_name}.")
+        weight = getattr(proj, "weight", None)
+        if weight is None:
+            raise RuntimeError(f"[M3C] {proj_name}.weight is missing.")
+
+        if hasattr(attn_module, "_hs_materialize_projection_weight"):
+            weight = attn_module._hs_materialize_projection_weight(weight)
+        else:
+            if hasattr(weight, "ds_id"):
+                raise RuntimeError(
+                    f"[M3C] Cannot directly access ZeRO-partitioned {proj_name}.weight "
+                    "without _hs_materialize_projection_weight."
+                )
+
+        return weight.to(device=device, dtype=dtype).contiguous()
+
+
+    def _m3_project_hidden_with_projection(
+        self,
+        attn_module,
+        hidden_states: torch.Tensor,
+        proj_name: str,
+        target_dtype,
+    ) -> torch.Tensor:
+        if hidden_states.dim() != 3:
+            raise RuntimeError(
+                f"[M3C] hidden_states must be [batch, tokens, hidden], got {tuple(hidden_states.shape)}."
+            )
+
+        bsz = int(hidden_states.size(0))
+        seq_len = int(hidden_states.size(1))
+        hidden_dim = int(hidden_states.size(2))
+        device = hidden_states.device
+        target_dtype = target_dtype or hidden_states.dtype
+
+        if seq_len == 0:
+            return torch.empty(
+                (bsz, attn_module.num_key_value_heads, 0, attn_module.head_dim),
+                device=device,
+                dtype=target_dtype,
+            )
+
+        weight = self._m3_materialize_projection_weight(
+            attn_module=attn_module,
+            proj_name=proj_name,
+            device=device,
+            dtype=target_dtype,
+        )
+
+        expected_out = int(attn_module.num_key_value_heads * attn_module.head_dim)
+        if tuple(weight.shape) != (expected_out, hidden_dim):
+            raise RuntimeError(
+                f"[M3C] {proj_name}.weight shape mismatch: "
+                f"{tuple(weight.shape)} != {(expected_out, hidden_dim)}."
+            )
+
+        projected = torch.matmul(
+            hidden_states.to(dtype=target_dtype),
+            weight.t(),
+        )
+
+        return (
+            projected
+            .view(bsz, seq_len, attn_module.num_key_value_heads, attn_module.head_dim)
+            .transpose(1, 2)
+            .contiguous()
+        )
+
+
+    def _m3_project_v_past_and_k_tail(
+        self,
+        attn_module,
+        h_gpu_past: torch.Tensor,
+        past_len: int,
+        encoded_len: int,
+        target_dtype,
+    ):
+        if encoded_len < 0 or encoded_len > past_len:
+            raise RuntimeError(
+                f"[M3C] invalid encoded_len={encoded_len}, past_len={past_len}."
+            )
+
+        h_past = h_gpu_past[:, :past_len, :]
+
+        # Full V is still rebuilt in M3C.
+        v_past = self._m3_project_hidden_with_projection(
+            attn_module=attn_module,
+            hidden_states=h_past,
+            proj_name="v_proj",
+            target_dtype=target_dtype,
+        )
+
+        # Only active-tail K is rebuilt. Encoded K is not materialized.
+        if encoded_len < past_len:
+            h_tail = h_gpu_past[:, encoded_len:past_len, :]
+            k_tail = self._m3_project_hidden_with_projection(
+                attn_module=attn_module,
+                hidden_states=h_tail,
+                proj_name="k_proj",
+                target_dtype=target_dtype,
+            )
+        else:
+            k_tail = torch.empty(
+                (
+                    h_gpu_past.size(0),
+                    attn_module.num_key_value_heads,
+                    0,
+                    attn_module.head_dim,
+                ),
+                device=h_gpu_past.device,
+                dtype=target_dtype or h_gpu_past.dtype,
+            )
+
+        return v_past, k_tail
+
+    def _m3_run_compressed_score_kernel_fp16_wk(
+        self,
+        attn_module,
+        compressed_past,
+        query_states,
+        cos_2d,
+        sin_2d,
+    ):
+        import _grouped_asym_int2_outlier_cuda as ext
+
+        if compressed_past is None:
+            return None
+
+        if str(getattr(compressed_past, "codec_name", "")) != "grouped_asym_int2_outlier":
+            return None
+
+        if query_states.dim() != 4:
+            return None
+
+        if int(query_states.size(0)) != 1 or int(query_states.size(2)) != 1:
+            return None
+
+        chunks = compressed_past.chunks_by_batch[0]
+        if not chunks:
+            return None
+
+        encoded_len = max(int(c.token_start) + int(c.token_len) for c in chunks)
+        if encoded_len <= 0:
+            return None
+
+        device = query_states.device
+
+        payload_lens = [int(c.payload.numel()) for c in chunks]
+        if len(set(payload_lens)) != 1:
+            raise RuntimeError(
+                f"[M3CompressedScore] non-uniform payload sizes are not supported yet: {payload_lens}"
+            )
+
+        payloads = torch.stack(
+            [c.payload.contiguous() for c in chunks],
+            dim=0,
+        ).contiguous()
+
+        token_starts = torch.tensor(
+            [int(c.token_start) for c in chunks],
+            device=device,
+            dtype=torch.int32,
+        )
+
+        token_lens = torch.tensor(
+            [int(c.token_len) for c in chunks],
+            device=device,
+            dtype=torch.int32,
+        )
+
+        token_positions = self.position_ids_history[0, :encoded_len].to(
+            device=device,
+            dtype=torch.long,
+        ).contiguous()
+
+        q_rope = query_states[0, :, 0, :].to(torch.float16).contiguous()
+
+        k_proj = getattr(attn_module, "k_proj", None)
+        k_weight = getattr(k_proj, "weight", None)
+        if k_weight is None:
+            return None
+
+        # M3B correctness path: still materialize FP16 W_K.
+        # M4 才會換成 INT4 resident descriptor。
+        if hasattr(attn_module, "_hs_materialize_projection_weight"):
+            wk = attn_module._hs_materialize_projection_weight(k_weight)
+        else:
+            wk = k_weight
+
+        wk = wk.to(device=device, dtype=torch.float16).contiguous()
+
+        cos_2d = cos_2d.to(device=device, dtype=torch.float16).contiguous()
+        sin_2d = sin_2d.to(device=device, dtype=torch.float16).contiguous()
+
+        scores = ext.score_fp16_wk(
+            payloads,
+            token_starts,
+            token_lens,
+            token_positions,
+            q_rope,
+            wk,
+            cos_2d,
+            sin_2d,
+            int(encoded_len),
+            int(compressed_past.hidden_dim),
+            int(compressed_past.group_size),
+            int(compressed_past.outlier_k),
+            int(attn_module.num_heads),
+            int(attn_module.num_key_value_heads),
+            int(attn_module.head_dim),
+            float(1.0 / math.sqrt(attn_module.head_dim)),
+        )
+
+        return scores, encoded_len
+    
     def submit_decode_layer_work(
         self,
         attn_module,
@@ -757,6 +1696,7 @@ class HSOffloadRuntime:
         if restored is None:
             raise RuntimeError(f"[HSOffload] Restore result for layer {attn_module.layer_idx} is missing.")
         h_gpu_past = restored.restored_hidden
+        compressed_past = getattr(restored, "compressed_past", None)
         past_lens = restored.past_lens
         if past_lens.numel() != bsz:
             raise ValueError(
@@ -819,6 +1759,30 @@ class HSOffloadRuntime:
                     f"store seq_lens={store_seq_lens.tolist()}, restored past_lens={past_lens.tolist()}."
                 )
         self._decode_kv_seq_len(bsz, q_len, attention_mask, past_lens)
+        if compressed_past is not None:
+            if compressed_past.past_lens.numel() != bsz:
+                raise RuntimeError(
+                    "[HSOffload] Compressed past view batch mismatch: "
+                    f"{compressed_past.past_lens.numel()} != {bsz}."
+                )
+            if int(compressed_past.max_past_len) != restored_past_len:
+                raise RuntimeError(
+                    "[HSOffload] Compressed past view length mismatch: "
+                    f"{compressed_past.max_past_len} != {restored_past_len}."
+                )
+            if not self._compressed_staging_logged:
+                print(
+                    "[HSOffload] M2 compressed staging view is active: "
+                    f"codec={compressed_past.codec_name}, "
+                    f"chunks={compressed_past.encoded_chunk_count}, "
+                    f"max_past_len={compressed_past.max_past_len}, "
+                    f"group_size={compressed_past.group_size}, "
+                    f"outlier_k={compressed_past.outlier_k}, "
+                    f"active_tail_lens="
+                    f"{compressed_past.active_tail_lens.tolist() if compressed_past.active_tail_lens is not None else None}",
+                    flush=True,
+                )
+                self._compressed_staging_logged = True
         layer_idx = int(attn_module.layer_idx)
         self.observe_decode_tensor(layer_idx, "past_lens", past_lens)
         self.observe_decode_tensor(layer_idx, "position_ids", position_ids)
@@ -835,6 +1799,7 @@ class HSOffloadRuntime:
             past_lens=past_lens,
             restored_past_len=restored_past_len,
             selected_backend=selected_backend,
+            compressed_past=compressed_past,
         )
 
     def consume_decode_layer_work(self, layer_work: LayerOverlapTicket, attn_module) -> HSDecodeContext:
@@ -925,6 +1890,7 @@ class HSOffloadRuntime:
                 past_lens=context.past_lens,
                 h_gpu_past=context.h_gpu_past,
                 rope_apply_fn=rope_apply_fn,
+                compressed_past=context.compressed_past,
             )
             if fused_state is not None:
                 return fused_state
@@ -943,6 +1909,8 @@ class HSOffloadRuntime:
             rope_apply_fn=rope_apply_fn,
             project_past_kv_fn=project_past_kv_fn,
             compute_dtype=compute_dtype,
+            compressed_past=context.compressed_past,
+            output_attentions=output_attentions,
         )
 
     def prepare_decode_attention(
@@ -1127,6 +2095,7 @@ class HSOffloadRuntime:
         self._triton_decode_disabled_logged = False
         self._short_decode_logged = False
         self._batched_decode_rebuild_logged = False
+        self._compressed_staging_logged = False
         self._last_completed_decode_past_len = 0
         self._decode_forward_index_in_generation = 0
         self._submitted_decode_layer_work_count = 0

@@ -27,3 +27,5 @@ class HSOffloadConfig:
     use_triton_decode: bool = True
     triton_chunk_size: int = 128
     short_context_exact_threshold: int = 16
+
+    compressed_staging: bool = True

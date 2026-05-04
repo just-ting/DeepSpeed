@@ -2114,6 +2114,7 @@ def run_generation(
     hs_hidden_prefetch_overlap=True,
     hs_async_hidden_offload=True,
     hs_async_hidden_compression=False,
+    hs_compressed_staging=True,
     prompt_mode="default",
     local_rank=None,
     artifacts_dir=None,
@@ -2223,6 +2224,7 @@ def run_generation(
             async_store=bool(hs_async_hidden_offload),
             async_compression=bool(hs_async_hidden_compression),
             decode_hidden_prefetch_overlap=bool(hs_hidden_prefetch_overlap),
+            compressed_staging=bool(hs_compressed_staging),
         )
         ds_engine.set_hidden_state_offload(enabled=True, config=hs_config)
         runtime = ds_engine.hs_runtime
@@ -2750,6 +2752,23 @@ if __name__ == "__main__":
         help="Hidden-state codec name for HS offload. Default keeps the stable correctness path.",
     )
     parser.add_argument(
+        "--hs-grouped-asym-int2-cuda-decode",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help=(
+            "Use the CUDA decoder for grouped_asym_int2_outlier hidden-state payloads. "
+            "Use --no-hs-grouped-asym-int2-cuda-decode to force the PyTorch decoder."
+        ),
+    )
+    parser.add_argument(
+        "--hs-grouped-asym-int2-cuda-strict",
+        action="store_true",
+        help=(
+            "Raise immediately if grouped_asym_int2_outlier CUDA decode is requested "
+            "but the CUDA extension cannot be loaded or execution fails."
+        ),
+    )
+    parser.add_argument(
         "--hs-hidden-prefetch-overlap",
         action=argparse.BooleanOptionalAction,
         default=True,
@@ -2766,6 +2785,106 @@ if __name__ == "__main__":
         action=argparse.BooleanOptionalAction,
         default=False,
         help="Move decode-time hidden block compression onto the background store stream. Requires async hidden offload.",
+    )
+    parser.add_argument(
+        "--hs-compressed-staging",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help=(
+            "Build a GPU-side compressed hidden payload view during decode restore. "
+            "This is M2 plumbing for future fused compressed attention. "
+            "Use --no-hs-compressed-staging to disable it."
+        ),
+    )
+    parser.add_argument(
+        "--hs-m3-score-shadow",
+        action="store_true",
+        help=(
+            "Run M3 compressed score shadow kernel once and compare against the existing "
+            "rebuild-path attention scores. Does not change model outputs."
+        ),
+    )
+    parser.add_argument(
+        "--hs-m3-score-shadow-max-layer",
+        type=int,
+        default=0,
+        help="Largest layer index allowed to run M3 score shadow. Default 0 means only layer 0.",
+    )
+    parser.add_argument(
+        "--hs-m3-score-shadow-strict",
+        action="store_true",
+        help="Raise if M3 score shadow check fails.",
+    )
+    parser.add_argument(
+        "--hs-m3-score-shadow-atol",
+        type=float,
+        default=5e-2,
+        help="Absolute tolerance for M3 score shadow max_abs warning.",
+    )
+    parser.add_argument(
+        "--hs-m3-compressed-score-attn",
+        action="store_true",
+        help=(
+            "Use M3 compressed score kernel to build past attention logits and compute "
+            "attention output in runtime. V path still uses rebuild."
+        ),
+    )
+    parser.add_argument(
+        "--hs-m3-compressed-score-attn-max-layer",
+        type=int,
+        default=0,
+        help="Largest layer index allowed to use M3 compressed score attention. Default 0.",
+    )
+    parser.add_argument(
+        "--hs-m3-compressed-score-attn-compare",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Compare M3 compressed-score attention output with rebuild output.",
+    )
+    parser.add_argument(
+        "--hs-m3-compressed-score-attn-strict",
+        action="store_true",
+        help="Raise if M3 compressed-score attention output mismatch exceeds tolerance.",
+    )
+    parser.add_argument(
+        "--hs-m3-compressed-score-attn-atol",
+        type=float,
+        default=5e-2,
+        help="Absolute tolerance for M3 compressed-score attention output comparison.",
+    )
+    parser.add_argument(
+        "--hs-m3c-compressed-score-v-rebuild",
+        action="store_true",
+        help=(
+            "Use M3C path: compressed score for encoded past, K projection only for "
+            "active tail, and V rebuild for full past."
+        ),
+    )
+    parser.add_argument(
+        "--hs-m3c-compressed-score-v-rebuild-max-layer",
+        type=int,
+        default=0,
+        help="Largest layer index allowed to use M3C. Default 0.",
+    )
+    parser.add_argument(
+        "--hs-m3c-compressed-score-v-rebuild-compare",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help=(
+            "Compare M3C output with full original K/V rebuild. "
+            "Disable for benchmark."
+        ),
+    )
+    parser.add_argument(
+        "--hs-m3c-compressed-score-v-rebuild-strict",
+        action="store_true",
+        help="Raise if M3C output mismatch exceeds tolerance.",
+    )
+    parser.add_argument(
+        "--hs-m3c-compressed-score-v-rebuild-atol",
+        type=float,
+        default=5e-2,
+        help="Absolute tolerance for M3C output comparison.",
     )
     parser.add_argument(
         "--prompt-mode",
@@ -2864,8 +2983,92 @@ if __name__ == "__main__":
     )
     args = parser.parse_args()
 
+    os.environ["HS_M3C_COMPRESSED_SCORE_V_REBUILD"] = (
+        "1" if args.hs_m3c_compressed_score_v_rebuild else "0"
+    )
+    os.environ["HS_M3C_COMPRESSED_SCORE_V_REBUILD_MAX_LAYER"] = str(
+        int(args.hs_m3c_compressed_score_v_rebuild_max_layer)
+    )
+    os.environ["HS_M3C_COMPRESSED_SCORE_V_REBUILD_COMPARE"] = (
+        "1" if args.hs_m3c_compressed_score_v_rebuild_compare else "0"
+    )
+    os.environ["HS_M3C_COMPRESSED_SCORE_V_REBUILD_STRICT"] = (
+        "1" if args.hs_m3c_compressed_score_v_rebuild_strict else "0"
+    )
+    os.environ["HS_M3C_COMPRESSED_SCORE_V_REBUILD_ATOL"] = str(
+        float(args.hs_m3c_compressed_score_v_rebuild_atol)
+    )
+
+    print(
+        "[HSOffload] M3C compressed-score V-rebuild: "
+        f"enabled={bool(args.hs_m3c_compressed_score_v_rebuild)}, "
+        f"max_layer={int(args.hs_m3c_compressed_score_v_rebuild_max_layer)}, "
+        f"compare={bool(args.hs_m3c_compressed_score_v_rebuild_compare)}, "
+        f"strict={bool(args.hs_m3c_compressed_score_v_rebuild_strict)}, "
+        f"atol={float(args.hs_m3c_compressed_score_v_rebuild_atol)}",
+        flush=True,
+    )
+
+    os.environ["HS_M3_COMPRESSED_SCORE_ATTN"] = (
+        "1" if args.hs_m3_compressed_score_attn else "0"
+    )
+    os.environ["HS_M3_COMPRESSED_SCORE_ATTN_MAX_LAYER"] = str(
+        int(args.hs_m3_compressed_score_attn_max_layer)
+    )
+    os.environ["HS_M3_COMPRESSED_SCORE_ATTN_COMPARE"] = (
+        "1" if args.hs_m3_compressed_score_attn_compare else "0"
+    )
+    os.environ["HS_M3_COMPRESSED_SCORE_ATTN_STRICT"] = (
+        "1" if args.hs_m3_compressed_score_attn_strict else "0"
+    )
+    os.environ["HS_M3_COMPRESSED_SCORE_ATTN_ATOL"] = str(
+        float(args.hs_m3_compressed_score_attn_atol)
+    )
+
+    print(
+        "[HSOffload] M3 compressed-score attention: "
+        f"enabled={bool(args.hs_m3_compressed_score_attn)}, "
+        f"max_layer={int(args.hs_m3_compressed_score_attn_max_layer)}, "
+        f"compare={bool(args.hs_m3_compressed_score_attn_compare)}, "
+        f"strict={bool(args.hs_m3_compressed_score_attn_strict)}, "
+        f"atol={float(args.hs_m3_compressed_score_attn_atol)}",
+        flush=True,
+    )
+
+    os.environ["HS_M3_SCORE_SHADOW"] = "1" if args.hs_m3_score_shadow else "0"
+    os.environ["HS_M3_SCORE_SHADOW_MAX_LAYER"] = str(int(args.hs_m3_score_shadow_max_layer))
+    os.environ["HS_M3_SCORE_SHADOW_STRICT"] = "1" if args.hs_m3_score_shadow_strict else "0"
+    os.environ["HS_M3_SCORE_SHADOW_ATOL"] = str(float(args.hs_m3_score_shadow_atol))
+
+    print(
+        "[HSOffload] M3 score shadow: "
+        f"enabled={bool(args.hs_m3_score_shadow)}, "
+        f"max_layer={int(args.hs_m3_score_shadow_max_layer)}, "
+        f"strict={bool(args.hs_m3_score_shadow_strict)}, "
+        f"atol={float(args.hs_m3_score_shadow_atol)}",
+        flush=True,
+    )
+
+    os.environ["HS_GROUPED_ASYM_INT2_CUDA_DECODE"] = (
+    "1" if args.hs_grouped_asym_int2_cuda_decode else "0"
+    )
+    os.environ["HS_GROUPED_ASYM_INT2_CUDA_STRICT"] = (
+        "1" if args.hs_grouped_asym_int2_cuda_strict else "0"
+    )
+
+    print(
+        "[HSOffload] grouped_asym_int2_outlier CUDA decode: "
+        f"enabled={bool(args.hs_grouped_asym_int2_cuda_decode)}, "
+        f"strict={bool(args.hs_grouped_asym_int2_cuda_strict)}",
+        flush=True,
+    )
     if args.hs_offload and args.kv_offload:
         raise ValueError("--hs-offload and standard --kv-offload cannot be enabled at the same time.")
+    if args.hs_grouped_asym_int2_cuda_strict and not args.hs_grouped_asym_int2_cuda_decode:
+        raise ValueError(
+            "--hs-grouped-asym-int2-cuda-strict requires "
+            "--hs-grouped-asym-int2-cuda-decode."
+        )
     if args.prompt_mode != "default" and args.batch_size < 2:
         raise ValueError(f"--prompt-mode {args.prompt_mode} requires --batch-size >= 2.")
     if args.decode_gpu_stats and not args.hs_offload:
@@ -2909,6 +3112,7 @@ if __name__ == "__main__":
         args.hs_hidden_prefetch_overlap,
         args.hs_async_hidden_offload,
         args.hs_async_hidden_compression,
+        args.hs_compressed_staging,
         args.prompt_mode,
         args.local_rank,
         args.artifacts_dir,

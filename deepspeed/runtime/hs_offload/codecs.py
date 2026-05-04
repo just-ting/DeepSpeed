@@ -1,3 +1,4 @@
+import os
 import torch
 from dataclasses import dataclass
 from typing import Optional
@@ -33,6 +34,47 @@ class Codec:
             state = getattr(self, attr, None)
             if isinstance(state, dict):
                 state.clear()
+
+_GROUPED_ASYM_INT2_CUDA_MOD = None
+_GROUPED_ASYM_INT2_CUDA_IMPORT_ERROR = None
+
+
+def _load_grouped_asym_int2_cuda_module():
+    global _GROUPED_ASYM_INT2_CUDA_MOD
+    global _GROUPED_ASYM_INT2_CUDA_IMPORT_ERROR
+
+    if _GROUPED_ASYM_INT2_CUDA_MOD is not None:
+        return _GROUPED_ASYM_INT2_CUDA_MOD
+
+    if _GROUPED_ASYM_INT2_CUDA_IMPORT_ERROR is not None:
+        raise _GROUPED_ASYM_INT2_CUDA_IMPORT_ERROR
+
+    try:
+        import _grouped_asym_int2_outlier_cuda as mod
+    except Exception as exc:
+        _GROUPED_ASYM_INT2_CUDA_IMPORT_ERROR = exc
+        raise
+
+    _GROUPED_ASYM_INT2_CUDA_MOD = mod
+    return mod
+
+
+def _decode_grouped_asym_int2_outlier_cuda(
+    compressed: torch.Tensor,
+    chunk_tokens: int,
+    hidden_dim: int,
+    group_size: int,
+    outlier_k: int,
+) -> torch.Tensor:
+    mod = _load_grouped_asym_int2_cuda_module()
+
+    return mod.decode(
+        compressed.contiguous(),
+        int(chunk_tokens),
+        int(hidden_dim),
+        int(group_size),
+        int(outlier_k),
+    )
     
 def lz4_compress(int8_tensor: torch.Tensor) -> torch.Tensor:
     lz4_codec = nvcomp.Codec(algorithm="lz4", level=3)
@@ -1813,6 +1855,25 @@ class GroupedAsymINT2OutlierCodec(Codec):
         return EncodedChunk(payload=payload, actual_bytes=payload.numel())
 
     def decode(self, compressed: torch.Tensor, anchor: Optional[torch.Tensor], layer_idx: int, global_block_id: int) -> torch.Tensor:
+        if (
+            compressed.is_cuda
+            and os.environ.get("HS_GROUPED_ASYM_INT2_CUDA_DECODE", "1") != "0"
+        ):
+            try:
+                return _decode_grouped_asym_int2_outlier_cuda(
+                    compressed=compressed,
+                    chunk_tokens=self.chunk_tokens,
+                    hidden_dim=self.hidden_dim,
+                    group_size=self.group_size,
+                    outlier_k=self.outlier_k,
+                )
+            except Exception as exc:
+                if os.environ.get("HS_GROUPED_ASYM_INT2_CUDA_STRICT", "0") == "1":
+                    raise RuntimeError(
+                        "[HSOffload] grouped_asym_int2_outlier CUDA decode failed. "
+                        "Set --no-hs-grouped-asym-int2-cuda-decode or unset "
+                        "--hs-grouped-asym-int2-cuda-strict to fall back to the PyTorch decoder."
+                    ) from exc
         # Calculate byte lengths for each section
         scale_bytes_len = self.chunk_tokens * self.num_groups * 2   # FP16
         min_bytes_len = self.chunk_tokens * self.num_groups * 2     # FP16
@@ -1851,7 +1912,8 @@ class GroupedAsymINT2OutlierCodec(Codec):
         dequantized = dequantized_grouped.view(self.chunk_tokens, self.hidden_dim)
 
         # 4. Outliers
-        dequantized.scatter_(1, outlier_indices.to(torch.int64), outlier_vals)
+        if self.outlier_k > 0:
+            dequantized.scatter_(1, outlier_indices.to(torch.int64), outlier_vals)
 
         return dequantized
 
