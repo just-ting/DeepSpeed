@@ -25,7 +25,6 @@ class HSDecodeContext:
     h_gpu_past: Optional[torch.Tensor]
     past_lens: torch.Tensor
     restored_past_len: int
-    selected_backend: str
     compressed_past: Optional[Any] = None
 
 
@@ -93,22 +92,11 @@ class HSOffloadRuntime:
         self.store = CPUHiddenStore(config)
         self.staging = GPUStageManager(config)
         self.rebuilder = KVRebuilder(config)
-        self._default_triton_decode_enabled = bool(getattr(config, "use_triton_decode", True))
-        self.triton_decode_enabled = self._default_triton_decode_enabled
-        self.allow_batched_triton_decode = False
         self.triton_chunk_size = int(getattr(config, "triton_chunk_size", 128))
-        self.short_context_exact_threshold = int(getattr(config, "short_context_exact_threshold", 16))
         self.decode_hidden_prefetch_overlap = bool(getattr(config, "decode_hidden_prefetch_overlap", True))
         self.async_hidden_offload = bool(getattr(config, "async_store", True))
         self.async_hidden_compression = bool(getattr(config, "async_compression", False))
-        self.decode_backend_mode = "auto"
-        self._triton_decode_logged = False
-        self._triton_decode_disabled_logged = False
-        self._short_decode_logged = False
-        self._batched_decode_rebuild_logged = False
         self._compressed_staging_logged = False
-        self._m3_score_shadow_done = False
-        self._m3_score_shadow_error_logged = False
         self._decode_observer = None
         self._gpu_stats_observer = None
         self._last_completed_decode_past_len = 0
@@ -124,6 +112,8 @@ class HSOffloadRuntime:
         self.position_ids_history = None # 記錄精準的 RoPE 位置
 
         self.prefetched_restores: Dict[int, StagedRestore] = {}
+
+        self._m4_wk_int4_cache = {}
 
         self._rope_cache_key = None
         self._rope_cache = None  # (cos_2d, sin_2d)
@@ -167,33 +157,15 @@ class HSOffloadRuntime:
 
     def reset_decode_backend_stats(self):
         self._decode_backend_stats = {
-            "fused_decode_calls": 0,
-            "triton_kernel_decode_calls": 0,
-            "batched_fused_decode_calls": 0,
             "rebuild_decode_calls": 0,
-            "short_exact_decode_calls": 0,
-            "m3b_compressed_score_attn_calls": 0,
             "m3c_compressed_score_v_rebuild_calls": 0,
+            "m4_int4_wk_score_attn_calls": 0,
+            "m5b_encoded_value_attn_calls": 0,
+            "m5c_ds_int4_wv_proj_calls": 0,
         }
 
     def decode_backend_stats(self):
         return dict(self._decode_backend_stats)
-
-    def set_decode_backend_policy(self, mode: str = "auto", short_context_exact_threshold: Optional[int] = None):
-        valid_modes = {"auto", "short_exact", "triton", "rebuild"}
-        if mode not in valid_modes:
-            raise ValueError(f"[HSOffload] Unknown decode backend policy mode: {mode}.")
-        self.decode_backend_mode = mode
-        if short_context_exact_threshold is not None:
-            self.short_context_exact_threshold = int(short_context_exact_threshold)
-
-    def decode_backend_policy(self):
-        return {
-            "mode": self.decode_backend_mode,
-            "short_context_exact_threshold": int(self.short_context_exact_threshold),
-            "triton_decode_enabled": bool(self.triton_decode_enabled),
-            "allow_batched_triton_decode": bool(self.allow_batched_triton_decode),
-        }
 
     def set_decode_observer(self, observer):
         self._decode_observer = observer
@@ -410,36 +382,6 @@ class HSOffloadRuntime:
             return int(attention_mask.size(-1))
         return expected_kv_seq_len
 
-    def _should_use_fused_decode(self, bsz: int, output_attentions: bool) -> bool:
-        if not self.triton_decode_enabled or output_attentions:
-            return False
-        if bsz == 1:
-            return True
-        if not self.allow_batched_triton_decode:
-            if not self._batched_decode_rebuild_logged:
-                logger.info(
-                    "[HSOffload] Falling back to KV-rebuild decode for batch>1. "
-                    "Batched Triton decode stays opt-in until the parity subset is explicitly requested."
-                )
-                self._batched_decode_rebuild_logged = True
-            return False
-        return True
-
-    def _select_decode_backend(self, bsz: int, past_lens: torch.Tensor, output_attentions: bool) -> str:
-        if self.decode_backend_mode == "rebuild":
-            return "rebuild"
-        if self.decode_backend_mode == "short_exact":
-            return "short_exact"
-        if self.decode_backend_mode == "triton":
-            if not self._should_use_fused_decode(bsz, output_attentions):
-                return "rebuild"
-            return "triton"
-        if not self._should_use_fused_decode(bsz, output_attentions):
-            return "rebuild"
-        if int(past_lens.max().item()) <= int(self.short_context_exact_threshold):
-            return "short_exact"
-        return "triton"
-
     def _get_cached_rope(self, attn_module, rope_seq_len: int, device, dtype):
         cos_2d, sin_2d = self.get_step_rope(attn_module.rotary_emb, rope_seq_len, device, dtype)
         return cos_2d.unsqueeze(0).unsqueeze(0), sin_2d.unsqueeze(0).unsqueeze(0), cos_2d, sin_2d
@@ -561,103 +503,6 @@ class HSOffloadRuntime:
         self.observe_decode_tensor(layer_idx, "query_states_pre_rope", query_states)
         return query_states
 
-    def _prepare_decode_attention_short_exact(
-        self,
-        attn_module,
-        query_states,
-        query_states_ticket,
-        wait_query_fn,
-        key_states,
-        value_states,
-        position_ids,
-        attention_mask,
-        past_lens,
-        h_gpu_past,
-        rope_apply_fn,
-        project_past_kv_fn=None,
-        compute_dtype=None,
-    ):
-        past_len = int(past_lens.max().item())
-        kv_seq_len = self._decode_kv_seq_len(key_states.size(0), key_states.shape[2], attention_mask, past_lens)
-        rope_seq_len = int(self.position_ids_history.max().item()) + 1
-        cos, sin, cos_2d, sin_2d = self._get_cached_rope(
-            attn_module,
-            rope_seq_len,
-            value_states.device,
-            value_states.dtype,
-        )
-
-        layer_idx = int(attn_module.layer_idx)
-        with nvtx_range(f"HS_KV_ONLY_PROJ_L{layer_idx}"):
-            k_past, v_past = self._project_past_kv_for_decode(
-                attn_module,
-                h_gpu_past,
-                past_len,
-                compute_dtype or value_states.dtype,
-                project_past_kv_fn=project_past_kv_fn,
-            )
-        query_states = self._resolve_decode_query_states(
-            attn_module=attn_module,
-            key_states=key_states,
-            query_states=query_states,
-            query_states_ticket=query_states_ticket,
-            wait_query_fn=wait_query_fn,
-        )
-        query_states, key_states = rope_apply_fn(query_states, key_states, cos, sin, position_ids)
-        past_position_ids = self.position_ids_history[:, :past_len].to(query_states.device)
-        _, k_past = rope_apply_fn(k_past, k_past, cos, sin, past_position_ids)
-
-        full_k = torch.cat([k_past, key_states], dim=2)
-        full_v = torch.cat([v_past, value_states], dim=2)
-        full_k = self._repeat_kv_like_llama(full_k, attn_module.num_key_value_groups)
-        full_v = self._repeat_kv_like_llama(full_v, attn_module.num_key_value_groups)
-
-        attn_weights = torch.matmul(query_states, full_k.transpose(2, 3)) / math.sqrt(attn_module.head_dim)
-        if attention_mask is not None:
-            attn_weights = attn_weights + attention_mask
-        attn_weights = torch.softmax(attn_weights, dim=-1, dtype=torch.float32).to(query_states.dtype)
-        attn_output = torch.matmul(attn_weights, full_v)
-
-        self._decode_backend_stats["fused_decode_calls"] += 1
-        self._decode_backend_stats["short_exact_decode_calls"] += 1
-        if query_states.size(0) > 1:
-            self._decode_backend_stats["batched_fused_decode_calls"] += 1
-
-        self.observe_decode_tensor(layer_idx, "query_states_after_rope", query_states)
-        self.observe_decode_tensor(layer_idx, "key_states_after_rope", key_states)
-        self.observe_decode_tensor(layer_idx, "k_past", k_past)
-        self.observe_decode_tensor(layer_idx, "v_past", v_past)
-        self.observe_decode_tensor(layer_idx, "attn_output", attn_output)
-
-        return HSAttentionRecomputeState(attn_output=attn_output, kv_seq_len=kv_seq_len)
-
-    def _prepare_decode_attention_fused(
-        self,
-        attn_module,
-        query_states,
-        key_states,
-        value_states,
-        position_ids,
-        attention_mask,
-        past_lens,
-        h_gpu_past,
-        rope_apply_fn,
-        project_past_kv_fn=None,
-        compute_dtype=None,
-        compressed_past=None,
-    ):
-        del attn_module, query_states, key_states, value_states, position_ids
-        del attention_mask, past_lens, h_gpu_past, rope_apply_fn, compressed_past
-        if not self._triton_decode_disabled_logged:
-            logger.warning(
-                "[HSOffload] Disabling Triton fused decode backend on the HS decode path because the current "
-                "implementation requires raw W_k/W_v tensors. Falling back to chunked KV rebuild inside the "
-                "controlled K/V projection window."
-            )
-            self._triton_decode_disabled_logged = True
-        self.triton_decode_enabled = False
-        return None
-
     def _maybe_prepare_decode_attention_m3c_v_rebuild(
         self,
         attn_module,
@@ -702,13 +547,31 @@ class HSOffloadRuntime:
             return None
 
         try:
-            score_ret = self._m3_run_compressed_score_kernel_fp16_wk(
-                attn_module=attn_module,
-                compressed_past=compressed_past,
-                query_states=query_states,
-                cos_2d=cos_2d,
-                sin_2d=sin_2d,
-            )
+            use_m4_int4_wk_score = os.environ.get("HS_M4_INT4_WK_SCORE_ATTN", "0") == "1"
+            descriptor_source = os.environ.get("HS_M4_WK_DESCRIPTOR_SOURCE", "synthetic").strip().lower()
+
+            if use_m4_int4_wk_score and descriptor_source == "deepspeed":
+                score_ret = self._m4_run_compressed_score_kernel_ds_int4_wk_asym(
+                    attn_module=attn_module,
+                    compressed_past=compressed_past,
+                    query_states=query_states,
+                    cos_2d=cos_2d,
+                    sin_2d=sin_2d,
+                )
+                if score_ret is None:
+                    raise RuntimeError(
+                        "[M4C] DeepSpeed asymmetric INT4 W_K score path requested but descriptor extraction failed."
+                    )
+                self._decode_backend_stats["m4_int4_wk_score_attn_calls"] += 1
+
+            else:
+                score_ret = self._m3_run_compressed_score_kernel_fp16_wk(
+                    attn_module=attn_module,
+                    compressed_past=compressed_past,
+                    query_states=query_states,
+                    cos_2d=cos_2d,
+                    sin_2d=sin_2d,
+                )
 
             if score_ret is None:
                 return None
@@ -723,13 +586,29 @@ class HSOffloadRuntime:
 
             target_dtype = compute_dtype or value_states.dtype
 
-            v_past, k_tail = self._m3_project_v_past_and_k_tail(
-                attn_module=attn_module,
-                h_gpu_past=h_gpu_past,
-                past_len=past_len,
-                encoded_len=encoded_len,
-                target_dtype=target_dtype,
+            m5b_attn_enabled = (
+                os.environ.get("HS_M5B_ENCODED_VALUE_ATTN", "0") == "1"
+                and layer_idx <= int(os.environ.get("HS_M5B_ENCODED_VALUE_MAX_LAYER", "0"))
             )
+
+            if m5b_attn_enabled:
+                v_tail, k_tail = self._m5_project_v_tail_and_k_tail(
+                    attn_module=attn_module,
+                    h_gpu_past=h_gpu_past,
+                    past_len=past_len,
+                    encoded_len=encoded_len,
+                    target_dtype=target_dtype,
+                )
+                v_past = None
+            else:
+                v_past, k_tail = self._m3_project_v_past_and_k_tail(
+                    attn_module=attn_module,
+                    h_gpu_past=h_gpu_past,
+                    past_len=past_len,
+                    encoded_len=encoded_len,
+                    target_dtype=target_dtype,
+                )
+                v_tail = None
 
             tail_len = past_len - encoded_len
 
@@ -782,13 +661,28 @@ class HSOffloadRuntime:
                 dtype=torch.float32,
             ).to(query_states.dtype)
 
-            full_v = torch.cat([v_past, value_states], dim=2)
-            full_v = self._repeat_kv_like_llama(
-                full_v,
-                attn_module.num_key_value_groups,
-            )
+            if m5b_attn_enabled:
+                attn_output = self._m5b_try_encoded_value_attention_output(
+                    attn_module=attn_module,
+                    compressed_past=compressed_past,
+                    attn_weights=attn_weights,
+                    v_tail=v_tail,
+                    value_states=value_states,
+                    target_dtype=target_dtype,
+                )
 
-            attn_output = torch.matmul(attn_weights, full_v)
+                if attn_output is None:
+                    raise RuntimeError(
+                        "[M5B] encoded value attention path was enabled but returned None."
+                    )
+            else:
+                full_v = torch.cat([v_past, value_states], dim=2)
+                full_v = self._repeat_kv_like_llama(
+                    full_v,
+                    attn_module.num_key_value_groups,
+                )
+
+                attn_output = torch.matmul(attn_weights, full_v)
 
             if os.environ.get("HS_M3C_COMPRESSED_SCORE_V_REBUILD_COMPARE", "1") == "1":
                 # Correctness oracle only. This intentionally materializes full K/V.
@@ -843,20 +737,17 @@ class HSOffloadRuntime:
                 output_max_abs = float(output_diff.max().item())
                 output_mean_abs = float(output_diff.mean().item())
 
-                print(
-                    "[M3CCompressedScoreVRebuild] "
-                    f"layer={layer_idx}, "
-                    f"past_len={past_len}, "
-                    f"encoded_len={encoded_len}, "
-                    f"tail_len={tail_len}, "
-                    f"kv_seq_len={kv_seq_len}, "
-                    f"score_max_abs={score_max_abs:.6e}, "
-                    f"score_mean_abs={score_mean_abs:.6e}, "
-                    f"output_max_abs={output_max_abs:.6e}, "
-                    f"output_mean_abs={output_mean_abs:.6e}, "
-                    f"attn_output_shape={tuple(attn_output.shape)}",
-                    flush=True,
-                )
+                if os.environ.get("HS_DECODE_PATH_VERBOSE", "0") == "1":
+                    print(
+                        "[M3CCompressedScoreVRebuild] "
+                        f"layer={layer_idx}, "
+                        f"past_len={past_len}, "
+                        f"encoded_len={encoded_len}, "
+                        f"tail_len={tail_len}, "
+                        f"kv_seq_len={kv_seq_len}, "
+                        f"attn_output_shape={tuple(attn_output.shape)}",
+                        flush=True,
+                    )
 
                 if (
                     not math.isfinite(score_max_abs)
@@ -880,12 +771,13 @@ class HSOffloadRuntime:
                             "[M3CCompressedScoreVRebuild] output mismatch exceeds tolerance"
                         )
             else:
-                print(
-                    "[M3CCompressedScoreVRebuild] "
-                    f"layer={layer_idx}, past_len={past_len}, encoded_len={encoded_len}, "
-                    f"tail_len={tail_len}, kv_seq_len={kv_seq_len}, "
-                    f"attn_output_shape={tuple(attn_output.shape)}",
-                    flush=True,
+                if os.environ.get("HS_DECODE_PATH_VERBOSE", "0") == "1":
+                    print(
+                        "[M3CCompressedScoreVRebuild] "
+                        f"layer={layer_idx}, past_len={past_len}, encoded_len={encoded_len}, "
+                        f"tail_len={tail_len}, kv_seq_len={kv_seq_len}, "
+                        f"attn_output_shape={tuple(attn_output.shape)}",
+                        flush=True,
                 )
 
             self._decode_backend_stats["m3c_compressed_score_v_rebuild_calls"] += 1
@@ -902,202 +794,6 @@ class HSOffloadRuntime:
                 flush=True,
             )
             if os.environ.get("HS_M3C_COMPRESSED_SCORE_V_REBUILD_STRICT", "0") == "1":
-                raise
-            return None
-
-    def _maybe_prepare_decode_attention_compressed_score(
-        self,
-        attn_module,
-        compressed_past,
-        query_states,
-        key_states,
-        value_states,
-        k_past,
-        v_past,
-        attention_mask,
-        kv_seq_len,
-        cos_2d,
-        sin_2d,
-        output_attentions=False,
-    ):
-        if os.environ.get("HS_M3_COMPRESSED_SCORE_ATTN", "0") != "1":
-            return None
-
-        if output_attentions:
-            return None
-
-        if compressed_past is None:
-            return None
-
-        if str(getattr(compressed_past, "codec_name", "")) != "grouped_asym_int2_outlier":
-            return None
-
-        if query_states.dim() != 4 or key_states.dim() != 4 or value_states.dim() != 4:
-            return None
-
-        if int(query_states.size(0)) != 1 or int(query_states.size(2)) != 1:
-            return None
-
-        layer_idx = int(attn_module.layer_idx)
-        max_layer = int(os.environ.get("HS_M3_COMPRESSED_SCORE_ATTN_MAX_LAYER", "0"))
-        if layer_idx > max_layer:
-            return None
-
-        past_len = int(k_past.size(2))
-        if past_len <= 0:
-            return None
-
-        try:
-            score_ret = self._m3_run_compressed_score_kernel_fp16_wk(
-                attn_module=attn_module,
-                compressed_past=compressed_past,
-                query_states=query_states,
-                cos_2d=cos_2d,
-                sin_2d=sin_2d,
-            )
-
-            if score_ret is None:
-                return None
-
-            scores_encoded, encoded_len = score_ret
-
-            if encoded_len > past_len:
-                raise RuntimeError(
-                    f"[M3CompressedScoreAttn] encoded_len exceeds past_len: {encoded_len} > {past_len}"
-                )
-
-            # Handle active tail tokens that are not encoded chunks yet.
-            # For now, tail scores are computed from rebuilt k_past.
-            if encoded_len < past_len:
-                k_tail = k_past[:, :, encoded_len:past_len, :]
-                k_tail = self._repeat_kv_like_llama(k_tail, attn_module.num_key_value_groups)
-                scores_tail = torch.matmul(
-                    query_states,
-                    k_tail.transpose(2, 3),
-                )[0, :, 0, :].float() / math.sqrt(attn_module.head_dim)
-
-                scores_past = torch.cat(
-                    [scores_encoded.float(), scores_tail.float()],
-                    dim=-1,
-                )
-            else:
-                scores_past = scores_encoded.float()
-
-            current_k = self._repeat_kv_like_llama(
-                key_states,
-                attn_module.num_key_value_groups,
-            )
-
-            scores_current = torch.matmul(
-                query_states,
-                current_k.transpose(2, 3),
-            )[0, :, 0, :].float() / math.sqrt(attn_module.head_dim)
-
-            scores_full = torch.cat(
-                [scores_past, scores_current],
-                dim=-1,
-            ).view(1, attn_module.num_heads, 1, kv_seq_len)
-
-            if attention_mask is not None:
-                scores_full = scores_full + attention_mask.float()
-
-            attn_weights = torch.softmax(
-                scores_full,
-                dim=-1,
-                dtype=torch.float32,
-            ).to(query_states.dtype)
-
-            full_v = torch.cat([v_past, value_states], dim=2)
-            full_v = self._repeat_kv_like_llama(
-                full_v,
-                attn_module.num_key_value_groups,
-            )
-
-            attn_output = torch.matmul(attn_weights, full_v)
-
-            if os.environ.get("HS_M3_COMPRESSED_SCORE_ATTN_COMPARE", "1") == "1":
-                full_k_ref = torch.cat([k_past, key_states], dim=2)
-                full_k_ref = self._repeat_kv_like_llama(
-                    full_k_ref,
-                    attn_module.num_key_value_groups,
-                )
-
-                scores_ref = torch.matmul(
-                    query_states,
-                    full_k_ref.transpose(2, 3),
-                ).float() / math.sqrt(attn_module.head_dim)
-
-                if attention_mask is not None:
-                    scores_ref_masked = scores_ref + attention_mask.float()
-                else:
-                    scores_ref_masked = scores_ref
-
-                attn_weights_ref = torch.softmax(
-                    scores_ref_masked,
-                    dim=-1,
-                    dtype=torch.float32,
-                ).to(query_states.dtype)
-
-                attn_output_ref = torch.matmul(attn_weights_ref, full_v)
-
-                score_diff = (
-                    scores_full.float() - scores_ref_masked.float()
-                ).abs()
-
-                output_diff = (
-                    attn_output.float() - attn_output_ref.float()
-                ).abs()
-
-                score_max_abs = float(score_diff.max().item())
-                score_mean_abs = float(score_diff.mean().item())
-                output_max_abs = float(output_diff.max().item())
-                output_mean_abs = float(output_diff.mean().item())
-
-                print(
-                    "[M3CompressedScoreAttn] "
-                    f"layer={layer_idx}, "
-                    f"past_len={past_len}, "
-                    f"encoded_len={encoded_len}, "
-                    f"kv_seq_len={kv_seq_len}, "
-                    f"score_max_abs={score_max_abs:.6e}, "
-                    f"score_mean_abs={score_mean_abs:.6e}, "
-                    f"output_max_abs={output_max_abs:.6e}, "
-                    f"output_mean_abs={output_mean_abs:.6e}, "
-                    f"attn_output_shape={tuple(attn_output.shape)}",
-                    flush=True,
-                )
-
-                atol = float(os.environ.get("HS_M3_COMPRESSED_SCORE_ATTN_ATOL", "5e-2"))
-                if output_max_abs > atol:
-                    print(
-                        "[M3CompressedScoreAttn] WARNING: output mismatch exceeds tolerance "
-                        f"output_max_abs={output_max_abs:.6e}, atol={atol:.6e}",
-                        flush=True,
-                    )
-                    if os.environ.get("HS_M3_COMPRESSED_SCORE_ATTN_STRICT", "0") == "1":
-                        raise RuntimeError(
-                            "[M3CompressedScoreAttn] output mismatch exceeds tolerance"
-                        )
-            else:
-                print(
-                    "[M3CompressedScoreAttn] "
-                    f"layer={layer_idx}, past_len={past_len}, encoded_len={encoded_len}, "
-                    f"kv_seq_len={kv_seq_len}, attn_output_shape={tuple(attn_output.shape)}",
-                    flush=True,
-                )
-
-            return HSAttentionRecomputeState(
-                attn_output=attn_output,
-                kv_seq_len=kv_seq_len,
-            )
-
-        except Exception as exc:
-            print(
-                "[M3CompressedScoreAttn] ERROR: falling back to rebuild path: "
-                f"{type(exc).__name__}: {exc}",
-                flush=True,
-            )
-            if os.environ.get("HS_M3_COMPRESSED_SCORE_ATTN_STRICT", "0") == "1":
                 raise
             return None
         
@@ -1238,27 +934,6 @@ class HSOffloadRuntime:
 
         past_position_ids = self.position_ids_history[:, :past_len].to(query_states.device)
         _, k_past = rope_apply_fn(k_past, k_past, cos, sin, past_position_ids)
-
-        m3_state = self._maybe_prepare_decode_attention_compressed_score(
-            attn_module=attn_module,
-            compressed_past=compressed_past,
-            query_states=query_states,
-            key_states=key_states,
-            value_states=value_states,
-            k_past=k_past,
-            v_past=v_past,
-            attention_mask=attention_mask,
-            kv_seq_len=kv_seq_len,
-            cos_2d=cos_2d,
-            sin_2d=sin_2d,
-            output_attentions=output_attentions,
-        )
-
-        if m3_state is not None:
-            self.observe_decode_tensor(layer_idx, "k_past", k_past)
-            self.observe_decode_tensor(layer_idx, "v_past", v_past)
-            self.observe_decode_tensor(layer_idx, "attn_output", m3_state.attn_output)
-            return m3_state
 
         self.observe_decode_tensor(layer_idx, "k_past", k_past)
         self.observe_decode_tensor(layer_idx, "v_past", v_past)
@@ -1541,6 +1216,54 @@ class HSOffloadRuntime:
             )
 
         return v_past, k_tail
+    
+    def _m5_project_v_tail_and_k_tail(
+        self,
+        attn_module,
+        h_gpu_past: torch.Tensor,
+        past_len: int,
+        encoded_len: int,
+        target_dtype,
+    ):
+        if encoded_len < 0 or encoded_len > past_len:
+            raise RuntimeError(
+                f"[M5B] invalid encoded_len={encoded_len}, past_len={past_len}."
+            )
+
+        batch_size = int(h_gpu_past.size(0))
+        device = h_gpu_past.device
+        target_dtype = target_dtype or h_gpu_past.dtype
+        tail_len = int(past_len - encoded_len)
+
+        if tail_len <= 0:
+            empty_shape = (
+                batch_size,
+                attn_module.num_key_value_heads,
+                0,
+                attn_module.head_dim,
+            )
+            return (
+                torch.empty(empty_shape, device=device, dtype=target_dtype),
+                torch.empty(empty_shape, device=device, dtype=target_dtype),
+            )
+
+        h_tail = h_gpu_past[:, encoded_len:past_len, :]
+
+        k_tail = self._m3_project_hidden_with_projection(
+            attn_module=attn_module,
+            hidden_states=h_tail,
+            proj_name="k_proj",
+            target_dtype=target_dtype,
+        )
+
+        v_tail = self._m3_project_hidden_with_projection(
+            attn_module=attn_module,
+            hidden_states=h_tail,
+            proj_name="v_proj",
+            target_dtype=target_dtype,
+        )
+
+        return v_tail, k_tail
 
     def _m3_run_compressed_score_kernel_fp16_wk(
         self,
@@ -1641,6 +1364,622 @@ class HSOffloadRuntime:
         )
 
         return scores, encoded_len
+    
+    def _m4_run_compressed_score_kernel_ds_int4_wk_asym(
+        self,
+        attn_module,
+        compressed_past,
+        query_states,
+        cos_2d,
+        sin_2d,
+    ):
+        import _grouped_asym_int2_outlier_cuda as ext
+
+        if compressed_past is None:
+            return None
+
+        if str(getattr(compressed_past, "codec_name", "")) != "grouped_asym_int2_outlier":
+            return None
+
+        if query_states.dim() != 4:
+            return None
+
+        if int(query_states.size(0)) != 1 or int(query_states.size(2)) != 1:
+            return None
+
+        chunks = compressed_past.chunks_by_batch[0]
+        if not chunks:
+            return None
+
+        encoded_len = max(int(c.token_start) + int(c.token_len) for c in chunks)
+        if encoded_len <= 0:
+            return None
+
+        device = query_states.device
+
+        payload_lens = [int(c.payload.numel()) for c in chunks]
+        if len(set(payload_lens)) != 1:
+            raise RuntimeError(
+                f"[M4C] non-uniform payload sizes are not supported yet: {payload_lens}"
+            )
+
+        payloads = torch.stack(
+            [c.payload.contiguous() for c in chunks],
+            dim=0,
+        ).contiguous()
+
+        token_starts = torch.tensor(
+            [int(c.token_start) for c in chunks],
+            device=device,
+            dtype=torch.int32,
+        )
+
+        token_lens = torch.tensor(
+            [int(c.token_len) for c in chunks],
+            device=device,
+            dtype=torch.int32,
+        )
+
+        token_positions = self.position_ids_history[0, :encoded_len].to(
+            device=device,
+            dtype=torch.long,
+        ).contiguous()
+
+        q_rope = query_states[0, :, 0, :].to(torch.float16).contiguous()
+
+        desc = self._m4_get_deepspeed_wk_asym_descriptor_from_deconcat(
+            attn_module=attn_module,
+            device=device,
+        )
+
+        if desc is None:
+            return None
+
+        wk_q_packed, wk_scale, wk_min, wk_group_size = desc
+
+        cos_2d = cos_2d.to(device=device, dtype=torch.float16).contiguous()
+        sin_2d = sin_2d.to(device=device, dtype=torch.float16).contiguous()
+
+        scores = ext.score_ds_int4_wk_asym(
+            payloads,
+            token_starts,
+            token_lens,
+            token_positions,
+            q_rope,
+            wk_q_packed,
+            wk_scale,
+            wk_min,
+            cos_2d,
+            sin_2d,
+            int(encoded_len),
+            int(compressed_past.hidden_dim),
+            int(compressed_past.group_size),
+            int(compressed_past.outlier_k),
+            int(attn_module.num_heads),
+            int(attn_module.num_key_value_heads),
+            int(attn_module.head_dim),
+            int(wk_group_size),
+            float(1.0 / math.sqrt(attn_module.head_dim)),
+        )
+
+        return scores, encoded_len
+    
+    def _m5_weighted_hidden_sum_kernel(
+        self,
+        compressed_past,
+        attn_weights,
+    ):
+        import _grouped_asym_int2_outlier_cuda as ext
+
+        if compressed_past is None:
+            return None, 0
+
+        if str(getattr(compressed_past, "codec_name", "")) != "grouped_asym_int2_outlier":
+            return None, 0
+
+        if attn_weights is None or attn_weights.dim() != 4:
+            return None, 0
+
+        if int(attn_weights.size(0)) != 1 or int(attn_weights.size(2)) != 1:
+            return None, 0
+
+        chunks = compressed_past.chunks_by_batch[0]
+        if not chunks:
+            return None, 0
+
+        encoded_len = max(int(c.token_start) + int(c.token_len) for c in chunks)
+        if encoded_len <= 0:
+            return None, 0
+
+        device = attn_weights.device
+
+        payload_lens = [int(c.payload.numel()) for c in chunks]
+        if len(set(payload_lens)) != 1:
+            raise RuntimeError(
+                f"[M5WeightedHidden] non-uniform payload sizes are not supported yet: {payload_lens}"
+            )
+
+        payloads = torch.stack(
+            [c.payload.contiguous() for c in chunks],
+            dim=0,
+        ).contiguous()
+
+        token_starts = torch.tensor(
+            [int(c.token_start) for c in chunks],
+            device=device,
+            dtype=torch.int32,
+        )
+
+        token_lens = torch.tensor(
+            [int(c.token_len) for c in chunks],
+            device=device,
+            dtype=torch.int32,
+        )
+
+        alpha_encoded = attn_weights[0, :, 0, :encoded_len].float().contiguous()
+
+        z_kernel = ext.weighted_hidden_sum(
+            payloads,
+            token_starts,
+            token_lens,
+            alpha_encoded,
+            int(encoded_len),
+            int(compressed_past.hidden_dim),
+            int(compressed_past.group_size),
+            int(compressed_past.outlier_k),
+        )
+
+        return z_kernel, int(encoded_len)
+            
+    def _m5b_project_weighted_hidden_to_value_output(
+        self,
+        attn_module,
+        z_hidden: torch.Tensor,
+        target_dtype,
+    ):
+        if z_hidden is None or z_hidden.dim() != 2:
+            raise RuntimeError(
+                f"[M5B] z_hidden must be [num_heads, hidden_dim], got {None if z_hidden is None else tuple(z_hidden.shape)}"
+            )
+
+        device = z_hidden.device
+        num_heads = int(attn_module.num_heads)
+        num_kv_heads = int(attn_module.num_key_value_heads)
+        head_dim = int(attn_module.head_dim)
+        hidden_dim = int(z_hidden.size(1))
+        num_kv_groups = int(attn_module.num_key_value_groups)
+
+        if int(z_hidden.size(0)) != num_heads:
+            raise RuntimeError(
+                f"[M5B] z_hidden heads mismatch: {int(z_hidden.size(0))} != {num_heads}"
+            )
+
+        wv = self._m3_materialize_projection_weight(
+            attn_module=attn_module,
+            proj_name="v_proj",
+            device=device,
+            dtype=target_dtype or torch.float16,
+        )
+
+        expected_shape = (num_kv_heads * head_dim, hidden_dim)
+        if tuple(wv.shape) != expected_shape:
+            raise RuntimeError(
+                f"[M5B] v_proj weight shape mismatch: {tuple(wv.shape)} != {expected_shape}"
+            )
+
+        wv = wv.view(num_kv_heads, head_dim, hidden_dim).contiguous()
+
+        head_to_kv = (
+            torch.arange(num_heads, device=device, dtype=torch.long)
+            // max(1, num_kv_groups)
+        )
+
+        wv_by_head = wv.index_select(0, head_to_kv).float()
+        z = z_hidden.float()
+
+        encoded_out = torch.einsum("nh,ndh->nd", z, wv_by_head)
+
+        return encoded_out.view(1, num_heads, 1, head_dim).to(
+            dtype=target_dtype or torch.float16
+        )
+    
+    def _m5c_project_weighted_hidden_to_value_output_ds_int4(
+        self,
+        attn_module,
+        z_hidden: torch.Tensor,
+        target_dtype,
+    ):
+        import _grouped_asym_int2_outlier_cuda as ext
+
+        if z_hidden is None or z_hidden.dim() != 2:
+            raise RuntimeError(
+                f"[M5C] z_hidden must be [num_heads, hidden_dim], got "
+                f"{None if z_hidden is None else tuple(z_hidden.shape)}"
+            )
+
+        device = z_hidden.device
+        num_heads = int(attn_module.num_heads)
+        num_kv_heads = int(attn_module.num_key_value_heads)
+        head_dim = int(attn_module.head_dim)
+        hidden_dim = int(z_hidden.size(1))
+
+        if int(z_hidden.size(0)) != num_heads:
+            raise RuntimeError(
+                f"[M5C] z_hidden heads mismatch: {int(z_hidden.size(0))} != {num_heads}"
+            )
+
+        desc = self._get_deepspeed_asym_int4_projection_descriptor_from_deconcat(
+            attn_module=attn_module,
+            proj_name="v_proj",
+            device=device,
+        )
+
+        if desc is None:
+            raise RuntimeError("[M5C] failed to extract DeepSpeed asymmetric INT4 v_proj descriptor")
+
+        v_q_packed, v_scale, v_min, v_group_size = desc
+
+        out = ext.weighted_hidden_to_value_ds_int4(
+            z_hidden.float().contiguous(),
+            v_q_packed,
+            v_scale,
+            v_min,
+            int(hidden_dim),
+            int(num_heads),
+            int(num_kv_heads),
+            int(head_dim),
+            int(v_group_size),
+        )
+
+        return out.view(1, num_heads, 1, head_dim).to(dtype=target_dtype or torch.float16)
+
+    def _m5b_try_encoded_value_attention_output(
+        self,
+        attn_module,
+        compressed_past,
+        attn_weights,
+        v_tail,
+        value_states,
+        target_dtype,
+    ):
+        if os.environ.get("HS_M5B_ENCODED_VALUE_ATTN", "0") != "1":
+            return None
+
+        layer_idx = int(attn_module.layer_idx)
+        max_layer = int(os.environ.get("HS_M5B_ENCODED_VALUE_MAX_LAYER", "0"))
+        if layer_idx > max_layer:
+            return None
+
+        z_hidden, encoded_len = self._m5_weighted_hidden_sum_kernel(
+            compressed_past=compressed_past,
+            attn_weights=attn_weights,
+        )
+
+        if z_hidden is None or encoded_len <= 0:
+            return None
+
+        if os.environ.get("HS_M5C_DS_INT4_WV_PROJ", "0") == "1":
+            encoded_out = self._m5c_project_weighted_hidden_to_value_output_ds_int4(
+                attn_module=attn_module,
+                z_hidden=z_hidden,
+                target_dtype=target_dtype,
+            )
+            self._decode_backend_stats["m5c_ds_int4_wv_proj_calls"] += 1
+        else:
+            encoded_out = self._m5b_project_weighted_hidden_to_value_output(
+                attn_module=attn_module,
+                z_hidden=z_hidden,
+                target_dtype=target_dtype,
+            )
+
+        tail_current_v = torch.cat([v_tail, value_states], dim=2)
+        tail_current_v = self._repeat_kv_like_llama(
+            tail_current_v,
+            attn_module.num_key_value_groups,
+        )
+
+        tail_current_weights = attn_weights[:, :, :, encoded_len:]
+
+        if int(tail_current_weights.size(-1)) != int(tail_current_v.size(2)):
+            raise RuntimeError(
+                "[M5B] tail/current length mismatch: "
+                f"weights={int(tail_current_weights.size(-1))}, "
+                f"v={int(tail_current_v.size(2))}"
+            )
+
+        tail_current_out = torch.matmul(
+            tail_current_weights,
+            tail_current_v,
+        )
+
+        attn_output = encoded_out + tail_current_out
+
+        self._decode_backend_stats["m5b_encoded_value_attn_calls"] += 1
+
+        return attn_output
+    
+    def _get_deepspeed_asym_int4_projection_descriptor_from_deconcat(
+        self,
+        attn_module,
+        proj_name: str,
+        device,
+    ):
+        layer_idx = int(attn_module.layer_idx)
+        proj_name = str(proj_name)
+
+        if proj_name not in ("k_proj", "v_proj"):
+            raise RuntimeError(f"[M5C] unsupported proj_name={proj_name!r}")
+
+        cache_key = (
+            "deepspeed_asym_projection",
+            proj_name,
+            layer_idx,
+            str(device),
+            int(attn_module.num_key_value_heads),
+            int(attn_module.head_dim),
+        )
+
+        cached = self._m4_wk_int4_cache.get(cache_key)
+        if cached is not None:
+            return cached
+
+        proj = getattr(attn_module, proj_name, None)
+        p = getattr(proj, "weight", None)
+
+        if p is None:
+            return None
+
+        if not bool(getattr(p, "weight_quantized", False)):
+            return None
+
+        if not hasattr(p, "deconcat"):
+            return None
+
+        q_view, q_scale, q_min = p.deconcat(p)
+
+        out_dim = int(attn_module.num_key_value_heads * attn_module.head_dim)
+        hidden_dim = int(self.config.hidden_dim)
+
+        q_uint8 = q_view.contiguous().view(torch.uint8)
+
+        expected_q_numel = out_dim * (hidden_dim // 2)
+        if int(q_uint8.numel()) != expected_q_numel:
+            raise RuntimeError(
+                f"[M5C] DeepSpeed {proj_name} qweight size mismatch: "
+                f"q_uint8.numel={int(q_uint8.numel())}, expected={expected_q_numel}, "
+                f"q_view_shape={tuple(q_view.shape)}, q_view_dtype={q_view.dtype}"
+            )
+
+        q_packed = q_uint8.view(out_dim, hidden_dim // 2).contiguous()
+
+        scale_numel = int(q_scale.numel())
+        min_numel = int(q_min.numel())
+
+        if scale_numel != min_numel:
+            raise RuntimeError(
+                f"[M5C] DeepSpeed {proj_name} scale/min numel mismatch: {scale_numel} != {min_numel}"
+            )
+
+        if scale_numel % out_dim != 0:
+            raise RuntimeError(
+                f"[M5C] DeepSpeed {proj_name} scale numel={scale_numel} "
+                f"is not divisible by out_dim={out_dim}"
+            )
+
+        num_groups = scale_numel // out_dim
+        if hidden_dim % num_groups != 0:
+            raise RuntimeError(
+                f"[M5C] Cannot infer group_size for {proj_name}: "
+                f"hidden_dim={hidden_dim}, num_groups={num_groups}"
+            )
+
+        group_size = hidden_dim // num_groups
+
+        q_packed = q_packed.to(device=device, dtype=torch.uint8, non_blocking=True).contiguous()
+        q_scale = q_scale.contiguous().view(out_dim, num_groups).to(
+            device=device,
+            dtype=torch.float16,
+            non_blocking=True,
+        ).contiguous()
+        q_min = q_min.contiguous().view(out_dim, num_groups).to(
+            device=device,
+            dtype=torch.float16,
+            non_blocking=True,
+        ).contiguous()
+
+        print(
+            "[M5CDeepSpeedDescriptor] deconcat ACCEPT "
+            f"layer={layer_idx}, "
+            f"proj={proj_name}, "
+            f"q_packed_shape={tuple(q_packed.shape)}, "
+            f"scale_shape={tuple(q_scale.shape)}, "
+            f"min_shape={tuple(q_min.shape)}, "
+            f"group_size={group_size}",
+            flush=True,
+        )
+
+        if os.environ.get("HS_M5C_DS_V_DECONCAT_VALIDATE", "0") == "1":
+            ref = self._m3_materialize_projection_weight(
+                attn_module=attn_module,
+                proj_name=proj_name,
+                device=device,
+                dtype=torch.float16,
+            ).contiguous()
+
+            q_view2, q_scale2, q_min2 = p.deconcat(p)
+
+            deq = p.dequantizer.dequantize(
+                q_view2.view(torch.uint8),
+                q_scale2,
+                q_min2,
+            ).to(device=device, dtype=torch.float16).contiguous()
+
+            deq = deq.view_as(ref)
+
+            diff = (deq.float() - ref.float()).abs()
+            max_abs = float(diff.max().item())
+            mean_abs = float(diff.mean().item())
+
+            print(
+                "[M5CDeepSpeedDescriptor] deconcat validation "
+                f"layer={layer_idx}, proj={proj_name}, "
+                f"max_abs={max_abs:.6e}, mean_abs={mean_abs:.6e}",
+                flush=True,
+            )
+
+            atol = float(os.environ.get("HS_M5C_DS_V_DECONCAT_VALIDATE_ATOL", "2e-2"))
+            if not math.isfinite(max_abs) or max_abs > atol:
+                raise RuntimeError(
+                    "[M5CDeepSpeedDescriptor] deconcat validation failed "
+                    f"layer={layer_idx}, proj={proj_name}, max_abs={max_abs:.6e}, atol={atol:.6e}"
+                )
+
+        desc = (q_packed, q_scale, q_min, int(group_size))
+        self._m4_wk_int4_cache[cache_key] = desc
+        return desc
+
+    def _m4_get_deepspeed_wk_asym_descriptor_from_deconcat(
+        self,
+        attn_module,
+        device,
+    ):
+        layer_idx = int(attn_module.layer_idx)
+
+        cache_key = (
+            "deepspeed_asym_wk",
+            layer_idx,
+            str(device),
+            int(attn_module.num_key_value_heads),
+            int(attn_module.head_dim),
+        )
+
+        cached = self._m4_wk_int4_cache.get(cache_key)
+        if cached is not None:
+            return cached
+
+        k_proj = getattr(attn_module, "k_proj", None)
+        p = getattr(k_proj, "weight", None)
+
+        if p is None:
+            return None
+
+        if not bool(getattr(p, "weight_quantized", False)):
+            return None
+
+        if not hasattr(p, "deconcat"):
+            return None
+
+        q_view, q_scale, q_min = p.deconcat(p)
+
+        out_dim = int(attn_module.num_key_value_heads * attn_module.head_dim)
+        hidden_dim = int(self.config.hidden_dim)
+
+        q_uint8 = q_view.contiguous().view(torch.uint8)
+
+        expected_q_numel = out_dim * (hidden_dim // 2)
+        if int(q_uint8.numel()) != expected_q_numel:
+            raise RuntimeError(
+                "[M4C] DeepSpeed qweight size mismatch: "
+                f"q_uint8.numel={int(q_uint8.numel())}, expected={expected_q_numel}, "
+                f"q_view_shape={tuple(q_view.shape)}, q_view_dtype={q_view.dtype}"
+            )
+
+        q_packed = q_uint8.view(out_dim, hidden_dim // 2).contiguous()
+
+        scale_numel = int(q_scale.numel())
+        min_numel = int(q_min.numel())
+
+        if scale_numel != min_numel:
+            raise RuntimeError(
+                f"[M4C] DeepSpeed scale/min numel mismatch: {scale_numel} != {min_numel}"
+            )
+
+        if scale_numel % out_dim != 0:
+            raise RuntimeError(
+                f"[M4C] DeepSpeed scale numel={scale_numel} is not divisible by out_dim={out_dim}"
+            )
+
+        num_groups = scale_numel // out_dim
+        if hidden_dim % num_groups != 0:
+            raise RuntimeError(
+                f"[M4C] Cannot infer group_size from hidden_dim={hidden_dim}, num_groups={num_groups}"
+            )
+
+        group_size = hidden_dim // num_groups
+
+        q_scale = q_scale.contiguous().view(out_dim, num_groups).to(
+            device=device,
+            dtype=torch.float16,
+            non_blocking=True,
+        )
+        q_min = q_min.contiguous().view(out_dim, num_groups).to(
+            device=device,
+            dtype=torch.float16,
+            non_blocking=True,
+        )
+        q_packed = q_packed.to(
+            device=device,
+            dtype=torch.uint8,
+            non_blocking=True,
+        )
+
+        print(
+            "[M4CDeepSpeedDescriptor] deconcat ACCEPT "
+            f"layer={layer_idx}, "
+            f"q_packed_shape={tuple(q_packed.shape)}, "
+            f"scale_shape={tuple(q_scale.shape)}, "
+            f"min_shape={tuple(q_min.shape)}, "
+            f"group_size={group_size}",
+            flush=True,
+        )
+
+        if os.environ.get("HS_M4_DS_DECONCAT_VALIDATE", "0") == "1":
+            wk_ref = self._m3_materialize_projection_weight(
+                attn_module=attn_module,
+                proj_name="k_proj",
+                device=device,
+                dtype=torch.float16,
+            ).contiguous()
+
+            q_view2, q_scale2, q_min2 = p.deconcat(p)
+
+            wk_deq = p.dequantizer.dequantize(
+                q_view2.view(torch.uint8),
+                q_scale2,
+                q_min2,
+            ).to(device=device, dtype=torch.float16).contiguous()
+
+            wk_deq = wk_deq.view_as(wk_ref)
+
+            diff = (wk_deq.float() - wk_ref.float()).abs()
+            max_abs = float(diff.max().item())
+            mean_abs = float(diff.mean().item())
+
+            print(
+                "[M4CDeepSpeedDescriptor] deconcat validation "
+                f"layer={layer_idx}, "
+                f"max_abs={max_abs:.6e}, "
+                f"mean_abs={mean_abs:.6e}",
+                flush=True,
+            )
+
+            if not math.isfinite(max_abs) or max_abs > float(
+                os.environ.get("HS_M4_DS_DECONCAT_VALIDATE_ATOL", "2e-2")
+            ):
+                raise RuntimeError(
+                    "[M4CDeepSpeedDescriptor] deconcat validation failed "
+                    f"layer={layer_idx}, max_abs={max_abs:.6e}"
+                )
+
+        desc = (
+            q_packed.contiguous(),
+            q_scale.contiguous(),
+            q_min.contiguous(),
+            int(group_size),
+        )
+
+        self._m4_wk_int4_cache[cache_key] = desc
+        return desc
     
     def submit_decode_layer_work(
         self,
@@ -1793,12 +2132,10 @@ class HSOffloadRuntime:
         )
         self.observe_decode_tensor(layer_idx, "attention_mask", attention_mask)
         self.observe_decode_tensor(layer_idx, "h_gpu_past", h_gpu_past[:, :restored_past_len, :])
-        selected_backend = self._select_decode_backend(bsz, past_lens, output_attentions)
         return HSDecodeContext(
             h_gpu_past=h_gpu_past,
             past_lens=past_lens,
             restored_past_len=restored_past_len,
-            selected_backend=selected_backend,
             compressed_past=compressed_past,
         )
 
@@ -1856,45 +2193,6 @@ class HSOffloadRuntime:
         layer_idx = int(attn_module.layer_idx)
         self.observe_decode_tensor(layer_idx, "key_states_pre_rope", key_states)
         self.observe_decode_tensor(layer_idx, "value_states", value_states)
-        selected_backend = context.selected_backend
-        if selected_backend == "short_exact":
-            if not self._short_decode_logged:
-                logger.info(
-                    "[HSOffload] Using short-context exact decode backend on the shared HS decode path "
-                    f"(past_len <= {self.short_context_exact_threshold})."
-                )
-                self._short_decode_logged = True
-            return self._prepare_decode_attention_short_exact(
-                attn_module=attn_module,
-                query_states=query_states,
-                query_states_ticket=query_states_ticket,
-                wait_query_fn=wait_query_fn,
-                key_states=key_states,
-                value_states=value_states,
-                position_ids=position_ids,
-                attention_mask=attention_mask,
-                past_lens=context.past_lens,
-                h_gpu_past=context.h_gpu_past,
-                rope_apply_fn=rope_apply_fn,
-                project_past_kv_fn=project_past_kv_fn,
-                compute_dtype=compute_dtype,
-            )
-        if selected_backend == "triton":
-            fused_state = self._prepare_decode_attention_fused(
-                attn_module=attn_module,
-                query_states=query_states,
-                key_states=key_states,
-                value_states=value_states,
-                position_ids=position_ids,
-                attention_mask=attention_mask,
-                past_lens=context.past_lens,
-                h_gpu_past=context.h_gpu_past,
-                rope_apply_fn=rope_apply_fn,
-                compressed_past=context.compressed_past,
-            )
-            if fused_state is not None:
-                return fused_state
-
         return self._prepare_decode_attention_rebuild(
             attn_module=attn_module,
             query_states=query_states,
@@ -2090,11 +2388,6 @@ class HSOffloadRuntime:
         self._clear_prefetched_restores()
         self._rope_cache_key = None
         self._rope_cache = None
-        self.triton_decode_enabled = self._default_triton_decode_enabled
-        self._triton_decode_logged = False
-        self._triton_decode_disabled_logged = False
-        self._short_decode_logged = False
-        self._batched_decode_rebuild_logged = False
         self._compressed_staging_logged = False
         self._last_completed_decode_past_len = 0
         self._decode_forward_index_in_generation = 0

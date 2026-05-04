@@ -40,49 +40,35 @@ def _make_decode_inputs(batch_size: int, past_len: int, hidden_dim: int = 16, nu
 
 
 def _install_route_recorders(runtime: HSOffloadRuntime, call_log):
-    def _route(name):
-        def _impl(self, **kwargs):
-            call_log.append(name)
-            query_states = kwargs["query_states"]
-            attn_output = kwargs.get("attn_output")
-            if attn_output is None:
-                attn_output = torch.zeros_like(query_states)
-            return HSAttentionRecomputeState(attn_output=attn_output, kv_seq_len=kwargs["attention_mask"].shape[-1])
+    def _impl(self, **kwargs):
+        call_log.append("rebuild")
+        query_states = kwargs["query_states"]
+        attn_output = kwargs.get("attn_output")
+        if attn_output is None:
+            attn_output = torch.zeros_like(query_states)
+        return HSAttentionRecomputeState(attn_output=attn_output, kv_seq_len=kwargs["attention_mask"].shape[-1])
 
-        return MethodType(_impl, runtime)
-
-    runtime._prepare_decode_attention_short_exact = _route("short_exact")
-    runtime._prepare_decode_attention_fused = _route("triton")
-    runtime._prepare_decode_attention_rebuild = _route("rebuild")
+    runtime._prepare_decode_attention_rebuild = MethodType(_impl, runtime)
 
 
 @pytest.mark.parametrize(
-    "policy_mode,batch_size,past_len,allow_batched,output_attentions,expected_route",
+    "batch_size,past_len,output_attentions",
     [
-        ("auto", 1, 8, False, False, "short_exact"),
-        ("auto", 1, 32, False, False, "triton"),
-        ("auto", 1, 32, False, True, "rebuild"),
-        ("auto", 2, 32, False, False, "rebuild"),
-        ("auto", 2, 32, True, False, "triton"),
-        ("rebuild", 1, 32, True, False, "rebuild"),
-        ("short_exact", 2, 32, True, False, "short_exact"),
+        (1, 8, False),
+        (1, 32, False),
+        (1, 32, True),
+        (2, 32, False),
     ],
 )
-def test_prepare_decode_attention_route_dispatch(
+def test_prepare_decode_attention_uses_rebuild_dispatch(
     hs_test_config,
     fake_attn_module,
     rope_apply_fn,
-    policy_mode,
     batch_size,
     past_len,
-    allow_batched,
     output_attentions,
-    expected_route,
 ):
     runtime = HSOffloadRuntime(hs_test_config)
-    runtime.set_decode_backend_policy(policy_mode, short_context_exact_threshold=16)
-    runtime.triton_decode_enabled = True
-    runtime.allow_batched_triton_decode = allow_batched
     runtime.decode_past_len = past_len
     runtime.position_ids_history = (
         torch.arange(past_len + 1, device="cuda", dtype=torch.long).unsqueeze(0).repeat(batch_size, 1)
@@ -128,4 +114,4 @@ def test_prepare_decode_attention_route_dispatch(
     )
 
     assert isinstance(result, HSAttentionRecomputeState)
-    assert call_log == [expected_route]
+    assert call_log == ["rebuild"]

@@ -85,10 +85,10 @@ def test_find_first_trace_divergence_detects_tensor_value_mismatch(tmp_path):
         str(tmp_path),
         rebuild_trace=rebuild_trace,
         fused_trace=fused_trace,
-        rebuild_stats={"short_exact_decode_calls": 1},
-        fused_stats={"triton_kernel_decode_calls": 1},
+        rebuild_stats={"rebuild_decode_calls": 1},
+        fused_stats={"rebuild_decode_calls": 2},
     )
 
     backend_stats = json.loads((tmp_path / "backend_stats.json").read_text())
-    assert backend_stats["rebuild"]["short_exact_decode_calls"] == 1
-    assert backend_stats["fused"]["triton_kernel_decode_calls"] == 1
+    assert backend_stats["rebuild"]["rebuild_decode_calls"] == 1
+    assert backend_stats["fused"]["rebuild_decode_calls"] == 2

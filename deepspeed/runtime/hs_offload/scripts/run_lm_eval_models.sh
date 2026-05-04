@@ -38,8 +38,8 @@ for MODEL_NAME in "${MODELS[@]}"; do
             PROFILE_OUT="${BASE_DIR}/hs_profile_${CODEC_NAME}_coqa_limit5.json"
             OUTPUT_PATH="${BASE_DIR}/hs_profile_${CODEC_NAME}_coqa_limit5_outputs"
 
-            # MODEL_ARGS="pretrained=/home/share/models/${MODEL_NAME},hs_offload=True,hs_device=cpu,hs_codec_name=${CODEC_NAME},short_context_exact_threshold=16,dtype=float16,ds_batch_size=1,cpu_offload=True,pin_memory=1,quant_bits=8,quant_group_size=64"
-            MODEL_ARGS="pretrained=/home/share/models/${MODEL_NAME},hs_offload=True,hs_device=cpu,hs_codec_name=${CODEC_NAME},short_context_exact_threshold=16,dtype=float16,ds_batch_size=1,cpu_offload=True,pin_memory=1"
+            # MODEL_ARGS="pretrained=/home/share/models/${MODEL_NAME},hs_offload=True,hs_device=cpu,hs_codec_name=${CODEC_NAME},dtype=float16,ds_batch_size=1,cpu_offload=True,pin_memory=1,quant_bits=8,quant_group_size=64"
+            MODEL_ARGS="pretrained=/home/share/models/${MODEL_NAME},hs_offload=True,hs_device=cpu,hs_codec_name=${CODEC_NAME},dtype=float16,ds_batch_size=1,cpu_offload=True,pin_memory=1"
 
             if [ -n "${OUTLIER_K}" ]; then
                 MODEL_ARGS="${MODEL_ARGS},hs_outlier_k=${OUTLIER_K}"

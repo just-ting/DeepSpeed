@@ -1,9 +1,8 @@
-"""Run a small HS decode backend crossover microbenchmark.
+"""Run a small HS decode microbenchmark across prompt lengths.
 
 Usage:
-    Launch this script when you want to compare the short route and Triton
-    route under the shared-control-plane HS decode pipeline without polluting
-    `run_model.py`.
+    Launch this script when you want to compare HS decode behavior across
+    prompt lengths without polluting `run_model.py`.
 
 Example:
     PYTHONPATH=third-party/DeepSpeed:third-party/transformers/src \
@@ -137,83 +136,62 @@ def run_crossover(args):
 
     prompt_lens = [int(item.strip()) for item in args.prompt_lens.split(",") if item.strip()]
     results = []
-    original_policy = runtime.decode_backend_policy()
-    original_triton_enabled = runtime.triton_decode_enabled
-    original_allow_batched = runtime.allow_batched_triton_decode
 
     try:
         for target_prompt_len in prompt_lens:
             crossover_inputs = _encode_crossover_inputs(target_prompt_len)
-            policy_inputs_len = int(crossover_inputs.input_ids.shape[1])
-            for policy_mode in ("short_exact", "triton"):
-                runtime.triton_decode_enabled = True
-                runtime.allow_batched_triton_decode = bool(local_batch_size > 1 and policy_mode == "triton")
-                runtime.set_decode_backend_policy(mode=policy_mode)
+            input_len = int(crossover_inputs.input_ids.shape[1])
 
-                total_latencies = []
-                prefill_latencies = []
-                decode_latencies = []
-                decode_throughputs = []
-                last_stats = None
-                last_route = None
+            total_latencies = []
+            prefill_latencies = []
+            decode_latencies = []
+            decode_throughputs = []
+            last_stats = None
+            last_route = None
 
-                for _ in range(args.repeats):
-                    runtime.reset_decode_backend_stats()
-                    set_model_stage(model, "prefill")
-                    get_accelerator().synchronize()
-                    start_time = time.perf_counter()
-                    with torch.no_grad():
-                        output_ids = model.generate(
-                            **crossover_inputs,
-                            max_new_tokens=args.gen_len,
-                            do_sample=False,
-                            num_beams=1,
-                            use_cache=True,
-                        )
-                    get_accelerator().synchronize()
-                    total_latency = time.perf_counter() - start_time
-                    prefill_latency = float(model.__duration__)
-                    decode_latency = max(total_latency - prefill_latency, 0.0)
-                    actual_generated_len = max(int(output_ids.shape[1]) - policy_inputs_len, 0)
-                    decode_generated_tokens = max(actual_generated_len - 1, 0)
-                    decode_throughput = (
-                        args.batch_size * decode_generated_tokens / max(decode_latency, 1e-10)
-                        if decode_generated_tokens > 0 else 0.0
+            for _ in range(args.repeats):
+                runtime.reset_decode_backend_stats()
+                set_model_stage(model, "prefill")
+                get_accelerator().synchronize()
+                start_time = time.perf_counter()
+                with torch.no_grad():
+                    output_ids = model.generate(
+                        **crossover_inputs,
+                        max_new_tokens=args.gen_len,
+                        do_sample=False,
+                        num_beams=1,
+                        use_cache=True,
                     )
-
-                    total_latencies.append(total_latency)
-                    prefill_latencies.append(prefill_latency)
-                    decode_latencies.append(decode_latency)
-                    decode_throughputs.append(decode_throughput)
-                    last_stats = runtime.decode_backend_stats()
-                    if last_stats["short_exact_decode_calls"] > 0:
-                        last_route = "short_exact"
-                    elif last_stats["triton_kernel_decode_calls"] > 0:
-                        last_route = "triton"
-                    elif last_stats["rebuild_decode_calls"] > 0:
-                        last_route = "rebuild"
-                    else:
-                        last_route = "unknown"
-
-                results.append(
-                    {
-                        "prompt_len": target_prompt_len,
-                        "policy_mode": policy_mode,
-                        "observed_route": last_route,
-                        "avg_prefill_latency_s": sum(prefill_latencies) / len(prefill_latencies),
-                        "avg_decode_latency_s": sum(decode_latencies) / len(decode_latencies),
-                        "avg_total_latency_s": sum(total_latencies) / len(total_latencies),
-                        "avg_decode_throughput_toks": sum(decode_throughputs) / len(decode_throughputs),
-                        "backend_stats": last_stats,
-                    }
+                get_accelerator().synchronize()
+                total_latency = time.perf_counter() - start_time
+                prefill_latency = float(model.__duration__)
+                decode_latency = max(total_latency - prefill_latency, 0.0)
+                actual_generated_len = max(int(output_ids.shape[1]) - input_len, 0)
+                decode_generated_tokens = max(actual_generated_len - 1, 0)
+                decode_throughput = (
+                    args.batch_size * decode_generated_tokens / max(decode_latency, 1e-10)
+                    if decode_generated_tokens > 0 else 0.0
                 )
+
+                total_latencies.append(total_latency)
+                prefill_latencies.append(prefill_latency)
+                decode_latencies.append(decode_latency)
+                decode_throughputs.append(decode_throughput)
+                last_stats = runtime.decode_backend_stats()
+                last_route = "rebuild" if last_stats["rebuild_decode_calls"] > 0 else "unknown"
+
+            results.append(
+                {
+                    "prompt_len": target_prompt_len,
+                    "observed_route": last_route,
+                    "avg_prefill_latency_s": sum(prefill_latencies) / len(prefill_latencies),
+                    "avg_decode_latency_s": sum(decode_latencies) / len(decode_latencies),
+                    "avg_total_latency_s": sum(total_latencies) / len(total_latencies),
+                    "avg_decode_throughput_toks": sum(decode_throughputs) / len(decode_throughputs),
+                    "backend_stats": last_stats,
+                }
+            )
     finally:
-        runtime.triton_decode_enabled = original_triton_enabled
-        runtime.allow_batched_triton_decode = original_allow_batched
-        runtime.set_decode_backend_policy(
-            mode=original_policy["mode"],
-            short_context_exact_threshold=original_policy["short_context_exact_threshold"],
-        )
         remove_model_hooks(model)
 
     if args.local_rank == 0:
@@ -221,7 +199,7 @@ def run_crossover(args):
         for row in results:
             print(
                 "[run_hs_backend_crossover] "
-                f"prompt_len={row['prompt_len']}, policy={row['policy_mode']}, route={row['observed_route']}, "
+                f"prompt_len={row['prompt_len']}, route={row['observed_route']}, "
                 f"prefill_s={row['avg_prefill_latency_s']:.6f}, "
                 f"decode_s={row['avg_decode_latency_s']:.6f}, "
                 f"total_s={row['avg_total_latency_s']:.6f}, "

@@ -112,12 +112,6 @@ def get_runtime_profile_summary(runtime):
     return runtime.profiler_summary()
 
 
-def get_runtime_backend_policy(runtime):
-    if runtime is None:
-        return None
-    return runtime.decode_backend_policy()
-
-
 def get_nvme_swapper(model):
     from deepspeed.inference.quantization.utils import get_AsyncPartitionedParameterSwapper
 
@@ -493,11 +487,6 @@ def run_generation(
         torch.cuda.reset_peak_memory_stats(torch.cuda.current_device())
     for _ in range(loops):
         timer.start(sync_func=get_accelerator().synchronize)
-        if hs_offload:
-            runtime = ds_engine.hs_runtime
-            runtime._default_triton_decode_enabled = True
-            runtime.triton_decode_enabled = True
-            runtime.allow_batched_triton_decode = False
         output_ids = run_generate_once()
         prefill_timings.append(model.__duration__)
         per_loop_token_latency_ms.append(list(getattr(model, "_last_token_latency_ms", [])))
@@ -646,7 +635,6 @@ def run_generation(
 
     profile_values = base_profile_payload()
     profile_runtime_summary = get_runtime_profile_summary(runtime)
-    profile_backend_policy = get_runtime_backend_policy(runtime)
     profile_payload = profile_values
     profile_payload["values"].update(
         {
@@ -699,8 +687,6 @@ def run_generation(
         }
     if profile_runtime_summary is not None:
         profile_payload["values"]["hs_runtime"] = profile_runtime_summary
-    if profile_backend_policy is not None:
-        profile_payload["values"]["hs_runtime.decode_backend_policy"] = profile_backend_policy
 
     metrics_payload = {
         "success": True,
@@ -744,8 +730,6 @@ def run_generation(
     }
     if profile_runtime_summary is not None:
         metrics_payload["hs_runtime"] = profile_runtime_summary
-    if profile_backend_policy is not None:
-        metrics_payload["hs_decode_backend_policy"] = profile_backend_policy
     if nvme_swapper is not None:
         metrics_payload["nvme_read_bytes"] = float(getattr(nvme_swapper, "nvme_read_bytes", 0.0))
         metrics_payload["nvme_read_aligned_bytes"] = float(getattr(nvme_swapper, "nvme_read_aligned_bytes", 0.0))
@@ -795,10 +779,7 @@ def run_generation(
             torch.save(trace_snapshot, trace_path)
             write_json(
                 backend_stats_path,
-                {
-                    "decode_backend_policy": profile_backend_policy,
-                    "decode_backend_stats": runtime.decode_backend_stats() if runtime is not None else {},
-                },
+                {"decode_backend_stats": runtime.decode_backend_stats() if runtime is not None else {}},
             )
             write_json(
                 trace_metadata_path,

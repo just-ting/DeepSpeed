@@ -174,6 +174,325 @@ def maybe_mkdir(path_str):
     return path
 
 
+class KVHiddenDumpRecorder:
+    def __init__(
+        self,
+        root_dir: Path,
+        num_layers: int,
+        kv_layer: int,
+        tag: str,
+        dump_kv: bool,
+        dump_hidden: bool,
+        sample_idx: int = 0,
+    ):
+        self.root_dir = Path(root_dir)
+        self.root_dir.mkdir(parents=True, exist_ok=True)
+        self.hidden_dir = self.root_dir / "hidden_dump"
+        self.hidden_dir.mkdir(parents=True, exist_ok=True)
+
+        self.num_layers = int(num_layers)
+        self.kv_layer = int(kv_layer)
+        self.tag = str(tag)
+        self.dump_kv = bool(dump_kv)
+        self.dump_hidden = bool(dump_hidden)
+        self.sample_idx = int(sample_idx)
+
+        if self.kv_layer < 0 or self.kv_layer >= self.num_layers:
+            raise ValueError(
+                f"kv_layer={self.kv_layer} is out of range for num_layers={self.num_layers}"
+            )
+
+        self.capture_generation_idx = 0
+        self.active_generation_idx = 0
+        self.next_step_id = 0
+        self._reset_step_state()
+
+    def _reset_step_state(self):
+        self.current_step_id = None
+        self.current_phase = None
+        self.current_q_len = 0
+        self.current_batch_size = 0
+        self.current_history_tokens = 0
+        self.current_hiddens = None
+
+    def set_generation_index(self, generation_idx: int):
+        self.active_generation_idx = int(generation_idx)
+        self._reset_step_state()
+
+    def _is_active(self) -> bool:
+        return self.active_generation_idx == self.capture_generation_idx
+
+    @staticmethod
+    def _cache_seq_len(cache_obj):
+        if cache_obj is None:
+            return None
+
+        if torch.is_tensor(cache_obj):
+            if cache_obj.dim() >= 5:
+                return int(cache_obj.shape[3])
+            if cache_obj.dim() >= 4:
+                return int(cache_obj.shape[2])
+            return None
+
+        if isinstance(cache_obj, (tuple, list)) and len(cache_obj) > 0 and torch.is_tensor(cache_obj[0]):
+            tensor = cache_obj[0]
+            if tensor.dim() >= 4:
+                return int(tensor.shape[2])
+        return None
+
+    def _infer_history_tokens(self, input_past_key_value, present_key_value, q_len: int, is_decoding_stage: bool) -> int:
+        present_len = self._cache_seq_len(present_key_value)
+        if present_len is not None:
+            return int(present_len)
+
+        input_len = self._cache_seq_len(input_past_key_value)
+        if input_len is None:
+            return int(q_len)
+
+        if torch.is_tensor(input_past_key_value):
+            # KV-offload path passes a preallocated tensor whose seq dimension already includes q_len.
+            return int(input_len)
+
+        if is_decoding_stage:
+            return int(input_len + q_len)
+        return int(q_len)
+
+    def _normalize_hidden(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        sample_idx = min(self.sample_idx, hidden_states.shape[0] - 1)
+        return hidden_states[sample_idx].detach().float().cpu().contiguous()
+
+    def _normalize_present_kv(self, present_key_value):
+        if not isinstance(present_key_value, (tuple, list)) or len(present_key_value) < 2:
+            return None
+
+        k_cache, v_cache = present_key_value[0], present_key_value[1]
+        if not torch.is_tensor(k_cache) or not torch.is_tensor(v_cache):
+            return None
+        if k_cache.dim() != 4 or v_cache.dim() != 4:
+            return None
+
+        sample_idx = min(self.sample_idx, k_cache.shape[0] - 1)
+        k_sample = k_cache[sample_idx].detach().float().cpu().permute(1, 0, 2).contiguous()
+        v_sample = v_cache[sample_idx].detach().float().cpu().permute(1, 0, 2).contiguous()
+        return torch.stack((k_sample, v_sample), dim=1)
+
+    def record_hidden(self, layer_idx: int, hidden_states: torch.Tensor, is_decoding_stage: bool, input_past_key_value):
+        if not self._is_active():
+            return
+
+        if layer_idx == 0 or self.current_hiddens is None:
+            self.current_step_id = int(self.next_step_id)
+            self.next_step_id += 1
+            self.current_phase = "decode" if is_decoding_stage else "prefill"
+            self.current_q_len = int(hidden_states.shape[1])
+            self.current_batch_size = int(hidden_states.shape[0])
+            self.current_history_tokens = self._infer_history_tokens(
+                input_past_key_value,
+                present_key_value=None,
+                q_len=self.current_q_len,
+                is_decoding_stage=is_decoding_stage,
+            )
+            self.current_hiddens = [None] * self.num_layers
+
+        self.current_hiddens[layer_idx] = self._normalize_hidden(hidden_states)
+
+    def record_after_attention(
+        self,
+        layer_idx: int,
+        present_key_value,
+        input_past_key_value,
+        q_len: int,
+        is_decoding_stage: bool,
+    ):
+        if not self._is_active():
+            return
+
+        self.current_history_tokens = self._infer_history_tokens(
+            input_past_key_value,
+            present_key_value=present_key_value,
+            q_len=q_len,
+            is_decoding_stage=is_decoding_stage,
+        )
+
+        if self.dump_kv and layer_idx == self.kv_layer:
+            kv_tensor = self._normalize_present_kv(present_key_value)
+            if kv_tensor is not None:
+                kv_path = self.root_dir / f"{self.tag}_layer{layer_idx}_hist{self.current_history_tokens}.pt"
+                torch.save(
+                    {
+                        "tag": self.tag,
+                        "layer_idx": int(layer_idx),
+                        "step_id": int(self.current_step_id),
+                        "phase": self.current_phase,
+                        "tensor_toks": int(q_len),
+                        "history_tokens": int(self.current_history_tokens),
+                        "batch_size": int(self.current_batch_size),
+                        "sample_idx": int(self.sample_idx),
+                        "kv": kv_tensor,
+                    },
+                    kv_path,
+                )
+
+        if self.dump_hidden and layer_idx == self.num_layers - 1 and self.current_hiddens is not None:
+            ts_ms = int(time.time() * 1000)
+            hidden_path = self.hidden_dir / f"step{self.current_step_id:06d}_toks{self.current_q_len}_ts{ts_ms}.pt"
+            torch.save(
+                {
+                    "step_id": int(self.current_step_id),
+                    "phase": self.current_phase,
+                    "tensor_toks": int(self.current_q_len),
+                    "history_tokens": int(self.current_history_tokens),
+                    "batch_size": int(self.current_batch_size),
+                    "sample_idx": int(self.sample_idx),
+                    "hiddens": self.current_hiddens,
+                },
+                hidden_path,
+            )
+            self._reset_step_state()
+
+
+def _extract_past_key_value_from_attn_call(args, kwargs):
+    if "past_key_value" in kwargs:
+        return kwargs["past_key_value"]
+    if len(args) >= 3:
+        return args[2]
+    return None
+
+
+def _extract_is_decoding_stage_from_attn_call(args, kwargs):
+    if "is_decoding_stage" in kwargs:
+        return bool(kwargs["is_decoding_stage"])
+    if len(args) >= 5:
+        return bool(args[4])
+    return False
+
+
+def attach_kv_hidden_dump_monkey_patch(
+    model,
+    dump_root: Path,
+    tag: str,
+    dump_kv: bool,
+    dump_hidden: bool,
+    kv_layer: int,
+    sample_idx: int = 0,
+):
+    if getattr(model, "_kv_hidden_dump_patched", False):
+        return getattr(model, "_kv_hidden_dump_recorder", None)
+
+    decoder = getattr(model, "model", None)
+    layers = getattr(decoder, "layers", None)
+    if layers is None:
+        raise RuntimeError(
+            "[KVHiddenDump] Expected a LlamaForCausalLM-style model with `.model.layers` for monkey patching."
+        )
+
+    recorder = KVHiddenDumpRecorder(
+        root_dir=Path(dump_root),
+        num_layers=len(layers),
+        kv_layer=kv_layer,
+        tag=tag,
+        dump_kv=dump_kv,
+        dump_hidden=dump_hidden,
+        sample_idx=sample_idx,
+    )
+
+    for layer in layers:
+        attn_module = layer.self_attn
+        original_forward = attn_module.forward
+
+        def patched_forward(self, hidden_states, *args, _original_forward=original_forward, **kwargs):
+            layer_idx = int(getattr(self, "layer_idx", -1))
+            q_len = int(hidden_states.shape[1])
+            input_past_key_value = _extract_past_key_value_from_attn_call(args, kwargs)
+            is_decoding_stage = _extract_is_decoding_stage_from_attn_call(args, kwargs)
+
+            recorder.record_hidden(
+                layer_idx=layer_idx,
+                hidden_states=hidden_states,
+                is_decoding_stage=is_decoding_stage,
+                input_past_key_value=input_past_key_value,
+            )
+
+            outputs = _original_forward(hidden_states, *args, **kwargs)
+            present_key_value = outputs[2] if len(outputs) > 2 else None
+
+            recorder.record_after_attention(
+                layer_idx=layer_idx,
+                present_key_value=present_key_value,
+                input_past_key_value=input_past_key_value,
+                q_len=q_len,
+                is_decoding_stage=is_decoding_stage,
+            )
+            return outputs
+
+        attn_module._kv_hidden_dump_original_forward = original_forward
+        attn_module.forward = patched_forward.__get__(attn_module, attn_module.__class__)
+
+    model._kv_hidden_dump_patched = True
+    model._kv_hidden_dump_recorder = recorder
+    return recorder
+
+def configure_hs_decode_path(args):
+    path = str(args.hs_decode_path)
+    max_layer = str(int(args.hs_decode_path_max_layer))
+
+    if path not in {
+        "rebuild",
+        "compressed-score",
+        "int4-wk-score",
+        "fused-kernel",
+    }:
+        raise ValueError(f"Unknown --hs-decode-path={path!r}")
+
+    # Formal benchmark defaults: no correctness oracle, no shadow, no descriptor validation.
+    os.environ["HS_M3C_COMPRESSED_SCORE_V_REBUILD"] = "0"
+    os.environ["HS_M3C_COMPRESSED_SCORE_V_REBUILD_MAX_LAYER"] = max_layer
+    os.environ["HS_M3C_COMPRESSED_SCORE_V_REBUILD_COMPARE"] = "0"
+    os.environ["HS_M3C_COMPRESSED_SCORE_V_REBUILD_STRICT"] = "0"
+    os.environ["HS_M3C_COMPRESSED_SCORE_V_REBUILD_ATOL"] = "5e-2"
+
+    os.environ["HS_M4_WK_DESCRIPTOR_SOURCE"] = "deepspeed"
+    os.environ["HS_M4_INT4_WK_SCORE_ATTN"] = "0"
+    os.environ["HS_M4_DS_DECONCAT_VALIDATE"] = "0"
+
+    os.environ["HS_M5B_ENCODED_VALUE_ATTN"] = "0"
+    os.environ["HS_M5B_ENCODED_VALUE_MAX_LAYER"] = max_layer
+    os.environ["HS_M5B_ENCODED_VALUE_STRICT"] = "0"
+
+    os.environ["HS_M5C_DS_INT4_WV_PROJ"] = "0"
+    os.environ["HS_M5C_DS_V_DECONCAT_VALIDATE"] = "0"
+
+    os.environ["HS_DECODE_PATH_VERBOSE"] = (
+        "1" if bool(args.hs_decode_path_verbose) else "0"
+    )
+
+    if path == "rebuild":
+        pass
+
+    elif path == "compressed-score":
+        os.environ["HS_M3C_COMPRESSED_SCORE_V_REBUILD"] = "1"
+
+    elif path == "int4-wk-score":
+        os.environ["HS_M3C_COMPRESSED_SCORE_V_REBUILD"] = "1"
+        os.environ["HS_M4_INT4_WK_SCORE_ATTN"] = "1"
+        os.environ["HS_M4_WK_DESCRIPTOR_SOURCE"] = "deepspeed"
+
+    elif path == "fused-kernel":
+        os.environ["HS_M3C_COMPRESSED_SCORE_V_REBUILD"] = "1"
+        os.environ["HS_M4_INT4_WK_SCORE_ATTN"] = "1"
+        os.environ["HS_M4_WK_DESCRIPTOR_SOURCE"] = "deepspeed"
+        os.environ["HS_M5B_ENCODED_VALUE_ATTN"] = "1"
+        os.environ["HS_M5C_DS_INT4_WV_PROJ"] = "1"
+
+    print(
+        "[HSOffload] formal decode path: "
+        f"path={path}, "
+        f"max_layer={max_layer}, "
+        f"verbose={bool(args.hs_decode_path_verbose)}",
+        flush=True,
+    )
+
+
 def write_json(path_str, payload):
     path = Path(path_str)
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -272,12 +591,6 @@ def get_runtime_profile_summary(runtime):
     if runtime is None:
         return None
     return runtime.profiler_summary()
-
-
-def get_runtime_backend_policy(runtime):
-    if runtime is None:
-        return None
-    return runtime.decode_backend_policy()
 
 
 def get_zero_trace_adapter_profile_summary(ds_engine):
@@ -2140,6 +2453,11 @@ def run_generation(
     cpu_q_strict_int4=False,
     cpu_q_async=False,
     cpu_q_async_slots=2,
+    dump_kv=False,
+    dump_hidden=False,
+    dump_layer=0,
+    dump_dir=None,
+    dump_sample_idx=0,
 ):
     # Load tokenizer
     config = get_model_config(model_name)    
@@ -2195,6 +2513,34 @@ def run_generation(
             cpu_q_strict_int4=cpu_q_strict_int4,
             cpu_q_async=cpu_q_async,
             cpu_q_async_slots=cpu_q_async_slots,
+        )
+    dump_requested = bool(dump_kv) or bool(dump_hidden)
+    dump_root = None
+    dump_recorder = None
+    dump_tag = "hcache" if hs_offload else "baseline"
+    if dump_requested:
+        if config.model_type != "llama":
+            raise ValueError("--dump-kv/--dump-hidden currently support only llama models in this runner.")
+        if dump_dir is not None:
+            dump_root = maybe_mkdir(dump_dir)
+        elif artifact_root is not None:
+            dump_root = maybe_mkdir(str(artifact_root / "kv_hidden_dump"))
+        else:
+            dump_root = maybe_mkdir("./kv_hidden_dump")
+        dump_recorder = attach_kv_hidden_dump_monkey_patch(
+            model,
+            dump_root=dump_root,
+            tag=dump_tag,
+            dump_kv=bool(dump_kv),
+            dump_hidden=bool(dump_hidden),
+            kv_layer=int(dump_layer),
+            sample_idx=int(dump_sample_idx),
+        )
+        print(
+            f"[KVHiddenDump] enabled tag={dump_tag}, dump_kv={bool(dump_kv)}, "
+            f"dump_hidden={bool(dump_hidden)}, layer={int(dump_layer)}, "
+            f"sample_idx={int(dump_sample_idx)}, root={dump_root}",
+            flush=True,
         )
     nvme_swapper = get_nvme_swapper(model)
     resident_kv_info = getattr(ds_engine, "_resident_kv_info", {"enabled": False})
@@ -2324,13 +2670,10 @@ def run_generation(
     timer = timers("generate-forward")
     if torch.cuda.is_available():
         torch.cuda.reset_peak_memory_stats(torch.cuda.current_device())
-    for _ in range(loops):
+    for loop_idx in range(loops):
+        if dump_recorder is not None:
+            dump_recorder.set_generation_index(loop_idx)
         timer.start(sync_func=get_accelerator().synchronize)
-        if hs_offload:
-            runtime = ds_engine.hs_runtime
-            runtime._default_triton_decode_enabled = True
-            runtime.triton_decode_enabled = True
-            runtime.allow_batched_triton_decode = False
         output_ids = run_generate_once()
         prefill_timings.append(model.__duration__)
         per_loop_token_latency_ms.append(list(getattr(model, "_last_token_latency_ms", [])))
@@ -2505,7 +2848,6 @@ def run_generation(
 
     profile_values = base_profile_payload()
     profile_runtime_summary = get_runtime_profile_summary(runtime)
-    profile_backend_policy = get_runtime_backend_policy(runtime)
     profile_payload = profile_values
     profile_payload["values"].update(
         {
@@ -2580,8 +2922,6 @@ def run_generation(
         }
     if profile_runtime_summary is not None:
         profile_payload["values"]["hs_runtime"] = profile_runtime_summary
-    if profile_backend_policy is not None:
-        profile_payload["values"]["hs_runtime.decode_backend_policy"] = profile_backend_policy
 
     metrics_payload = {
         "success": True,
@@ -2636,8 +2976,6 @@ def run_generation(
     }
     if profile_runtime_summary is not None:
         metrics_payload["hs_runtime"] = profile_runtime_summary
-    if profile_backend_policy is not None:
-        metrics_payload["hs_decode_backend_policy"] = profile_backend_policy
     if nvme_swapper is not None:
         metrics_payload["nvme_read_bytes"] = float(getattr(nvme_swapper, "nvme_read_bytes", 0.0))
         metrics_payload["nvme_read_aligned_bytes"] = float(getattr(nvme_swapper, "nvme_read_aligned_bytes", 0.0))
@@ -2687,10 +3025,7 @@ def run_generation(
             torch.save(trace_snapshot, trace_path)
             write_json(
                 backend_stats_path,
-                {
-                    "decode_backend_policy": profile_backend_policy,
-                    "decode_backend_stats": runtime.decode_backend_stats() if runtime is not None else {},
-                },
+                {"decode_backend_stats": runtime.decode_backend_stats() if runtime is not None else {}},
             )
             write_json(
                 trace_metadata_path,
@@ -2702,6 +3037,47 @@ def run_generation(
             )
             metrics_payload["decode_trace_dir"] = str(trace_root)
             write_json(metrics_path, metrics_payload)
+
+    if dump_root is not None:
+        dump_metadata_path = Path(dump_root) / "dump_manifest.json"
+        write_text(
+            Path(dump_root) / f"{dump_tag}_generated_text.txt",
+            build_generated_text_report(full_texts, generated_texts, effective_prompt_lens_list),
+        )
+        write_json(
+            Path(dump_root) / f"{dump_tag}_generated_token_ids.json",
+            {
+                "tag": dump_tag,
+                "model": model_name,
+                "prompt_mode": prompt_mode,
+                "padded_prompt_len": int(padded_prompt_len),
+                "effective_prompt_lens": effective_prompt_lens_list,
+                "prompt_token_ids": prompt_token_ids,
+                "sequence_token_ids": sequence_token_ids,
+                "generated_token_ids": generated_token_ids,
+            },
+        )
+        write_json(
+            dump_metadata_path,
+            {
+                "tag": dump_tag,
+                "model": model_name,
+                "dump_kv": bool(dump_kv),
+                "dump_hidden": bool(dump_hidden),
+                "dump_layer": int(dump_layer),
+                "dump_sample_idx": int(dump_sample_idx),
+                "prompt_mode": prompt_mode,
+                "batch_size": int(batch_size),
+                "prompt_len": int(prompt_len),
+                "padded_prompt_len": int(padded_prompt_len),
+                "effective_prompt_lens": effective_prompt_lens_list,
+                "gen_len": int(gen_len),
+                "actual_generated_len": int(actual_generated_len),
+                "loops": int(loops),
+                "captured_generation_idx": 0,
+                "hidden_dump_dir": str(Path(dump_root) / "hidden_dump"),
+            },
+        )
 
     if runtime is not None and decode_trace_recorder is not None:
         runtime.clear_decode_observer()
@@ -2797,94 +3173,35 @@ if __name__ == "__main__":
         ),
     )
     parser.add_argument(
-        "--hs-m3-score-shadow",
-        action="store_true",
+        "--hs-decode-path",
+        type=str,
+        default="rebuild",
+        choices=[
+            "rebuild",
+            "compressed-score",
+            "int4-wk-score",
+            "fused-kernel",
+        ],
         help=(
-            "Run M3 compressed score shadow kernel once and compare against the existing "
-            "rebuild-path attention scores. Does not change model outputs."
+            "Formal HS decode path. "
+            "rebuild = full K/V rebuild baseline; "
+            "compressed-score = compressed hidden + FP16 W_K score + V rebuild; "
+            "int4-wk-score = compressed hidden + DeepSpeed INT4 W_K score + V rebuild; "
+            "fused-kernel = INT4 W_K score + weighted hidden + INT4 W_V value output."
         ),
     )
+
     parser.add_argument(
-        "--hs-m3-score-shadow-max-layer",
+        "--hs-decode-path-max-layer",
         type=int,
-        default=0,
-        help="Largest layer index allowed to run M3 score shadow. Default 0 means only layer 0.",
+        default=39,
+        help="Largest layer index to enable the selected formal HS decode path.",
     )
+
     parser.add_argument(
-        "--hs-m3-score-shadow-strict",
+        "--hs-decode-path-verbose",
         action="store_true",
-        help="Raise if M3 score shadow check fails.",
-    )
-    parser.add_argument(
-        "--hs-m3-score-shadow-atol",
-        type=float,
-        default=5e-2,
-        help="Absolute tolerance for M3 score shadow max_abs warning.",
-    )
-    parser.add_argument(
-        "--hs-m3-compressed-score-attn",
-        action="store_true",
-        help=(
-            "Use M3 compressed score kernel to build past attention logits and compute "
-            "attention output in runtime. V path still uses rebuild."
-        ),
-    )
-    parser.add_argument(
-        "--hs-m3-compressed-score-attn-max-layer",
-        type=int,
-        default=0,
-        help="Largest layer index allowed to use M3 compressed score attention. Default 0.",
-    )
-    parser.add_argument(
-        "--hs-m3-compressed-score-attn-compare",
-        action=argparse.BooleanOptionalAction,
-        default=True,
-        help="Compare M3 compressed-score attention output with rebuild output.",
-    )
-    parser.add_argument(
-        "--hs-m3-compressed-score-attn-strict",
-        action="store_true",
-        help="Raise if M3 compressed-score attention output mismatch exceeds tolerance.",
-    )
-    parser.add_argument(
-        "--hs-m3-compressed-score-attn-atol",
-        type=float,
-        default=5e-2,
-        help="Absolute tolerance for M3 compressed-score attention output comparison.",
-    )
-    parser.add_argument(
-        "--hs-m3c-compressed-score-v-rebuild",
-        action="store_true",
-        help=(
-            "Use M3C path: compressed score for encoded past, K projection only for "
-            "active tail, and V rebuild for full past."
-        ),
-    )
-    parser.add_argument(
-        "--hs-m3c-compressed-score-v-rebuild-max-layer",
-        type=int,
-        default=0,
-        help="Largest layer index allowed to use M3C. Default 0.",
-    )
-    parser.add_argument(
-        "--hs-m3c-compressed-score-v-rebuild-compare",
-        action=argparse.BooleanOptionalAction,
-        default=True,
-        help=(
-            "Compare M3C output with full original K/V rebuild. "
-            "Disable for benchmark."
-        ),
-    )
-    parser.add_argument(
-        "--hs-m3c-compressed-score-v-rebuild-strict",
-        action="store_true",
-        help="Raise if M3C output mismatch exceeds tolerance.",
-    )
-    parser.add_argument(
-        "--hs-m3c-compressed-score-v-rebuild-atol",
-        type=float,
-        default=5e-2,
-        help="Absolute tolerance for M3C output comparison.",
+        help="Enable verbose per-layer HS decode-path prints.",
     )
     parser.add_argument(
         "--prompt-mode",
@@ -2981,87 +3298,36 @@ if __name__ == "__main__":
         default=2,
         help="Number of per-layer async CPU-Q ring-buffer slots used for decode overlap.",
     )
+    parser.add_argument(
+        "--dump-kv",
+        action="store_true",
+        help="Dump per-step KV cache snapshots for one layer using a monkey patch on Llama attention modules.",
+    )
+    parser.add_argument(
+        "--dump-hidden",
+        action="store_true",
+        help="Dump per-step pre-QKV hidden states (post-layernorm) for all Llama layers using a monkey patch.",
+    )
+    parser.add_argument(
+        "--dump-layer",
+        type=int,
+        default=0,
+        help="Transformer layer index used for KV dumping.",
+    )
+    parser.add_argument(
+        "--dump-dir",
+        type=str,
+        default=None,
+        help="Directory for KV/hidden dump artifacts. Defaults to <artifacts-dir>/kv_hidden_dump or ./kv_hidden_dump.",
+    )
+    parser.add_argument(
+        "--dump-sample-idx",
+        type=int,
+        default=0,
+        help="Batch sample index to materialize into 2D hidden/KV dump tensors.",
+    )
     args = parser.parse_args()
 
-    os.environ["HS_M3C_COMPRESSED_SCORE_V_REBUILD"] = (
-        "1" if args.hs_m3c_compressed_score_v_rebuild else "0"
-    )
-    os.environ["HS_M3C_COMPRESSED_SCORE_V_REBUILD_MAX_LAYER"] = str(
-        int(args.hs_m3c_compressed_score_v_rebuild_max_layer)
-    )
-    os.environ["HS_M3C_COMPRESSED_SCORE_V_REBUILD_COMPARE"] = (
-        "1" if args.hs_m3c_compressed_score_v_rebuild_compare else "0"
-    )
-    os.environ["HS_M3C_COMPRESSED_SCORE_V_REBUILD_STRICT"] = (
-        "1" if args.hs_m3c_compressed_score_v_rebuild_strict else "0"
-    )
-    os.environ["HS_M3C_COMPRESSED_SCORE_V_REBUILD_ATOL"] = str(
-        float(args.hs_m3c_compressed_score_v_rebuild_atol)
-    )
-
-    print(
-        "[HSOffload] M3C compressed-score V-rebuild: "
-        f"enabled={bool(args.hs_m3c_compressed_score_v_rebuild)}, "
-        f"max_layer={int(args.hs_m3c_compressed_score_v_rebuild_max_layer)}, "
-        f"compare={bool(args.hs_m3c_compressed_score_v_rebuild_compare)}, "
-        f"strict={bool(args.hs_m3c_compressed_score_v_rebuild_strict)}, "
-        f"atol={float(args.hs_m3c_compressed_score_v_rebuild_atol)}",
-        flush=True,
-    )
-
-    os.environ["HS_M3_COMPRESSED_SCORE_ATTN"] = (
-        "1" if args.hs_m3_compressed_score_attn else "0"
-    )
-    os.environ["HS_M3_COMPRESSED_SCORE_ATTN_MAX_LAYER"] = str(
-        int(args.hs_m3_compressed_score_attn_max_layer)
-    )
-    os.environ["HS_M3_COMPRESSED_SCORE_ATTN_COMPARE"] = (
-        "1" if args.hs_m3_compressed_score_attn_compare else "0"
-    )
-    os.environ["HS_M3_COMPRESSED_SCORE_ATTN_STRICT"] = (
-        "1" if args.hs_m3_compressed_score_attn_strict else "0"
-    )
-    os.environ["HS_M3_COMPRESSED_SCORE_ATTN_ATOL"] = str(
-        float(args.hs_m3_compressed_score_attn_atol)
-    )
-
-    print(
-        "[HSOffload] M3 compressed-score attention: "
-        f"enabled={bool(args.hs_m3_compressed_score_attn)}, "
-        f"max_layer={int(args.hs_m3_compressed_score_attn_max_layer)}, "
-        f"compare={bool(args.hs_m3_compressed_score_attn_compare)}, "
-        f"strict={bool(args.hs_m3_compressed_score_attn_strict)}, "
-        f"atol={float(args.hs_m3_compressed_score_attn_atol)}",
-        flush=True,
-    )
-
-    os.environ["HS_M3_SCORE_SHADOW"] = "1" if args.hs_m3_score_shadow else "0"
-    os.environ["HS_M3_SCORE_SHADOW_MAX_LAYER"] = str(int(args.hs_m3_score_shadow_max_layer))
-    os.environ["HS_M3_SCORE_SHADOW_STRICT"] = "1" if args.hs_m3_score_shadow_strict else "0"
-    os.environ["HS_M3_SCORE_SHADOW_ATOL"] = str(float(args.hs_m3_score_shadow_atol))
-
-    print(
-        "[HSOffload] M3 score shadow: "
-        f"enabled={bool(args.hs_m3_score_shadow)}, "
-        f"max_layer={int(args.hs_m3_score_shadow_max_layer)}, "
-        f"strict={bool(args.hs_m3_score_shadow_strict)}, "
-        f"atol={float(args.hs_m3_score_shadow_atol)}",
-        flush=True,
-    )
-
-    os.environ["HS_GROUPED_ASYM_INT2_CUDA_DECODE"] = (
-    "1" if args.hs_grouped_asym_int2_cuda_decode else "0"
-    )
-    os.environ["HS_GROUPED_ASYM_INT2_CUDA_STRICT"] = (
-        "1" if args.hs_grouped_asym_int2_cuda_strict else "0"
-    )
-
-    print(
-        "[HSOffload] grouped_asym_int2_outlier CUDA decode: "
-        f"enabled={bool(args.hs_grouped_asym_int2_cuda_decode)}, "
-        f"strict={bool(args.hs_grouped_asym_int2_cuda_strict)}",
-        flush=True,
-    )
     if args.hs_offload and args.kv_offload:
         raise ValueError("--hs-offload and standard --kv-offload cannot be enabled at the same time.")
     if args.hs_grouped_asym_int2_cuda_strict and not args.hs_grouped_asym_int2_cuda_decode:
@@ -3080,6 +3346,8 @@ if __name__ == "__main__":
     if args.hs_async_hidden_compression and not args.hs_async_hidden_offload:
         raise ValueError("--hs-async-hidden-compression requires --hs-async-hidden-offload.")
     
+    configure_hs_decode_path(args)
+
     deepspeed.init_distributed()    
     num_gpus_per_node = get_accelerator().device_count()
     num_nodes = dist.get_world_size() // num_gpus_per_node
@@ -3138,4 +3406,9 @@ if __name__ == "__main__":
         args.cpu_q_strict_int4,
         args.cpu_q_async,
         args.cpu_q_async_slots,
+        args.dump_kv,
+        args.dump_hidden,
+        args.dump_layer,
+        args.dump_dir,
+        args.dump_sample_idx,
     )

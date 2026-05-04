@@ -24,8 +24,9 @@ class HSOffloadConfig:
     active_block_on_gpu: bool = True
     stage_slots: int = 2
     decode_hidden_prefetch_overlap: bool = True
-    use_triton_decode: bool = True
     triton_chunk_size: int = 128
-    short_context_exact_threshold: int = 16
 
     compressed_staging: bool = True
+    decode_path: str = "rebuild"
+    decode_path_max_layer: int = 39
+    decode_path_verbose: bool = False

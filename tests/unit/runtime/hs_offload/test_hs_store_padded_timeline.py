@@ -35,7 +35,6 @@ def _make_store_test_config(async_store: bool, async_compression: bool):
         async_store=bool(async_store),
         async_compression=bool(async_compression),
         decode_hidden_prefetch_overlap=True,
-        use_triton_decode=True,
         triton_chunk_size=32,
     )
 

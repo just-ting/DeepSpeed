@@ -26,7 +26,7 @@ DS_ZERO_NVTX=1 HS_NVTX=1 HS_PROFILE=1 HS_PROFILE_OUTPUT="$OUT/nvme_hs_profile.js
 /usr/local/cuda/bin/nsys profile --force-overwrite=true --trace=cuda,nvtx,osrt -o "$OUT/nvme_hs" \
 conda run -n deepspeed_v1 deepspeed --num_gpus 1 --master_port 29616 --no_local_rank --module lm_eval \
 --model hs-offload-hf \
---model_args "pretrained=$MODEL,hs_offload=True,hs_device=cpu,hs_codec_name=asym_int2_outlier,short_context_exact_threshold=16,dtype=float16,ds_batch_size=1,disk_offload=True,offload_dir=$NVME_DIR,pin_memory=1" \
+--model_args "pretrained=$MODEL,hs_offload=True,hs_device=cpu,hs_codec_name=asym_int2_outlier,dtype=float16,ds_batch_size=1,disk_offload=True,offload_dir=$NVME_DIR,pin_memory=1" \
 --tasks coqa --device cuda:0 --batch_size 1 --limit 5
 rm -rf "$NVME_DIR"/*
 echo "Done!"

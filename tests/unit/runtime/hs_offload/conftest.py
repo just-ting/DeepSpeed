@@ -39,7 +39,6 @@ def make_test_config(
         async_store=async_store,
         async_compression=async_compression,
         decode_hidden_prefetch_overlap=decode_hidden_prefetch_overlap,
-        use_triton_decode=True,
         triton_chunk_size=32,
     )
 
