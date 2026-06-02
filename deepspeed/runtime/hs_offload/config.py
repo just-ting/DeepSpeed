@@ -12,6 +12,7 @@ class HSOffloadConfig:
     block_size: int = 64
     codec_name: str = "fp16"
     outlier_k: Optional[int] = None
+    quant_group_size: Optional[int] = None
     hidden_dim: int = None
     num_layers: Optional[int] = None
     num_attention_heads: Optional[int] = None

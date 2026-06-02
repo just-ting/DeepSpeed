@@ -18,7 +18,16 @@ from deepspeed.ops.op_builder import GDSBuilder
 from .constants import *
 from .utils import swap_in_tensors, swap_out_tensors, MIN_AIO_BYTES, AIO_ALIGNED_BYTES, print_object, SwapBufferPool
 
+try:
+    from deepspeed.runtime.hs_offload import weight_io_profiler as _wio_profiler
+except Exception:
+    _wio_profiler = None
+
 _TRUE_VALUES = {"1", "true", "yes", "on"}
+
+
+def _wio_enabled() -> bool:
+    return _wio_profiler is not None and _wio_profiler.enabled()
 
 
 def _zero_nvtx_enabled() -> bool:
@@ -96,6 +105,8 @@ class AsyncPartitionedParameterSwapper(object):
         self.partitioned_swap_pool = None
 
         self.invalid_buffer = torch.tensor(1).half()
+        # ds_id -> submit start timestamp (ms) for optional submit->wait elapsed rows.
+        self._wio_submit_start_ms = {}
 
         if dist.get_rank() == 0:
             exclude_list = ['aio_read_handle', 'aio_write_handle', 'buffers']
@@ -240,8 +251,12 @@ class AsyncPartitionedParameterSwapper(object):
 
         pending_reads = int(self.pending_reads)
         inflight_numel = int(self.inflight_numel)
+        inflight_params = list(self.inflight_params)
+        wio_enabled = _wio_enabled()
+        wait_start_ms = _wio_profiler.now_ms() if wio_enabled else None
         with _zero_nvtx_range(f"W_NVME_SWAP_IN_SYNC_C{pending_reads}_N{inflight_numel}"):
             assert self.pending_reads == self.aio_read_handle.wait()
+            wait_end_ms = _wio_profiler.now_ms() if wio_enabled else None
 
             self.pending_reads = 0
 
@@ -257,6 +272,27 @@ class AsyncPartitionedParameterSwapper(object):
             self.inflight_params = []
             self.inflight_swap_in_buffers = []
             self.inflight_numel = 0
+
+        if wio_enabled and wait_start_ms is not None and wait_end_ms is not None:
+            _wio_profiler.record_cpu_event(
+                event_type="nvme_to_cpu_wait",
+                params=inflight_params,
+                start_ms=wait_start_ms,
+                end_ms=wait_end_ms,
+                extra={"attribution": "batch_shared"},
+            )
+            # Optional submit->wait elapsed timing. One row per param.
+            for param in inflight_params:
+                ds_id = getattr(param, "ds_id", None)
+                submit_start_ms = self._wio_submit_start_ms.pop(ds_id, None)
+                if submit_start_ms is None:
+                    continue
+                _wio_profiler.record_cpu_event(
+                    event_type="nvme_to_cpu_elapsed",
+                    params=[param],
+                    start_ms=submit_start_ms,
+                    end_ms=wait_end_ms,
+                )
 
     #Removes the memory assignment and releases the buffers
     #Should only be executed after swapping out the tensors
@@ -344,9 +380,27 @@ class AsyncPartitionedParameterSwapper(object):
         else:
             inflight_numel = sum([t.numel() for t in swap_in_buffers])
 
+        wio_enabled = _wio_enabled()
+        submit_start_ms = _wio_profiler.now_ms() if wio_enabled else None
+        submit_end_ms = None
         with _zero_nvtx_range(f"W_NVME_SWAP_IN_SUBMIT_C{len(params)}_N{int(inflight_numel)}"):
             swap_in_tensors(self.aio_read_handle, swap_in_buffers, swap_in_paths)
+            if wio_enabled:
+                submit_end_ms = _wio_profiler.now_ms()
             self._update_inflight_swap_in(params, swap_in_buffers, inflight_numel)
+
+        if wio_enabled and submit_start_ms is not None and submit_end_ms is not None:
+            _wio_profiler.record_cpu_event(
+                event_type="nvme_to_cpu_submit",
+                params=params,
+                start_ms=submit_start_ms,
+                end_ms=submit_end_ms,
+                extra={"attribution": "batch_shared"},
+            )
+            for param in params:
+                ds_id = getattr(param, "ds_id", None)
+                if ds_id is not None:
+                    self._wio_submit_start_ms[ds_id] = submit_start_ms
 
         if not async_op:
             self.synchronize_reads()
@@ -368,6 +422,9 @@ class AsyncPartitionedParameterSwapper(object):
 
         swap_in_paths = self._get_swap_paths([param])
 
+        # Intentionally not instrumented by weight_io_profiler today.
+        # This synchronous one-off utility path is not used in the benchmark harness;
+        # current profiler coverage focuses on batched swap_in/synchronize_reads fetches.
         swap_in_tensors(self.aio_read_handle, swap_in_buffers, swap_in_paths)
         self._update_inflight_swap_in([param], swap_in_buffers, inflight_numel)
         self.synchronize_reads()

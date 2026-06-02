@@ -6,8 +6,9 @@
 # MODEL_NAME="Llama-2-7b-hf"
 MODEL_NAME="Llama-2-13b-hf"
 # MODEL_NAME="Llama-2-70b-hf"
-OUTLIER_K="${HS_OUTLIER_K:-${OUTLIER_K:-}}"
+OUTLIER_K="${HS_OUTLIER_K:-${OUTLIER_K:-8}}"
 NVME_DIR="/home/jt/hs-offload-inference/third-party/DeepSpeed/deepspeed/runtime/hs_offload/scripts/test/test_codecs_performance/${MODEL_NAME}/tmp/ds_nvme_offload"
+LIMIT="${LIMIT:-10}"
 
 if [ "$#" -eq 0 ]; then
     CODECS=(
@@ -34,7 +35,10 @@ if [ "$#" -eq 0 ]; then
         # "sign"
         # "sign_outlier"
         # "sym_int2_outlier_last4_int8"
-        "grouped_asym_int2_outlier"
+        # "sym_int2_outlier_layer0_fp16"
+        "asym_int2_outlier_layer0_fp16"
+        # "grouped_asym_int2_outlier"
+        "per_channel_asym_int2_outlier"
     )
 else
     CODECS=("$@")
@@ -49,22 +53,23 @@ for CODEC_NAME in "${CODECS[@]}"; do
     echo "Codec: ${CODEC_NAME}"
     echo "============================================================"
 
-    PROFILE_OUT="${BASE_DIR}/hs_profile_${CODEC_NAME}_coqa_limit5_outlierk2.json"
-    OUTPUT_PATH="${BASE_DIR}/hs_profile_${CODEC_NAME}_coqa_limit5_outlierk2_outputs"
-    # Llama-2-7b
+    PROFILE_OUT="${BASE_DIR}/hs_profile_${CODEC_NAME}_coqa_limit${LIMIT}_outlierk${OUTLIER_K}.json"
+    OUTPUT_PATH="${BASE_DIR}/hs_profile_${CODEC_NAME}_coqa_limit${LIMIT}_outlierk${OUTLIER_K}_outputs"
+
+    # FP16 weight in GPU
     # MODEL_ARGS="pretrained=/home/share/models/${MODEL_NAME},hs_offload=True,hs_device=cpu,hs_codec_name=${CODEC_NAME},dtype=float16,ds_batch_size=1"
+    # INT4 weight in GPU
     MODEL_ARGS="pretrained=/home/share/models/${MODEL_NAME},hs_offload=True,hs_device=cpu,hs_codec_name=${CODEC_NAME},dtype=float16,ds_batch_size=1,quant_bits=4,quant_group_size=64"
-    # Llama-2-13b-hf
+    # FP16 weight in CPU
     # MODEL_ARGS="pretrained=/home/share/models/${MODEL_NAME},hs_offload=True,hs_device=cpu,hs_codec_name=${CODEC_NAME},dtype=float16,ds_batch_size=1,cpu_offload=True,pin_memory=1"
-    # Test Llama-2-7b-hf INT8
+    # INT8 weight in CPU
     # MODEL_ARGS="pretrained=/home/share/models/${MODEL_NAME},hs_offload=True,hs_device=cpu,hs_codec_name=${CODEC_NAME},dtype=float16,ds_batch_size=1,cpu_offload=True,pin_memory=1,quant_bits=8,quant_group_size=64"
-    # Test Llama-2-13b-hf INT8
-    # MODEL_ARGS="pretrained=/home/share/models/${MODEL_NAME},hs_offload=True,hs_device=cpu,hs_codec_name=${CODEC_NAME},dtype=float16,ds_batch_size=1,cpu_offload=True,pin_memory=1,quant_bits=8,quant_group_size=64"
-    # Test Llama-2-13b-hf INT4 weight in GPU
-    # MODEL_ARGS="pretrained=/home/share/models/${MODEL_NAME},hs_offload=True,hs_device=cpu,hs_codec_name=${CODEC_NAME},dtype=float16,ds_batch_size=1,quant_bits=4,quant_group_size=64"
     # Llama-2-70b-hf
+    # INT4 weight in CPU
     # MODEL_ARGS="pretrained=/home/share/models/${MODEL_NAME},hs_offload=True,hs_device=cpu,hs_codec_name=${CODEC_NAME},dtype=float16,ds_batch_size=1,cpu_offload=True,pin_memory=1,quant_bits=4,quant_group_size=64"
+    # INT8 weight in SSD
     # MODEL_ARGS="pretrained=/home/share/models/${MODEL_NAME},hs_offload=True,hs_device=cpu,hs_codec_name=${CODEC_NAME},dtype=float16,ds_batch_size=1,disk_offload=True,offload_dir=$NVME_DIR,pin_memory=1,quant_bits=8"
+    # FP16 weight in SSD
     # MODEL_ARGS="pretrained=/home/share/models/${MODEL_NAME},hs_offload=True,hs_device=cpu,hs_codec_name=${CODEC_NAME},dtype=float16,ds_batch_size=1,disk_offload=True,offload_dir=$NVME_DIR,pin_memory=1"
     
     if [ -n "${OUTLIER_K}" ]; then
@@ -78,7 +83,7 @@ for CODEC_NAME in "${CODECS[@]}"; do
     --num_gpus 1 --master_port 29614 --no_local_rank --module lm_eval \
     --model hs-offload-hf \
     --model_args "${MODEL_ARGS}" \
-    --tasks coqa --device cuda:0 --batch_size 1 --limit 5 \
+    --tasks coqa --device cuda:0 --batch_size 1 --limit "${LIMIT}" \
     --log_samples \
     --output_path "${OUTPUT_PATH}"
 

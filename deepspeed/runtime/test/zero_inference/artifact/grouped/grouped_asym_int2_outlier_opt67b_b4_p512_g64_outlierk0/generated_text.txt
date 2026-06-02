@@ -1,0 +1,27 @@
+[sample 0]
+effective_prompt_len=7
+full_text:
+Paris is the capital city of France, and is the most visited city in the world. It is also the capital of the European Union, and the seat of the French government. The city is located in the Île-de-France region, which is the most populous region in France. The city is also the seat of the French Senate
+generated_text:
+ France, and is the most visited city in the world. It is also the capital of the European Union, and the seat of the French government. The city is located in the Île-de-France region, which is the most populous region in France. The city is also the seat of the French Senate
+
+[sample 1]
+effective_prompt_len=7
+full_text:
+Paris is the capital city of France, and is the most visited city in the world. It is also the capital of the European Union, and the seat of the French government. The city is located in the Île-de-France region, which is the most populous region in France. The city is also the seat of the French Senate
+generated_text:
+ France, and is the most visited city in the world. It is also the capital of the European Union, and the seat of the French government. The city is located in the Île-de-France region, which is the most populous region in France. The city is also the seat of the French Senate
+
+[sample 2]
+effective_prompt_len=7
+full_text:
+Paris is the capital city of France, and is the most visited city in the world. It is also the capital of the European Union, and the seat of the French government. The city is located in the Île-de-France region, which is the most populous region in France. The city is also the seat of the French Senate
+generated_text:
+ France, and is the most visited city in the world. It is also the capital of the European Union, and the seat of the French government. The city is located in the Île-de-France region, which is the most populous region in France. The city is also the seat of the French Senate
+
+[sample 3]
+effective_prompt_len=7
+full_text:
+Paris is the capital city of France, and is the most visited city in the world. It is also the capital of the European Union, and the seat of the French government. The city is located in the Île-de-France region, which is the most populous region in France. The city is also the seat of the French Senate
+generated_text:
+ France, and is the most visited city in the world. It is also the capital of the European Union, and the seat of the French government. The city is located in the Île-de-France region, which is the most populous region in France. The city is also the seat of the French Senate

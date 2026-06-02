@@ -1,0 +1,27 @@
+[sample 0]
+effective_prompt_len=7
+full_text:
+Paris is the capital city of France. It is the capital of the European Union and the seat of the French government. It is the most populous city in France and the second most populous in the European Union. It is the capital of the Île-de-France region, which includes the Paris region, the Île-de-
+generated_text:
+ France. It is the capital of the European Union and the seat of the French government. It is the most populous city in France and the second most populous in the European Union. It is the capital of the Île-de-France region, which includes the Paris region, the Île-de-
+
+[sample 1]
+effective_prompt_len=7
+full_text:
+Paris is the capital city of France. It is the capital of the European Union and the seat of the French government. It is the most populous city in France and the second most populous in the European Union. It is the capital of the Île-de-France region, which includes the Paris region, the Île-de-
+generated_text:
+ France. It is the capital of the European Union and the seat of the French government. It is the most populous city in France and the second most populous in the European Union. It is the capital of the Île-de-France region, which includes the Paris region, the Île-de-
+
+[sample 2]
+effective_prompt_len=7
+full_text:
+Paris is the capital city of France. It is the capital of the European Union and the seat of the French government. It is the most populous city in France and the second most populous in the European Union. It is the capital of the Île-de-France region, which includes the Paris region, the Île-de-
+generated_text:
+ France. It is the capital of the European Union and the seat of the French government. It is the most populous city in France and the second most populous in the European Union. It is the capital of the Île-de-France region, which includes the Paris region, the Île-de-
+
+[sample 3]
+effective_prompt_len=7
+full_text:
+Paris is the capital city of France. It is the capital of the European Union and the seat of the French government. It is the most populous city in France and the second most populous in the European Union. It is the capital of the Île-de-France region, which includes the Paris region, the Île-de-
+generated_text:
+ France. It is the capital of the European Union and the seat of the French government. It is the most populous city in France and the second most populous in the European Union. It is the capital of the Île-de-France region, which includes the Paris region, the Île-de-

@@ -1,0 +1,27 @@
+[sample 0]
+effective_prompt_len=7
+full_text:
+Paris is the capital city of France. It is the most populous city in the country and the most visited city in Europe. It is the seat of the French government and the seat of the French judiciary. It is the seat of the French Parliament and the seat of the French Senate. It is the seat of the French National Assembly and the seat of
+generated_text:
+ France. It is the most populous city in the country and the most visited city in Europe. It is the seat of the French government and the seat of the French judiciary. It is the seat of the French Parliament and the seat of the French Senate. It is the seat of the French National Assembly and the seat of
+
+[sample 1]
+effective_prompt_len=7
+full_text:
+Paris is the capital city of France. It is the most populous city in the country and the most visited city in Europe. It is the seat of the French government and the seat of the French judiciary. It is the seat of the French Parliament and the seat of the French Senate. It is the seat of the French National Assembly and the seat of
+generated_text:
+ France. It is the most populous city in the country and the most visited city in Europe. It is the seat of the French government and the seat of the French judiciary. It is the seat of the French Parliament and the seat of the French Senate. It is the seat of the French National Assembly and the seat of
+
+[sample 2]
+effective_prompt_len=7
+full_text:
+Paris is the capital city of France. It is the most populous city in the country and the most visited city in Europe. It is the seat of the French government and the seat of the French judiciary. It is the seat of the French Parliament and the seat of the French Senate. It is the seat of the French National Assembly and the seat of
+generated_text:
+ France. It is the most populous city in the country and the most visited city in Europe. It is the seat of the French government and the seat of the French judiciary. It is the seat of the French Parliament and the seat of the French Senate. It is the seat of the French National Assembly and the seat of
+
+[sample 3]
+effective_prompt_len=7
+full_text:
+Paris is the capital city of France. It is the most populous city in the country and the most visited city in Europe. It is the seat of the French government and the seat of the French judiciary. It is the seat of the French Parliament and the seat of the French Senate. It is the seat of the French National Assembly and the seat of
+generated_text:
+ France. It is the most populous city in the country and the most visited city in Europe. It is the seat of the French government and the seat of the French judiciary. It is the seat of the French Parliament and the seat of the French Senate. It is the seat of the French National Assembly and the seat of

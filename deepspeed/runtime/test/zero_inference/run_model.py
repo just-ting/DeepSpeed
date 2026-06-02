@@ -364,6 +364,7 @@ def run_generation(
             max_gen_len=int(effective_hs_max_gen_len),
             device="cpu",
             outlier_k=hs_outlier_k,
+            quant_group_size=int(quant_group_size),
             codec_name=hs_codec_name,
             # codec_name="int8",
             # codec_name="int4",

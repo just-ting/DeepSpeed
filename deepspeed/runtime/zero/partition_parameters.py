@@ -38,6 +38,11 @@ from ..swap_tensor.partitioned_param_swapper import AsyncPartitionedParameterSwa
 from deepspeed.inference.quantization.utils import _quantize_param, WEIGHT_QUANTIZATION_LAYERS, wrap_quantized_functional, wrap_load_from_state_dict
 from deepspeed.runtime.torch_autocast import sort_dtypes, get_comm_dtype, has_comm_dtype
 
+try:
+    from deepspeed.runtime.hs_offload import weight_io_profiler as _wio_profiler
+except Exception:
+    _wio_profiler = None
+
 partitioned_param_data_shape = [0]
 zero_init_context = 0
 top_level_context = None
@@ -82,6 +87,81 @@ def _params_nvtx_name(prefix: str, params: Iterable[Parameter]) -> str:
     return f"{prefix}_C{len(params)}_N{numel}"
 
 
+def _wio_enabled() -> bool:
+    return _wio_profiler is not None and _wio_profiler.enabled()
+
+
+def _tensor_nbytes(tensor) -> int:
+    try:
+        return int(tensor.numel()) * int(tensor.element_size())
+    except Exception:
+        return 0
+
+
+def _wio_record_h2d(params, copy_fn, extra=None, bytes_override=None, batch_total_bytes=None):
+    if not _wio_enabled() or not torch.cuda.is_available():
+        return copy_fn()
+
+    def _resolve_bytes_override(value):
+        if value is None:
+            return None
+        if isinstance(value, (int, float)):
+            return int(value)
+        if hasattr(value, "numel") and hasattr(value, "element_size"):
+            return _tensor_nbytes(value)
+        if isinstance(value, (list, tuple)):
+            resolved = []
+            for item in value:
+                if isinstance(item, (int, float)):
+                    resolved.append(int(item))
+                elif hasattr(item, "numel") and hasattr(item, "element_size"):
+                    resolved.append(_tensor_nbytes(item))
+                else:
+                    resolved.append(0)
+            return resolved
+        return None
+
+    stream = None
+    start_evt = None
+    end_evt = None
+    host_start_ms = None
+    try:
+        stream = torch.cuda.current_stream()
+        start_evt = torch.cuda.Event(enable_timing=True)
+        end_evt = torch.cuda.Event(enable_timing=True)
+        # Capture host-side start before enqueuing the CUDA start event.
+        host_start_ms = _wio_profiler.now_ms()
+        start_evt.record(stream)
+    except Exception:
+        start_evt = None
+        end_evt = None
+        host_start_ms = None
+
+    result = copy_fn()
+
+    if start_evt is not None and end_evt is not None and stream is not None:
+        try:
+            end_evt.record(stream)
+            resolved_bytes_override = _resolve_bytes_override(bytes_override)
+            resolved_batch_total_bytes = batch_total_bytes
+            if resolved_batch_total_bytes is None and isinstance(resolved_bytes_override, (list, tuple)):
+                resolved_batch_total_bytes = int(sum(int(x) for x in resolved_bytes_override))
+            _wio_profiler.record_cuda_event(
+                event_type="cpu_to_gpu_h2d",
+                params=params,
+                start_event=start_evt,
+                end_event=end_evt,
+                start_ms=host_start_ms,
+                bytes_override=resolved_bytes_override,
+                batch_total_bytes=resolved_batch_total_bytes,
+                extra=extra,
+            )
+        except Exception:
+            pass
+
+    return result
+
+
 class DeepSpeedTensorOverride(Enum):
     dtype = 1
     device = 2
@@ -105,12 +185,20 @@ class NoGatherHandle:
             with _zero_nvtx_range(_param_nvtx_name("W_DEQUANT", param)):
                 dequantized_data = Init.quantizer_module.dequantize(param.ds_tensor.data, param.ds_tensor.ds_quant_scale)
             with _zero_nvtx_range(_param_nvtx_name("W_NOGATHER_H2D", param)):
-                param.data = dequantized_data.to(
-                    device=get_accelerator().current_device_name(), non_blocking=True).view(param.ds_shape)
+                param.data = _wio_record_h2d(
+                    [param],
+                    lambda: dequantized_data.to(
+                        device=get_accelerator().current_device_name(), non_blocking=True).view(param.ds_shape),
+                    bytes_override=dequantized_data,
+                )
         else:
             with _zero_nvtx_range(_param_nvtx_name("W_NOGATHER_H2D", param)):
-                param.data = param.ds_tensor.data.to(device=get_accelerator().current_device_name(),
-                                                     non_blocking=True).view(param.ds_shape)
+                param.data = _wio_record_h2d(
+                    [param],
+                    lambda: param.ds_tensor.data.to(
+                        device=get_accelerator().current_device_name(), non_blocking=True).view(param.ds_shape),
+                    bytes_override=param.ds_tensor.data,
+                )
         self.__param = param
 
     def wait(self, **kwargs) -> None:
@@ -133,12 +221,20 @@ class NoGatherCoalescedHandle:
                     dequantized_data = Init.quantizer_module.dequantize(
                         param.ds_tensor.data, param.ds_tensor.ds_quant_scale)
                 with _zero_nvtx_range(_param_nvtx_name("W_NOGATHER_H2D", param)):
-                    param.data = dequantized_data.to(
-                        device=get_accelerator().current_device_name(), non_blocking=True).view(param.ds_shape)
+                    param.data = _wio_record_h2d(
+                        [param],
+                        lambda: dequantized_data.to(
+                            device=get_accelerator().current_device_name(), non_blocking=True).view(param.ds_shape),
+                        bytes_override=dequantized_data,
+                    )
             else:
                 with _zero_nvtx_range(_param_nvtx_name("W_NOGATHER_H2D", param)):
-                    param.data = param.ds_tensor.data.to(device=get_accelerator().current_device_name(),
-                                                         non_blocking=True).view(param.ds_shape)
+                    param.data = _wio_record_h2d(
+                        [param],
+                        lambda: param.ds_tensor.data.to(
+                            device=get_accelerator().current_device_name(), non_blocking=True).view(param.ds_shape),
+                        bytes_override=param.ds_tensor.data,
+                    )
 
     @instrument_w_nvtx
     def wait(self, **kwargs) -> None:
@@ -1307,17 +1403,31 @@ class Init(InsertPostInitMethodToModuleSubClasses):
                 partitions.append(flat_tensor.narrow(0, partition_sz * i, partition_sz))
 
             if use_secondary_tensor:
+                secondary_src_tensors = [p.ds_secondary_tensor for p in params]
                 with _zero_nvtx_range(_params_nvtx_name("W_ALLGATHER_LOCAL_H2D", params)):
-                    instrument_w_nvtx(torch.cat)([
-                        p.ds_secondary_tensor.to(get_accelerator().current_device_name()).to(allgather_dtype)
-                        for p in params
-                    ],
-                                                 out=partitions[rank_in_group])
+                    _wio_record_h2d(
+                        params,
+                        lambda: instrument_w_nvtx(torch.cat)([
+                            src.to(get_accelerator().current_device_name()).to(allgather_dtype)
+                            for src in secondary_src_tensors
+                        ],
+                                                         out=partitions[rank_in_group]),
+                        # This covers a coalesced cat/copy path and is attributed to the full batch.
+                        extra={"attribution": "batch_shared"},
+                        bytes_override=secondary_src_tensors,
+                    )
             else:
+                partition_src_tensors = [p.ds_tensor for p in params]
                 with _zero_nvtx_range(_params_nvtx_name("W_ALLGATHER_LOCAL_H2D", params)):
-                    instrument_w_nvtx(torch.cat)(
-                        [p.ds_tensor.to(get_accelerator().current_device_name()).to(allgather_dtype) for p in params],
-                        out=partitions[rank_in_group])
+                    _wio_record_h2d(
+                        params,
+                        lambda: instrument_w_nvtx(torch.cat)(
+                            [src.to(get_accelerator().current_device_name()).to(allgather_dtype) for src in partition_src_tensors],
+                            out=partitions[rank_in_group]),
+                        # This covers a coalesced cat/copy path and is attributed to the full batch.
+                        extra={"attribution": "batch_shared"},
+                        bytes_override=partition_src_tensors,
+                    )
             handle = _dist_allgather_fn(partitions[rank_in_group], flat_tensor, ds_process_group)
             #Fix get_partition_dp_group(params[0]))
 
@@ -1352,8 +1462,11 @@ class Init(InsertPostInitMethodToModuleSubClasses):
                 )
                 if not quantize:
                     with _zero_nvtx_range(_param_nvtx_name("W_ALLGATHER_LOCAL_H2D", param)):
-                        local_partition = param_ds_tensor.to(get_accelerator().current_device_name()).to(
-                            allgather_dtype)
+                        local_partition = _wio_record_h2d(
+                            [param],
+                            lambda: param_ds_tensor.to(get_accelerator().current_device_name()).to(allgather_dtype),
+                            bytes_override=param_ds_tensor,
+                        )
                     handle = _dist_allgather_fn(
                         local_partition,
                         param_buffer,
@@ -1386,7 +1499,11 @@ class Init(InsertPostInitMethodToModuleSubClasses):
                     else:
                         quantized_param, scales = self.quantizer_module.quantize(param_ds_tensor)
                     with _zero_nvtx_range(_param_nvtx_name("W_ALLGATHER_LOCAL_H2D", param)):
-                        local_quantized_param = quantized_param.to(get_accelerator().current_device_name())
+                        local_quantized_param = _wio_record_h2d(
+                            [param],
+                            lambda: quantized_param.to(get_accelerator().current_device_name()),
+                            bytes_override=quantized_param,
+                        )
                     handle = _dist_allgather_fn(local_quantized_param, param_buffer, ds_process_group)
 
                     quant_scale_buffer = torch.empty(
@@ -1396,7 +1513,11 @@ class Init(InsertPostInitMethodToModuleSubClasses):
                         requires_grad=False,
                     )
                     with _zero_nvtx_range(_param_nvtx_name("W_ALLGATHER_LOCAL_H2D", param) + "_SCALE"):
-                        local_scales = scales.to(get_accelerator().current_device_name())
+                        local_scales = _wio_record_h2d(
+                            [param],
+                            lambda: scales.to(get_accelerator().current_device_name()),
+                            bytes_override=scales,
+                        )
                     quant_handle = _dist_allgather_fn(local_scales, quant_scale_buffer, ds_process_group)
                     quant_info = QuantizationInfo()
                     quant_info.quantized_param = param_buffer.narrow(0, 0, param.ds_numel).view(param.ds_shape).to(
@@ -1453,37 +1574,73 @@ class Init(InsertPostInitMethodToModuleSubClasses):
 
                     if use_secondary_tensor:
                         if hasattr(params[0].ds_secondary_tensor, "ds_quant_scale"):
+                            secondary_quantized_src = [p.ds_secondary_tensor.data for p in params]
                             with _zero_nvtx_range(_params_nvtx_name("W_ALLGATHER_LOCAL_H2D", params)):
-                                quantized_param = instrument_w_nvtx(torch.cat)([
-                                    p.ds_secondary_tensor.data.to(get_accelerator().current_device_name())
-                                    for p in params
-                                ])
+                                quantized_param = _wio_record_h2d(
+                                    params,
+                                    lambda: instrument_w_nvtx(torch.cat)([
+                                        src.to(get_accelerator().current_device_name())
+                                        for src in secondary_quantized_src
+                                    ]),
+                                    extra={"attribution": "batch_shared"},
+                                    bytes_override=secondary_quantized_src,
+                                )
+                            secondary_scale_src = [p.ds_secondary_tensor.ds_quant_scale for p in params]
                             with _zero_nvtx_range(_params_nvtx_name("W_ALLGATHER_LOCAL_H2D", params) + "_SCALE"):
-                                scales = instrument_w_nvtx(torch.cat)([
-                                    p.ds_secondary_tensor.ds_quant_scale.to(get_accelerator().current_device_name())
-                                    for p in params
-                                ])
+                                scales = _wio_record_h2d(
+                                    params,
+                                    lambda: instrument_w_nvtx(torch.cat)([
+                                        src.to(get_accelerator().current_device_name())
+                                        for src in secondary_scale_src
+                                    ]),
+                                    extra={"attribution": "batch_shared"},
+                                    bytes_override=secondary_scale_src,
+                                )
                         else:
+                            secondary_src_tensors = [p.ds_secondary_tensor for p in params]
                             with _zero_nvtx_range(_params_nvtx_name("W_ALLGATHER_LOCAL_H2D", params)):
-                                local_partitions = instrument_w_nvtx(torch.cat)([
-                                    p.ds_secondary_tensor.to(get_accelerator().current_device_name())
-                                    for p in params
-                                ])
+                                local_partitions = _wio_record_h2d(
+                                    params,
+                                    lambda: instrument_w_nvtx(torch.cat)([
+                                        src.to(get_accelerator().current_device_name())
+                                        for src in secondary_src_tensors
+                                    ]),
+                                    extra={"attribution": "batch_shared"},
+                                    bytes_override=secondary_src_tensors,
+                                )
                             quantized_param, scales = self.quantizer_module.quantize(local_partitions)
                     else:
                         if hasattr(params[0].ds_tensor, "ds_quant_scale"):
+                            quantized_src = [p.ds_tensor.data for p in params]
                             with _zero_nvtx_range(_params_nvtx_name("W_ALLGATHER_LOCAL_H2D", params)):
-                                quantized_param = instrument_w_nvtx(torch.cat)(
-                                    [p.ds_tensor.data.to(get_accelerator().current_device_name()) for p in params])
+                                quantized_param = _wio_record_h2d(
+                                    params,
+                                    lambda: instrument_w_nvtx(torch.cat)(
+                                        [src.to(get_accelerator().current_device_name()) for src in quantized_src]),
+                                    extra={"attribution": "batch_shared"},
+                                    bytes_override=quantized_src,
+                                )
+                            scale_src = [p.ds_tensor.ds_quant_scale for p in params]
                             with _zero_nvtx_range(_params_nvtx_name("W_ALLGATHER_LOCAL_H2D", params) + "_SCALE"):
-                                scales = instrument_w_nvtx(torch.cat)([
-                                    p.ds_tensor.ds_quant_scale.to(get_accelerator().current_device_name())
-                                    for p in params
-                                ])
+                                scales = _wio_record_h2d(
+                                    params,
+                                    lambda: instrument_w_nvtx(torch.cat)([
+                                        src.to(get_accelerator().current_device_name())
+                                        for src in scale_src
+                                    ]),
+                                    extra={"attribution": "batch_shared"},
+                                    bytes_override=scale_src,
+                                )
                         else:
+                            partition_src = [p.ds_tensor for p in params]
                             with _zero_nvtx_range(_params_nvtx_name("W_ALLGATHER_LOCAL_H2D", params)):
-                                local_partitions = instrument_w_nvtx(torch.cat)(
-                                    [p.ds_tensor.to(get_accelerator().current_device_name()) for p in params])
+                                local_partitions = _wio_record_h2d(
+                                    params,
+                                    lambda: instrument_w_nvtx(torch.cat)(
+                                        [src.to(get_accelerator().current_device_name()) for src in partition_src]),
+                                    extra={"attribution": "batch_shared"},
+                                    bytes_override=partition_src,
+                                )
                             quantized_param, scales = self.quantizer_module.quantize(local_partitions)
                     quant_scale_buffer = torch.empty(
                         scales.numel() * world_size,
@@ -1945,7 +2102,11 @@ class Init(InsertPostInitMethodToModuleSubClasses):
         #            return None
         if self.use_all_gather_into_tensor:
             with _zero_nvtx_range(_param_nvtx_name("W_ALLGATHER_LOCAL_H2D", param)):
-                local_partition = param.ds_tensor.to(get_accelerator().device_name())
+                local_partition = _wio_record_h2d(
+                    [param],
+                    lambda: param.ds_tensor.to(get_accelerator().device_name()),
+                    bytes_override=param.ds_tensor,
+                )
             handle = dist.all_gather_into_tensor(flat_tensor,
                                                  local_partition,
                                                  group=self.get_partition_dp_group(param),
@@ -1957,7 +2118,11 @@ class Init(InsertPostInitMethodToModuleSubClasses):
 
                 if i == dist.get_rank(group=self.get_partition_dp_group(param)):
                     with _zero_nvtx_range(_param_nvtx_name("W_ALLGATHER_LOCAL_H2D", param)):
-                        partitions[i].data.copy_(param.ds_tensor.data, non_blocking=True)
+                        _wio_record_h2d(
+                            [param],
+                            lambda: partitions[i].data.copy_(param.ds_tensor.data, non_blocking=True),
+                            bytes_override=param.ds_tensor.data,
+                        )
 
             handle = dist.all_gather(partitions,
                                      partitions[self.get_partition_rank()],
@@ -1989,13 +2154,21 @@ class Init(InsertPostInitMethodToModuleSubClasses):
         for param in param_list:
             partition_sizes.append(param.ds_tensor.ds_numel)
             with _zero_nvtx_range(_param_nvtx_name("W_ALLGATHER_LOCAL_H2D", param)):
-                local_tensors.append(param.ds_tensor.to(get_accelerator().device_name()))
+                local_tensors.append(
+                    _wio_record_h2d(
+                        [param],
+                        lambda: param.ds_tensor.to(get_accelerator().device_name()),
+                        bytes_override=param.ds_tensor,
+                    ))
             if quantize:
                 quantize_scale_sizes.append(param.ds_tensor.ds_quant_scale.numel())
                 with _zero_nvtx_range(_param_nvtx_name("W_ALLGATHER_LOCAL_H2D", param) + "_SCALE"):
                     quantize_scale_tensors.append(
-                        param.ds_tensor.ds_quant_scale.to(get_accelerator().device_name())
-                    )
+                        _wio_record_h2d(
+                            [param],
+                            lambda: param.ds_tensor.ds_quant_scale.to(get_accelerator().device_name()),
+                            bytes_override=param.ds_tensor.ds_quant_scale,
+                        ))
         # allocate memory for allgather params
         allgather_params = []
         if quantize:
@@ -2089,7 +2262,11 @@ class Init(InsertPostInitMethodToModuleSubClasses):
             flat_tensor.requires_grad = False
             if self.use_all_gather_into_tensor:
                 with _zero_nvtx_range(_param_nvtx_name("W_ALLGATHER_LOCAL_H2D", param)):
-                    local_partition = param.ds_tensor.to(get_accelerator().device_name())
+                    local_partition = _wio_record_h2d(
+                        [param],
+                        lambda: param.ds_tensor.to(get_accelerator().device_name()),
+                        bytes_override=param.ds_tensor,
+                    )
                 dist.all_gather_into_tensor(flat_tensor,
                                             local_partition,
                                             group=self.get_partition_dp_group(param),
@@ -2100,7 +2277,11 @@ class Init(InsertPostInitMethodToModuleSubClasses):
                     partitions.append(flat_tensor.narrow(0, partition_size * i, partition_size))
                     if i == self.get_partition_rank():
                         with _zero_nvtx_range(_param_nvtx_name("W_ALLGATHER_LOCAL_H2D", param)):
-                            partitions[i].data.copy_(param.ds_tensor.data, non_blocking=True)
+                            _wio_record_h2d(
+                                [param],
+                                lambda: partitions[i].data.copy_(param.ds_tensor.data, non_blocking=True),
+                                bytes_override=param.ds_tensor.data,
+                            )
                 dist.all_gather(partitions,
                                 partitions[self.get_partition_rank()],
                                 group=self.get_partition_dp_group(param),
@@ -2115,7 +2296,11 @@ class Init(InsertPostInitMethodToModuleSubClasses):
                 flat_scale_tensor.requires_grad = False
                 if self.use_all_gather_into_tensor:
                     with _zero_nvtx_range(_param_nvtx_name("W_ALLGATHER_LOCAL_H2D", param) + "_SCALE"):
-                        local_scale = param.ds_tensor.ds_quant_scale.to(get_accelerator().device_name())
+                        local_scale = _wio_record_h2d(
+                            [param],
+                            lambda: param.ds_tensor.ds_quant_scale.to(get_accelerator().device_name()),
+                            bytes_override=param.ds_tensor.ds_quant_scale,
+                        )
                     dist.all_gather_into_tensor(flat_scale_tensor,
                                                 local_scale,
                                                 group=self.get_partition_dp_group(param),
@@ -2126,7 +2311,12 @@ class Init(InsertPostInitMethodToModuleSubClasses):
                         scale_partitions.append(flat_scale_tensor.narrow(0, scale_size * i, scale_size))
                         if i == self.get_partition_rank():
                             with _zero_nvtx_range(_param_nvtx_name("W_ALLGATHER_LOCAL_H2D", param) + "_SCALE"):
-                                scale_partitions[i].data.copy_(param.ds_tensor.ds_quant_scale.data, non_blocking=True)
+                                _wio_record_h2d(
+                                    [param],
+                                    lambda: scale_partitions[i].data.copy_(
+                                        param.ds_tensor.ds_quant_scale.data, non_blocking=True),
+                                    bytes_override=param.ds_tensor.ds_quant_scale.data,
+                                )
                     dist.all_gather(scale_partitions,
                                     scale_partitions[self.get_partition_rank()],
                                     group=self.get_partition_dp_group(param),

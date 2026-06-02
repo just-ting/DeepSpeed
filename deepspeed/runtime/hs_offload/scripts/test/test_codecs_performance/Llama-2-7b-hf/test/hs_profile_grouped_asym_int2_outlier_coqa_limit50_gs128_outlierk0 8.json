@@ -1,0 +1,67 @@
+{
+  "counters": {},
+  "sections": {
+    "adapter.config_load": {
+      "avg_s": 0.00048300810158252716,
+      "count": 1,
+      "first_s": 0.00048300810158252716,
+      "max_s": 0.00048300810158252716,
+      "total_s": 0.00048300810158252716
+    },
+    "adapter.deepspeed_initialize": {
+      "avg_s": 0.35926913004368544,
+      "count": 1,
+      "first_s": 0.35926913004368544,
+      "max_s": 0.35926913004368544,
+      "total_s": 0.35926913004368544
+    },
+    "adapter.distributed_init": {
+      "avg_s": 9.059906005859375e-06,
+      "count": 1,
+      "first_s": 9.059906005859375e-06,
+      "max_s": 9.059906005859375e-06,
+      "total_s": 9.059906005859375e-06
+    },
+    "adapter.hf_deepspeed_config": {
+      "avg_s": 0.0007981667295098305,
+      "count": 1,
+      "first_s": 0.0007981667295098305,
+      "max_s": 0.0007981667295098305,
+      "total_s": 0.0007981667295098305
+    },
+    "adapter.model_from_pretrained": {
+      "avg_s": 15.167026325128973,
+      "count": 1,
+      "first_s": 15.167026325128973,
+      "max_s": 15.167026325128973,
+      "total_s": 15.167026325128973
+    },
+    "adapter.set_hidden_state_offload": {
+      "avg_s": 0.0002163788303732872,
+      "count": 1,
+      "first_s": 0.0002163788303732872,
+      "max_s": 0.0002163788303732872,
+      "total_s": 0.0002163788303732872
+    },
+    "adapter.tokenizer_load": {
+      "avg_s": 0.029050840996205807,
+      "count": 1,
+      "first_s": 0.029050840996205807,
+      "max_s": 0.029050840996205807,
+      "total_s": 0.029050840996205807
+    }
+  },
+  "values": {
+    "adapter.async_kv_offload": false,
+    "adapter.hs_codec_name": "grouped_asym_int2_outlier",
+    "adapter.hs_device": "cpu",
+    "adapter.hs_layer_alias_enabled": false,
+    "adapter.hs_layer_alias_threshold": null,
+    "adapter.hs_outlier_k": "0 8",
+    "adapter.kv_offload": false,
+    "adapter.pin_kv_cache": false,
+    "adapter.pretrained": "/home/share/models/Llama-2-7b-hf",
+    "adapter.quant_bits": 4,
+    "adapter.quant_group_size": 128
+  }
+}

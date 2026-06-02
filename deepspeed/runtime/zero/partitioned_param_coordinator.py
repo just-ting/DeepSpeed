@@ -25,6 +25,11 @@ from deepspeed.runtime.compiler import is_compiling
 
 import logging
 
+try:
+    from deepspeed.runtime.hs_offload import weight_io_profiler as _wio_profiler
+except Exception:
+    _wio_profiler = None
+
 ENABLE_PROFILER = False
 _TRUE_VALUES = {"1", "true", "yes", "on"}
 
@@ -65,6 +70,10 @@ def _zero_module_nvtx_name(prefix: str, module: Module, step_id: int, numel: int
 def debug_rank0(message: str) -> None:
     if dist.get_rank() == 0:
         logger.debug(message)
+
+
+def _wio_enabled() -> bool:
+    return _wio_profiler is not None and _wio_profiler.enabled()
 
 
 @instrument_w_nvtx
@@ -593,9 +602,8 @@ class PartitionedParameterCoordinator:
 
         wait_numel = 0
         wait_event_name = __class__.FORWARD_FETCH_WAIT if forward else __class__.BACKWARD_FETCH_WAIT
-        wait_estimated_numel = sum(
-            [p.partition_numel() for p in params_to_fetch if p in self.__inflight_param_registry]
-        )
+        wait_params = [p for p in params_to_fetch if p in self.__inflight_param_registry]
+        wait_estimated_numel = sum([p.partition_numel() for p in wait_params])
         wait_prefix = "W_FETCH_WAIT" if forward else "W_BWD_FETCH_WAIT"
         wait_context = (
             _zero_nvtx_range(
@@ -604,6 +612,8 @@ class PartitionedParameterCoordinator:
             if wait_estimated_numel > 0
             else nullcontext()
         )
+        wio_enabled = _wio_enabled()
+        wait_start_ms = _wio_profiler.now_ms() if wio_enabled and wait_estimated_numel > 0 else None
         with wait_context:
             self.__profiler.start_event(wait_event_name)
             fast_fetch = self.fast_sharding_for_leaf_module and is_leaf
@@ -633,6 +643,20 @@ class PartitionedParameterCoordinator:
             if fast_fetch:
                 AllGatherCoalescedHandle.free_buffer()
             self.__profiler.stop_event(wait_event_name, wait_numel)
+        if wio_enabled and wait_start_ms is not None:
+            _wio_profiler.record_cpu_event(
+                event_type="weight_fetch_wait",
+                params=wait_params,
+                start_ms=wait_start_ms,
+                end_ms=_wio_profiler.now_ms(),
+                step_id=self.__step_id,
+                current_submodule_name=type(current_submodule).__name__,
+                extra={
+                    "forward": bool(forward),
+                    "module_ds_id": int(getattr(current_submodule, "ds_id", -1)),
+                    "attribution": "batch_shared",
+                },
+            )
 
         # kick off parameter prefetches for upcoming modules
         # don't prefetch if we dont have a completed model trace

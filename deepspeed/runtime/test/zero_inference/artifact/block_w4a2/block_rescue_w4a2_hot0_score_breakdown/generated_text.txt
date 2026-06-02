@@ -1,0 +1,43 @@
+[sample 0]
+effective_prompt_len=7
+full_text:
+Paris is the capital city of France. It is the most visited city in the world, and the most visited city in Europe. It is also the capital of the French Republic.
+
+Paris is the capital city of France. It is the most visited city in the world, and the most visited city in Europe. It is also the capital of
+generated_text:
+ France. It is the most visited city in the world, and the most visited city in Europe. It is also the capital of the French Republic.
+
+Paris is the capital city of France. It is the most visited city in the world, and the most visited city in Europe. It is also the capital of
+
+[sample 1]
+effective_prompt_len=7
+full_text:
+Paris is the capital city of France. It is the most visited city in the world, and the most visited city in Europe. It is also the capital of the French Republic.
+
+Paris is the capital city of France. It is the most visited city in the world, and the most visited city in Europe. It is also the capital of
+generated_text:
+ France. It is the most visited city in the world, and the most visited city in Europe. It is also the capital of the French Republic.
+
+Paris is the capital city of France. It is the most visited city in the world, and the most visited city in Europe. It is also the capital of
+
+[sample 2]
+effective_prompt_len=7
+full_text:
+Paris is the capital city of France. It is the most visited city in the world, and the most visited city in Europe. It is also the capital of the French Republic.
+
+Paris is the capital city of France. It is the most visited city in the world, and the most visited city in Europe. It is also the capital of
+generated_text:
+ France. It is the most visited city in the world, and the most visited city in Europe. It is also the capital of the French Republic.
+
+Paris is the capital city of France. It is the most visited city in the world, and the most visited city in Europe. It is also the capital of
+
+[sample 3]
+effective_prompt_len=7
+full_text:
+Paris is the capital city of France. It is the most visited city in the world, and the most visited city in Europe. It is also the capital of the French Republic.
+
+Paris is the capital city of France. It is the most visited city in the world, and the most visited city in Europe. It is also the capital of
+generated_text:
+ France. It is the most visited city in the world, and the most visited city in Europe. It is also the capital of the French Republic.
+
+Paris is the capital city of France. It is the most visited city in the world, and the most visited city in Europe. It is also the capital of

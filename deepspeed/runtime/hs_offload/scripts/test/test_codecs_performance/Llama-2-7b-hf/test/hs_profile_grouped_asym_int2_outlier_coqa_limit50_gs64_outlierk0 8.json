@@ -1,0 +1,67 @@
+{
+  "counters": {},
+  "sections": {
+    "adapter.config_load": {
+      "avg_s": 0.00045755784958601,
+      "count": 1,
+      "first_s": 0.00045755784958601,
+      "max_s": 0.00045755784958601,
+      "total_s": 0.00045755784958601
+    },
+    "adapter.deepspeed_initialize": {
+      "avg_s": 0.34565966576337814,
+      "count": 1,
+      "first_s": 0.34565966576337814,
+      "max_s": 0.34565966576337814,
+      "total_s": 0.34565966576337814
+    },
+    "adapter.distributed_init": {
+      "avg_s": 9.510200470685959e-06,
+      "count": 1,
+      "first_s": 9.510200470685959e-06,
+      "max_s": 9.510200470685959e-06,
+      "total_s": 9.510200470685959e-06
+    },
+    "adapter.hf_deepspeed_config": {
+      "avg_s": 0.0007807170040905476,
+      "count": 1,
+      "first_s": 0.0007807170040905476,
+      "max_s": 0.0007807170040905476,
+      "total_s": 0.0007807170040905476
+    },
+    "adapter.model_from_pretrained": {
+      "avg_s": 15.539827518165112,
+      "count": 1,
+      "first_s": 15.539827518165112,
+      "max_s": 15.539827518165112,
+      "total_s": 15.539827518165112
+    },
+    "adapter.set_hidden_state_offload": {
+      "avg_s": 0.00021369941532611847,
+      "count": 1,
+      "first_s": 0.00021369941532611847,
+      "max_s": 0.00021369941532611847,
+      "total_s": 0.00021369941532611847
+    },
+    "adapter.tokenizer_load": {
+      "avg_s": 0.028650070074945688,
+      "count": 1,
+      "first_s": 0.028650070074945688,
+      "max_s": 0.028650070074945688,
+      "total_s": 0.028650070074945688
+    }
+  },
+  "values": {
+    "adapter.async_kv_offload": false,
+    "adapter.hs_codec_name": "grouped_asym_int2_outlier",
+    "adapter.hs_device": "cpu",
+    "adapter.hs_layer_alias_enabled": false,
+    "adapter.hs_layer_alias_threshold": null,
+    "adapter.hs_outlier_k": "0 8",
+    "adapter.kv_offload": false,
+    "adapter.pin_kv_cache": false,
+    "adapter.pretrained": "/home/share/models/Llama-2-7b-hf",
+    "adapter.quant_bits": 4,
+    "adapter.quant_group_size": 64
+  }
+}

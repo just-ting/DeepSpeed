@@ -1,7 +1,12 @@
+import importlib.util
 import os
+import sys
+import warnings
+from pathlib import Path
+
 import torch
 from dataclasses import dataclass
-from typing import Optional
+from typing import Dict, Optional, Tuple
 import cupy as cp
 from nvidia import nvcomp
 from deepspeed.inference.quantization.utils import Quantizer, DeQuantizer, get_quantizer_module
@@ -37,26 +42,90 @@ class Codec:
 
 _GROUPED_ASYM_INT2_CUDA_MOD = None
 _GROUPED_ASYM_INT2_CUDA_IMPORT_ERROR = None
+_GROUPED_ASYM_INT2_CUDA_MODULE_NAME = "_grouped_asym_int2_outlier_cuda"
+_WKV_BLOCK_SENSITIVITY_CACHE: Dict[Tuple[str, str, int, int, Optional[int]], torch.Tensor] = {}
+
+
+def _grouped_asym_int2_local_binary_path() -> Optional[Path]:
+    base_dir = Path(__file__).resolve().parent / "csrc" / "grouped_asym_int2_outlier"
+    for pattern in ("_grouped_asym_int2_outlier_cuda*.so", "_grouped_asym_int2_outlier_cuda*.pyd"):
+        candidates = sorted(base_dir.glob(pattern))
+        if candidates:
+            return candidates[0].resolve()
+        build_candidates = sorted((base_dir / "build").rglob(pattern))
+        if build_candidates:
+            return build_candidates[0].resolve()
+    return None
 
 
 def _load_grouped_asym_int2_cuda_module():
     global _GROUPED_ASYM_INT2_CUDA_MOD
     global _GROUPED_ASYM_INT2_CUDA_IMPORT_ERROR
 
+    local_binary = _grouped_asym_int2_local_binary_path()
+    existing = sys.modules.get(_GROUPED_ASYM_INT2_CUDA_MODULE_NAME)
+    if existing is not None:
+        existing_path = getattr(existing, "__file__", None)
+        if existing_path is None:
+            _GROUPED_ASYM_INT2_CUDA_MOD = existing
+            _GROUPED_ASYM_INT2_CUDA_IMPORT_ERROR = None
+            return existing
+
     if _GROUPED_ASYM_INT2_CUDA_MOD is not None:
-        return _GROUPED_ASYM_INT2_CUDA_MOD
+        cached_path = getattr(_GROUPED_ASYM_INT2_CUDA_MOD, "__file__", None)
+        if local_binary is None or cached_path is None or Path(cached_path).resolve() == local_binary:
+            return _GROUPED_ASYM_INT2_CUDA_MOD
 
     if _GROUPED_ASYM_INT2_CUDA_IMPORT_ERROR is not None:
         raise _GROUPED_ASYM_INT2_CUDA_IMPORT_ERROR
 
+    if existing is not None:
+        existing_path = getattr(existing, "__file__", None)
+        if local_binary is None or existing_path is None or Path(existing_path).resolve() == local_binary:
+            _GROUPED_ASYM_INT2_CUDA_MOD = existing
+            _GROUPED_ASYM_INT2_CUDA_IMPORT_ERROR = None
+            return existing
+
     try:
-        import _grouped_asym_int2_outlier_cuda as mod
+        first_exc = None
+        if local_binary is not None:
+            try:
+                spec = importlib.util.spec_from_file_location(
+                    _GROUPED_ASYM_INT2_CUDA_MODULE_NAME,
+                    str(local_binary),
+                )
+                if spec is None or spec.loader is None:
+                    raise ImportError(f"Unable to create module spec for {local_binary}.")
+                mod = importlib.util.module_from_spec(spec)
+                sys.modules[_GROUPED_ASYM_INT2_CUDA_MODULE_NAME] = mod
+                spec.loader.exec_module(mod)
+            except Exception as exc:
+                first_exc = exc
+                sys.modules.pop(_GROUPED_ASYM_INT2_CUDA_MODULE_NAME, None)
+                mod = None
+        else:
+            mod = None
+
+        if mod is None:
+            try:
+                import _grouped_asym_int2_outlier_cuda as mod
+            except Exception as exc:
+                if first_exc is not None:
+                    raise RuntimeError(
+                        "Failed to import repo-local grouped_asym_int2_outlier CUDA extension and fallback import also failed. "
+                        f"local_error={first_exc!r}, fallback_error={exc!r}"
+                    ) from exc
+                raise
     except Exception as exc:
         _GROUPED_ASYM_INT2_CUDA_IMPORT_ERROR = exc
         raise
 
     _GROUPED_ASYM_INT2_CUDA_MOD = mod
     return mod
+
+
+def load_grouped_asym_int2_cuda_module():
+    return _load_grouped_asym_int2_cuda_module()
 
 
 def _decode_grouped_asym_int2_outlier_cuda(
@@ -128,6 +197,426 @@ def _extract_token_outliers(tensor: torch.Tensor, outlier_k: int):
     body = tensor.clone()
     body.scatter_(1, outlier_indices, 0.0)
     return body, outlier_indices.to(torch.int16), outlier_vals
+
+
+def _extract_token_topk_fp16_rescue(tensor: torch.Tensor, rescue_k: int):
+    if rescue_k <= 0:
+        empty_indices = torch.empty(tensor.size(0), 0, dtype=torch.int16, device=tensor.device)
+        empty_values = torch.empty(tensor.size(0), 0, dtype=torch.float16, device=tensor.device)
+        return tensor, empty_indices, empty_values
+
+    hidden_dim = tensor.size(1)
+    if hidden_dim > torch.iinfo(torch.int16).max:
+        raise ValueError(
+            f"hidden_dim={hidden_dim} exceeds int16 index capacity for token-topk rescue payload."
+        )
+
+    _, rescue_indices = torch.topk(tensor.abs(), rescue_k, dim=1)
+    rescue_values = torch.gather(tensor, 1, rescue_indices).to(torch.float16)
+    body = tensor.clone()
+    body.scatter_(1, rescue_indices, 0.0)
+    return body, rescue_indices.to(torch.int16), rescue_values
+
+
+def _reinterpret_byte_slice_aligned(byte_slice: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
+    if byte_slice.dtype != torch.uint8:
+        raise TypeError(f"Expected uint8 byte slice, got {byte_slice.dtype}.")
+    item_size = torch.empty((), dtype=dtype).element_size()
+    if byte_slice.numel() % item_size != 0:
+        raise ValueError(
+            f"Byte slice with numel={byte_slice.numel()} is not divisible by item_size={item_size} for dtype={dtype}."
+        )
+    # Some block-rescue payload sections start at byte offsets that are not naturally
+    # aligned for FP16/INT16 views. Clone into fresh storage before reinterpretation so
+    # rebuild/reference decode paths remain valid on CUDA.
+    return byte_slice.contiguous().clone().view(dtype)
+
+
+def _grouped_asym_int2_group_mse(tensor: torch.Tensor, group_size: int) -> torch.Tensor:
+    hidden_dim = tensor.size(1)
+    assert hidden_dim % group_size == 0, "hidden_dim must be divisible by group_size"
+
+    num_groups = hidden_dim // group_size
+    grouped = tensor.view(tensor.size(0), num_groups, group_size)
+    grouped_fp32 = grouped.to(torch.float32)
+
+    # Match grouped asymmetric INT2 quantization exactly enough for scoring:
+    # quantize each group independently, dequantize it, then compute group MSE.
+    min_val = grouped.amin(dim=-1, keepdim=True).to(torch.float16)
+    max_val = grouped.amax(dim=-1, keepdim=True).to(torch.float16)
+    scale = ((max_val - min_val) / 3.0).clamp(min=1e-5).to(torch.float16)
+
+    min_val_fp32 = min_val.to(torch.float32)
+    scale_fp32 = scale.to(torch.float32)
+    quantized = torch.round(((grouped_fp32 - min_val_fp32) / scale_fp32).clamp(0, 3))
+    dequantized = quantized * scale_fp32 + min_val_fp32
+    return (grouped_fp32 - dequantized).pow(2).mean(dim=-1)
+
+
+def _select_dense_outlier_groups(
+    tensor: torch.Tensor,
+    group_size: int,
+    outlier_group_k: int,
+) -> torch.Tensor:
+    hidden_dim = tensor.size(1)
+    assert hidden_dim % group_size == 0, "hidden_dim must be divisible by group_size"
+
+    num_groups = hidden_dim // group_size
+    if outlier_group_k <= 0:
+        return torch.zeros((tensor.size(0), num_groups), dtype=torch.bool, device=tensor.device)
+    if outlier_group_k >= num_groups:
+        return torch.ones((tensor.size(0), num_groups), dtype=torch.bool, device=tensor.device)
+
+    group_mse = _grouped_asym_int2_group_mse(tensor, group_size)
+    _, topk_indices = torch.topk(group_mse, outlier_group_k, dim=1)
+
+    group_mask = torch.zeros((tensor.size(0), num_groups), dtype=torch.bool, device=tensor.device)
+    group_mask.scatter_(1, topk_indices, True)
+    return group_mask
+
+
+def _select_dense_outlier_groups_global(
+    tensor: torch.Tensor,
+    group_size: int,
+    outlier_group_k: int,
+) -> torch.Tensor:
+    hidden_dim = tensor.size(1)
+    assert hidden_dim % group_size == 0, "hidden_dim must be divisible by group_size"
+
+    chunk_tokens = tensor.size(0)
+    num_groups = hidden_dim // group_size
+    total_groups = chunk_tokens * num_groups
+    if outlier_group_k <= 0:
+        return torch.zeros((chunk_tokens, num_groups), dtype=torch.bool, device=tensor.device)
+    if outlier_group_k >= total_groups:
+        return torch.ones((chunk_tokens, num_groups), dtype=torch.bool, device=tensor.device)
+
+    group_mse = _grouped_asym_int2_group_mse(tensor, group_size)
+    _, topk_indices = torch.topk(group_mse.reshape(-1), outlier_group_k)
+
+    group_mask = torch.zeros(total_groups, dtype=torch.bool, device=tensor.device)
+    group_mask.scatter_(0, topk_indices, True)
+    return group_mask.view(chunk_tokens, num_groups)
+
+
+def _block_asym_int2_block_mse(
+    tensor: torch.Tensor,
+    group_size: int,
+    token_block_size: int,
+) -> torch.Tensor:
+    return _block_asym_inner_group_quant_mse(
+        tensor,
+        group_size=group_size,
+        token_block_size=token_block_size,
+        inner_group_size=token_block_size * group_size,
+        num_bits=2,
+    )
+
+
+
+def _wkv_sensitivity_cache_key(
+    path_value: Optional[str],
+    device: torch.device,
+    num_layers: int,
+    num_dim_blocks: int,
+) -> Tuple[Tuple[str, str, int, int, Optional[int]], Optional[Path]]:
+    if device.index is None:
+        device_key = device.type
+    else:
+        device_key = f"{device.type}:{device.index}"
+
+    if not path_value:
+        return ("__missing_env__", device_key, int(num_layers), int(num_dim_blocks), None), None
+
+    path = Path(path_value).expanduser()
+    resolved_path = str(path.resolve()) if path.exists() else str(path)
+    mtime_ns = path.stat().st_mtime_ns if path.is_file() else None
+    return (resolved_path, device_key, int(num_layers), int(num_dim_blocks), mtime_ns), path
+
+
+def _all_ones_wkv_block_sensitivity(
+    num_layers: int,
+    num_dim_blocks: int,
+    device: torch.device,
+) -> torch.Tensor:
+    return torch.ones((num_layers, num_dim_blocks), dtype=torch.float32, device=device)
+
+
+def _load_wkv_block_sensitivity(
+    num_layers: int,
+    num_dim_blocks: int,
+    device,
+) -> torch.Tensor:
+    device = torch.device(device)
+    cache_key, path = _wkv_sensitivity_cache_key(
+        os.environ.get("HS_WKV_BLOCK_SENSITIVITY_PATH"),
+        device,
+        num_layers,
+        num_dim_blocks,
+    )
+    cached = _WKV_BLOCK_SENSITIVITY_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+
+    if path is None:
+        warnings.warn(
+            "[HSOffload] HS_WKV_BLOCK_SENSITIVITY_PATH is not set; using all-ones WKV block sensitivity.",
+            stacklevel=2,
+        )
+        sensitivity = _all_ones_wkv_block_sensitivity(num_layers, num_dim_blocks, device)
+        _WKV_BLOCK_SENSITIVITY_CACHE[cache_key] = sensitivity
+        return sensitivity
+
+    if not path.is_file():
+        warnings.warn(
+            f"[HSOffload] WKV block sensitivity file not found at {path}; using all-ones WKV block sensitivity.",
+            stacklevel=2,
+        )
+        sensitivity = _all_ones_wkv_block_sensitivity(num_layers, num_dim_blocks, device)
+        _WKV_BLOCK_SENSITIVITY_CACHE[cache_key] = sensitivity
+        return sensitivity
+
+    loaded = torch.load(path, map_location="cpu")
+    if torch.is_tensor(loaded):
+        sensitivity = loaded
+    elif isinstance(loaded, dict):
+        if "sensitivity" in loaded:
+            sensitivity = loaded["sensitivity"]
+        elif "wkv_sensitivity" in loaded:
+            sensitivity = loaded["wkv_sensitivity"]
+        else:
+            raise ValueError(
+                f"[HSOffload] WKV block sensitivity file {path} must contain "
+                "'sensitivity' or 'wkv_sensitivity'."
+            )
+    else:
+        raise ValueError(
+            f"[HSOffload] Unsupported WKV block sensitivity payload type: {type(loaded)!r} from {path}."
+        )
+
+    if not torch.is_tensor(sensitivity):
+        raise ValueError(f"[HSOffload] Loaded WKV sensitivity from {path} is not a tensor.")
+
+    expected_shape = (int(num_layers), int(num_dim_blocks))
+    sensitivity = sensitivity.to(dtype=torch.float32)
+    if tuple(sensitivity.shape) != expected_shape:
+        raise ValueError(
+            f"[HSOffload] WKV sensitivity shape mismatch for {path}: "
+            f"expected {expected_shape}, got {tuple(sensitivity.shape)}."
+        )
+
+    sensitivity = sensitivity.clamp(min=0).to(device=device)
+    _WKV_BLOCK_SENSITIVITY_CACHE[cache_key] = sensitivity
+    return sensitivity
+
+
+def _block_asym_inner_group_quant_mse(
+    tensor: torch.Tensor,
+    group_size: int,
+    token_block_size: int,
+    inner_group_size: int,
+    num_bits: int,
+) -> torch.Tensor:
+    chunk_tokens, hidden_dim = tensor.shape
+    assert chunk_tokens % token_block_size == 0, "chunk_tokens must be divisible by token_block_size"
+    assert hidden_dim % group_size == 0, "hidden_dim must be divisible by group_size"
+    assert inner_group_size > 0, "inner_group_size must be > 0"
+
+    num_token_blocks = chunk_tokens // token_block_size
+    num_dim_blocks = hidden_dim // group_size
+    block_values = token_block_size * group_size
+    assert block_values % inner_group_size == 0, "block_values must be divisible by inner_group_size"
+
+    blocks = tensor.view(
+        num_token_blocks,
+        token_block_size,
+        num_dim_blocks,
+        group_size,
+    ).permute(0, 2, 1, 3).contiguous()
+    flat_blocks = blocks.reshape(num_token_blocks, num_dim_blocks, block_values)
+    num_inner_groups_per_block = block_values // inner_group_size
+    grouped = flat_blocks.view(
+        num_token_blocks,
+        num_dim_blocks,
+        num_inner_groups_per_block,
+        inner_group_size,
+    )
+
+    qmax = (1 << num_bits) - 1
+    min_val = grouped.amin(dim=-1, keepdim=True).to(torch.float16)
+    max_val = grouped.amax(dim=-1, keepdim=True).to(torch.float16)
+    scale = ((max_val - min_val) / qmax).clamp(min=1e-5).to(torch.float16)
+
+    grouped_fp32 = grouped.to(torch.float32)
+    min_fp32 = min_val.to(torch.float32)
+    scale_fp32 = scale.to(torch.float32)
+    quantized = torch.round((grouped_fp32 - min_fp32) / scale_fp32).clamp(0, qmax)
+    dequantized = quantized * scale_fp32 + min_fp32
+    return (grouped_fp32 - dequantized).pow(2).mean(dim=(-1, -2))
+
+
+
+def _select_dense_outlier_blocks(
+    tensor: torch.Tensor,
+    group_size: int,
+    token_block_size: int,
+    outlier_block_k: int,
+) -> torch.Tensor:
+    chunk_tokens, hidden_dim = tensor.shape
+    assert chunk_tokens % token_block_size == 0, "chunk_tokens must be divisible by token_block_size"
+    assert hidden_dim % group_size == 0, "hidden_dim must be divisible by group_size"
+
+    num_token_blocks = chunk_tokens // token_block_size
+    num_dim_blocks = hidden_dim // group_size
+    if outlier_block_k <= 0:
+        return torch.zeros((num_token_blocks, num_dim_blocks), dtype=torch.bool, device=tensor.device)
+    if outlier_block_k >= num_dim_blocks:
+        return torch.ones((num_token_blocks, num_dim_blocks), dtype=torch.bool, device=tensor.device)
+
+    block_mse = _block_asym_int2_block_mse(tensor, group_size, token_block_size)
+    _, topk_indices = torch.topk(block_mse, outlier_block_k, dim=1)
+
+    block_mask = torch.zeros((num_token_blocks, num_dim_blocks), dtype=torch.bool, device=tensor.device)
+    block_mask.scatter_(1, topk_indices, True)
+    return block_mask
+
+
+def _select_dense_outlier_blocks_gain_inner(
+    tensor: torch.Tensor,
+    group_size: int,
+    token_block_size: int,
+    outlier_block_k: int,
+    int2_inner_group_size: int,
+    int4_inner_group_size: int,
+) -> torch.Tensor:
+    chunk_tokens, hidden_dim = tensor.shape
+    assert chunk_tokens % token_block_size == 0, "chunk_tokens must be divisible by token_block_size"
+    assert hidden_dim % group_size == 0, "hidden_dim must be divisible by group_size"
+
+    num_token_blocks = chunk_tokens // token_block_size
+    num_dim_blocks = hidden_dim // group_size
+    if outlier_block_k <= 0:
+        return torch.zeros((num_token_blocks, num_dim_blocks), dtype=torch.bool, device=tensor.device)
+    if outlier_block_k >= num_dim_blocks:
+        return torch.ones((num_token_blocks, num_dim_blocks), dtype=torch.bool, device=tensor.device)
+
+    mse_int2 = _block_asym_inner_group_quant_mse(
+        tensor,
+        group_size=group_size,
+        token_block_size=token_block_size,
+        inner_group_size=int2_inner_group_size,
+        num_bits=2,
+    )
+    mse_int4 = _block_asym_inner_group_quant_mse(
+        tensor,
+        group_size=group_size,
+        token_block_size=token_block_size,
+        inner_group_size=int4_inner_group_size,
+        num_bits=4,
+    )
+    gain = mse_int2 - mse_int4
+    _, topk_indices = torch.topk(gain, outlier_block_k, dim=1)
+
+    block_mask = torch.zeros((num_token_blocks, num_dim_blocks), dtype=torch.bool, device=tensor.device)
+    block_mask.scatter_(1, topk_indices, True)
+    return block_mask
+
+
+def _select_dense_outlier_blocks_wkv_mse(
+    tensor: torch.Tensor,
+    layer_idx: int,
+    group_size: int,
+    token_block_size: int,
+    outlier_block_k: int,
+    int2_inner_group_size: int,
+    sensitivity: torch.Tensor,
+) -> torch.Tensor:
+    chunk_tokens, hidden_dim = tensor.shape
+    assert chunk_tokens % token_block_size == 0, "chunk_tokens must be divisible by token_block_size"
+    assert hidden_dim % group_size == 0, "hidden_dim must be divisible by group_size"
+
+    num_token_blocks = chunk_tokens // token_block_size
+    num_dim_blocks = hidden_dim // group_size
+    if outlier_block_k <= 0:
+        return torch.zeros((num_token_blocks, num_dim_blocks), dtype=torch.bool, device=tensor.device)
+    if outlier_block_k >= num_dim_blocks:
+        return torch.ones((num_token_blocks, num_dim_blocks), dtype=torch.bool, device=tensor.device)
+    if layer_idx < 0 or layer_idx >= sensitivity.size(0):
+        raise ValueError(
+            f"[HSOffload] layer_idx={layer_idx} is out of bounds for WKV sensitivity with "
+            f"num_layers={sensitivity.size(0)}."
+        )
+    if sensitivity.size(1) != num_dim_blocks:
+        raise ValueError(
+            f"[HSOffload] WKV sensitivity dim-block mismatch: expected {num_dim_blocks}, got {sensitivity.size(1)}."
+        )
+
+    mse_int2 = _block_asym_inner_group_quant_mse(
+        tensor,
+        group_size=group_size,
+        token_block_size=token_block_size,
+        inner_group_size=int2_inner_group_size,
+        num_bits=2,
+    )
+    score = mse_int2 * sensitivity[layer_idx].view(1, num_dim_blocks)
+    _, topk_indices = torch.topk(score, outlier_block_k, dim=1)
+
+    block_mask = torch.zeros((num_token_blocks, num_dim_blocks), dtype=torch.bool, device=tensor.device)
+    block_mask.scatter_(1, topk_indices, True)
+    return block_mask
+
+
+def _select_dense_outlier_blocks_wkv_gain(
+    tensor: torch.Tensor,
+    layer_idx: int,
+    group_size: int,
+    token_block_size: int,
+    outlier_block_k: int,
+    int2_inner_group_size: int,
+    int4_inner_group_size: int,
+    sensitivity: torch.Tensor,
+) -> torch.Tensor:
+    chunk_tokens, hidden_dim = tensor.shape
+    assert chunk_tokens % token_block_size == 0, "chunk_tokens must be divisible by token_block_size"
+    assert hidden_dim % group_size == 0, "hidden_dim must be divisible by group_size"
+
+    num_token_blocks = chunk_tokens // token_block_size
+    num_dim_blocks = hidden_dim // group_size
+    if outlier_block_k <= 0:
+        return torch.zeros((num_token_blocks, num_dim_blocks), dtype=torch.bool, device=tensor.device)
+    if outlier_block_k >= num_dim_blocks:
+        return torch.ones((num_token_blocks, num_dim_blocks), dtype=torch.bool, device=tensor.device)
+    if layer_idx < 0 or layer_idx >= sensitivity.size(0):
+        raise ValueError(
+            f"[HSOffload] layer_idx={layer_idx} is out of bounds for WKV sensitivity with "
+            f"num_layers={sensitivity.size(0)}."
+        )
+    if sensitivity.size(1) != num_dim_blocks:
+        raise ValueError(
+            f"[HSOffload] WKV sensitivity dim-block mismatch: expected {num_dim_blocks}, got {sensitivity.size(1)}."
+        )
+
+    mse_int2 = _block_asym_inner_group_quant_mse(
+        tensor,
+        group_size=group_size,
+        token_block_size=token_block_size,
+        inner_group_size=int2_inner_group_size,
+        num_bits=2,
+    )
+    mse_int4 = _block_asym_inner_group_quant_mse(
+        tensor,
+        group_size=group_size,
+        token_block_size=token_block_size,
+        inner_group_size=int4_inner_group_size,
+        num_bits=4,
+    )
+    gain = (mse_int2 - mse_int4).clamp(min=0)
+    score = gain * sensitivity[layer_idx].view(1, num_dim_blocks)
+    _, topk_indices = torch.topk(score, outlier_block_k, dim=1)
+
+    block_mask = torch.zeros((num_token_blocks, num_dim_blocks), dtype=torch.bool, device=tensor.device)
+    block_mask.scatter_(1, topk_indices, True)
+    return block_mask
 
 """
 FP16 (Baseline)
@@ -584,11 +1073,14 @@ class ResidualInt8XORZstdCodec(Codec):
 DeepSpeed original INT8
 """
 class DSInt8Codec(Codec):
-    def __init__(self, hidden_dim: int, chunk_tokens: int, num_layers: int):
+    def __init__(self, hidden_dim: int, chunk_tokens: int, num_layers: int, group_size: int = None):
         super().__init__(hidden_dim, chunk_tokens, num_layers)
+        if group_size is None:
+            group_size = self.hidden_dim
+        assert hidden_dim % group_size == 0, "hidden_dim must be divisible by group_size"
         self.quant_config = {
             'num_bits': 8,
-            'group_size': self.hidden_dim, 
+            'group_size': group_size, 
             'group_dim': 1,
             'symmetric': False
         }
@@ -623,11 +1115,12 @@ class DSInt8Codec(Codec):
 DeepSpeed original INT4
 """
 class DSInt4Codec(Codec):
-    def __init__(self, hidden_dim: int, chunk_tokens: int, num_layers: int):
+    def __init__(self, hidden_dim: int, chunk_tokens: int, num_layers: int, group_size: int = 128):
         super().__init__(hidden_dim, chunk_tokens, num_layers)
+        assert hidden_dim % group_size == 0, "hidden_dim must be divisible by group_size"
         self.quant_config = {
             'num_bits': 4,
-            'group_size': 128,
+            'group_size': group_size,
             'group_dim': 1,
             'symmetric': False
         }
@@ -664,11 +1157,14 @@ class DSInt4Codec(Codec):
 DeepSpeed original Residual INT8
 """
 class DSResidualInt8Codec(Codec):
-    def __init__(self, hidden_dim: int, chunk_tokens: int, num_layers: int):
+    def __init__(self, hidden_dim: int, chunk_tokens: int, num_layers: int, group_size: int = None):
         super().__init__(hidden_dim, chunk_tokens, num_layers)
+        if group_size is None:
+            group_size = self.hidden_dim
+        assert hidden_dim % group_size == 0, "hidden_dim must be divisible by group_size"
         self.quant_config = {
             'num_bits': 8,             
-            'group_size': self.hidden_dim,  
+            'group_size': group_size,  
             'group_dim': 1,            
             'symmetric': False        
         }
@@ -724,11 +1220,12 @@ class DSResidualInt8Codec(Codec):
 DeepSpeed original Residual INT4
 """
 class DSResidualInt4Codec(Codec):
-    def __init__(self, hidden_dim: int, chunk_tokens: int, num_layers: int):
+    def __init__(self, hidden_dim: int, chunk_tokens: int, num_layers: int, group_size: int = 128):
         super().__init__(hidden_dim, chunk_tokens, num_layers)
+        assert hidden_dim % group_size == 0, "hidden_dim must be divisible by group_size"
         self.quant_config = {
             'num_bits': 4,             
-            'group_size': 128,          
+            'group_size': group_size,          
             'group_dim': 1,            
             'symmetric': False        
         }
@@ -786,12 +1283,13 @@ class DSResidualInt4Codec(Codec):
 DeepSpeed original Outlier INT4
 """
 class DSOutlierInt4Codec(Codec):
-    def __init__(self, hidden_dim: int, chunk_tokens: int, num_layers: int, outlier_k: int = 32):
+    def __init__(self, hidden_dim: int, chunk_tokens: int, num_layers: int, outlier_k: int = 32, group_size: int = 128):
         super().__init__(hidden_dim, chunk_tokens, num_layers)
+        assert hidden_dim % group_size == 0, "hidden_dim must be divisible by group_size"
         self.outlier_k = outlier_k
         self.quant_config = {
             'num_bits': 4,              
-            'group_size': 128,         
+            'group_size': group_size,         
             'group_dim': 1,              
             'symmetric': False           
         }
@@ -858,13 +1356,14 @@ from typing import Optional
 from deepspeed.inference.quantization.utils import Quantizer, DeQuantizer
 
 class DSResidualOutlierInt4Codec(Codec):
-    def __init__(self, hidden_dim: int, chunk_tokens: int, num_layers: int, outlier_k: int = 32):
+    def __init__(self, hidden_dim: int, chunk_tokens: int, num_layers: int, outlier_k: int = 32, group_size: int = 128):
         super().__init__(hidden_dim, chunk_tokens, num_layers)
+        assert hidden_dim % group_size == 0, "hidden_dim must be divisible by group_size"
         
         self.outlier_k = outlier_k
         self.quant_config = {
             'num_bits': 4,              
-            'group_size': 128,         
+            'group_size': group_size,         
             'group_dim': 1,              
             'symmetric': False           
         }
@@ -953,12 +1452,15 @@ class DSResidualOutlierInt4Codec(Codec):
 Deepspeed Original Residual INT8 LZ4
 """
 class DSResidualInt8LZ4Codec(Codec):
-    def __init__(self, hidden_dim: int, chunk_tokens: int, num_layers: int):
+    def __init__(self, hidden_dim: int, chunk_tokens: int, num_layers: int, group_size: int = None):
         super().__init__(hidden_dim, chunk_tokens, num_layers)
+        if group_size is None:
+            group_size = self.hidden_dim
+        assert hidden_dim % group_size == 0, "hidden_dim must be divisible by group_size"
         
         self.quant_config = {
             'num_bits': 8,             
-            'group_size': self.hidden_dim,  
+            'group_size': group_size,  
             'group_dim': 1,            
             'symmetric': False        
         }
@@ -1030,12 +1532,15 @@ class DSResidualInt8LZ4Codec(Codec):
 DeepSpeed Original Residual INT8 + ZSTD Codec
 """
 class DSResidualInt8ZstdCodec(Codec):
-    def __init__(self, hidden_dim: int, chunk_tokens: int, num_layers: int):
+    def __init__(self, hidden_dim: int, chunk_tokens: int, num_layers: int, group_size: int = None):
         super().__init__(hidden_dim, chunk_tokens, num_layers)
+        if group_size is None:
+            group_size = self.hidden_dim
+        assert hidden_dim % group_size == 0, "hidden_dim must be divisible by group_size"
         
         self.quant_config = {
             'num_bits': 8,             
-            'group_size': self.hidden_dim,  
+            'group_size': group_size,  
             'group_dim': 1,            
             'symmetric': False        
         }
@@ -1106,12 +1611,15 @@ class DSResidualInt8ZstdCodec(Codec):
 DeepSpeed Original Residual INT8 + XOR + ZSTD Codec
 """
 class DSResidualInt8XORZstdCodec(Codec):
-    def __init__(self, hidden_dim: int, chunk_tokens: int, num_layers: int):
+    def __init__(self, hidden_dim: int, chunk_tokens: int, num_layers: int, group_size: int = None):
         super().__init__(hidden_dim, chunk_tokens, num_layers)
+        if group_size is None:
+            group_size = self.hidden_dim
+        assert hidden_dim % group_size == 0, "hidden_dim must be divisible by group_size"
         
         self.quant_config = {
             'num_bits': 8,             
-            'group_size': self.hidden_dim,  
+            'group_size': group_size,  
             'group_dim': 1,            
             'symmetric': False        
         }
@@ -1551,6 +2059,44 @@ class SymINT2OutlierLast4Int8Codec(Codec):
         return self.int2_codec.decode(compressed, anchor, layer_idx, global_block_id)
 
 """
+HS Symmetric INT2 With Outliers, Layer 0 FP16
+"""
+class SymINT2OutlierLayer0FP16Codec(Codec):
+    def __init__(self, hidden_dim: int, chunk_tokens: int, num_layers: int):
+        super().__init__(hidden_dim, chunk_tokens, num_layers)
+        self.fp16_codec = FP16Codec(hidden_dim, chunk_tokens, num_layers)
+        self.int2_codec = SymINT2OutlierCodec(
+            hidden_dim=hidden_dim,
+            chunk_tokens=chunk_tokens,
+            num_layers=num_layers,
+            outlier_k=8,
+        )
+
+    def _use_fp16(self, layer_idx: int) -> bool:
+        return layer_idx == 0
+
+    def encode(
+        self,
+        chunk_to_compress: torch.Tensor,
+        layer_idx: int,
+        global_block_id: int,
+    ) -> EncodedChunk:
+        if self._use_fp16(layer_idx):
+            return self.fp16_codec.encode(chunk_to_compress, layer_idx, global_block_id)
+        return self.int2_codec.encode(chunk_to_compress, layer_idx, global_block_id)
+
+    def decode(
+        self,
+        compressed: torch.Tensor,
+        anchor: Optional[torch.Tensor],
+        layer_idx: int,
+        global_block_id: int,
+    ) -> torch.Tensor:
+        if self._use_fp16(layer_idx):
+            return self.fp16_codec.decode(compressed, anchor, layer_idx, global_block_id)
+        return self.int2_codec.decode(compressed, anchor, layer_idx, global_block_id)
+
+"""
 HS Asymmetric INT2 With Outliers
 """
 class AsymINT2OutlierCodec(AsymINT2Codec):
@@ -1597,6 +2143,44 @@ class AsymINT2OutlierCodec(AsymINT2Codec):
         dequantized = self._decode_body(scale, min_value, packed)
         dequantized.scatter_(1, outlier_indices.to(torch.int64), outlier_vals)
         return dequantized
+
+"""
+HS Asymmetric INT2 With Outliers, Layer 0 FP16
+"""
+class AsymINT2OutlierLayer0FP16Codec(Codec):
+    def __init__(self, hidden_dim: int, chunk_tokens: int, num_layers: int):
+        super().__init__(hidden_dim, chunk_tokens, num_layers)
+        self.fp16_codec = FP16Codec(hidden_dim, chunk_tokens, num_layers)
+        self.int2_codec = AsymINT2OutlierCodec(
+            hidden_dim=hidden_dim,
+            chunk_tokens=chunk_tokens,
+            num_layers=num_layers,
+            outlier_k=8,
+        )
+
+    def _use_fp16(self, layer_idx: int) -> bool:
+        return layer_idx == 0
+
+    def encode(
+        self,
+        chunk_to_compress: torch.Tensor,
+        layer_idx: int,
+        global_block_id: int,
+    ) -> EncodedChunk:
+        if self._use_fp16(layer_idx):
+            return self.fp16_codec.encode(chunk_to_compress, layer_idx, global_block_id)
+        return self.int2_codec.encode(chunk_to_compress, layer_idx, global_block_id)
+
+    def decode(
+        self,
+        compressed: torch.Tensor,
+        anchor: Optional[torch.Tensor],
+        layer_idx: int,
+        global_block_id: int,
+    ) -> torch.Tensor:
+        if self._use_fp16(layer_idx):
+            return self.fp16_codec.decode(compressed, anchor, layer_idx, global_block_id)
+        return self.int2_codec.decode(compressed, anchor, layer_idx, global_block_id)
 
 """
 HS Asymmetric INT2 with Outliers + Last 4 Layers FP16 with Outliers
@@ -1817,6 +2401,968 @@ class DSSymInt4Codec(Codec):
             packed, scale, self.chunk_tokens, self.hidden_dim)
     
 """
+HS Per-Channel Asymmetric INT2 With Outliers
+"""
+class PerChannelAsymINT2OutlierCodec(Codec):
+    def __init__(self, hidden_dim: int, chunk_tokens: int, num_layers: int, outlier_k: int = 8):
+        super().__init__(hidden_dim, chunk_tokens, num_layers)
+        assert hidden_dim % 4 == 0, "hidden_dim must be divisible by 4 for INT2 packing"
+        assert 0 <= outlier_k <= hidden_dim, "outlier_k must be in [0, hidden_dim]"
+        assert hidden_dim <= torch.iinfo(torch.int16).max, "hidden_dim must fit int16 outlier indices"
+        self.outlier_k = outlier_k
+
+    def encode(self, chunk_to_compress: torch.Tensor, layer_idx: int, global_block_id: int) -> EncodedChunk:
+        body, outlier_indices, outlier_vals = _extract_token_outliers(chunk_to_compress, self.outlier_k)
+
+        min_value = body.amin(dim=0, keepdim=True).to(torch.float16)
+        max_value = body.amax(dim=0, keepdim=True).to(torch.float16)
+        scale = ((max_value - min_value) / 3.0).clamp(min=1e-5).to(torch.float16)
+
+        quantized = torch.round((body - min_value) / scale).clamp(0, 3).to(torch.uint8)
+        packed = _pack_uint2_sequential(quantized)
+
+        min_bytes = min_value.contiguous().view(torch.uint8).reshape(-1)
+        scale_bytes = scale.contiguous().view(torch.uint8).reshape(-1)
+        idx_bytes = outlier_indices.contiguous().view(torch.uint8).reshape(-1)
+        val_bytes = outlier_vals.contiguous().view(torch.uint8).reshape(-1)
+        packed_bytes = packed.contiguous().view(torch.uint8).reshape(-1)
+
+        # Payload: [hidden_dim FP16 mins][hidden_dim FP16 scales][INT16 outlier indices][FP16 outlier values][packed uint2 body].
+        payload = torch.cat([min_bytes, scale_bytes, idx_bytes, val_bytes, packed_bytes], dim=0)
+        return EncodedChunk(payload=payload, actual_bytes=payload.numel())
+
+    def decode(self, compressed: torch.Tensor, anchor: Optional[torch.Tensor], layer_idx: int, global_block_id: int) -> torch.Tensor:
+        min_bytes_len = self.hidden_dim * 2
+        scale_bytes_len = self.hidden_dim * 2
+        idx_bytes_len = self.chunk_tokens * self.outlier_k * 2
+        val_bytes_len = self.chunk_tokens * self.outlier_k * 2
+        packed_bytes_len = self.chunk_tokens * (self.hidden_dim // 4)
+
+        p_min = min_bytes_len
+        p_scale = p_min + scale_bytes_len
+        p_idx = p_scale + idx_bytes_len
+        p_val = p_idx + val_bytes_len
+
+        min_value = compressed[:p_min].contiguous().view(torch.float16).reshape(1, self.hidden_dim)
+        scale = compressed[p_min:p_scale].contiguous().view(torch.float16).reshape(1, self.hidden_dim)
+        outlier_indices = compressed[p_scale:p_idx].contiguous().view(torch.int16).reshape(self.chunk_tokens, self.outlier_k)
+        outlier_vals = compressed[p_idx:p_val].contiguous().view(torch.float16).reshape(self.chunk_tokens, self.outlier_k)
+        packed = compressed[p_val:p_val + packed_bytes_len].contiguous().view(torch.uint8).reshape(
+            self.chunk_tokens, self.hidden_dim // 4)
+
+        q0 = (packed >> 6) & 0x03
+        q1 = (packed >> 4) & 0x03
+        q2 = (packed >> 2) & 0x03
+        q3 = packed & 0x03
+
+        quantized = torch.empty((self.chunk_tokens, self.hidden_dim), dtype=torch.float16, device=packed.device)
+        quantized[:, 0::4] = q0.to(torch.float16)
+        quantized[:, 1::4] = q1.to(torch.float16)
+        quantized[:, 2::4] = q2.to(torch.float16)
+        quantized[:, 3::4] = q3.to(torch.float16)
+
+        dequantized = quantized * scale + min_value
+        if self.outlier_k > 0:
+            dequantized.scatter_(1, outlier_indices.to(torch.int64), outlier_vals)
+        return dequantized
+
+"""
+HS Grouped Asymmetric INT2 With Per-Token Top-k INT2-Error Groups Quantized To DS INT4
+"""
+class GroupedAsymINT2DenseOutlierDSInt4Codec(Codec):
+    def __init__(self, hidden_dim: int, chunk_tokens: int, num_layers: int, outlier_k: int = 1, group_size: int = 64):
+        super().__init__(hidden_dim, chunk_tokens, num_layers)
+        assert hidden_dim % 4 == 0, "hidden_dim must be divisible by 4 for INT2 packing"
+        assert group_size % 4 == 0, "group_size must be divisible by 4 for INT2 packing"
+        assert hidden_dim % group_size == 0, "hidden_dim must be divisible by group_size"
+        assert outlier_k >= 0, "outlier_k must be >= 0"
+        self.outlier_k = outlier_k
+        self.group_size = group_size
+        self.num_groups = hidden_dim // group_size
+        self.int4_quant_config = {
+            'num_bits': 4,
+            'group_size': group_size,
+            'group_dim': 1,
+            'symmetric': False,
+        }
+        self.int4_quantizer = Quantizer(self.int4_quant_config)
+        self.int4_dequantizer = DeQuantizer(self.int4_quant_config, dtype=torch.float16)
+
+    def _select_int4_group_mask(self, chunk_to_compress: torch.Tensor) -> torch.Tensor:
+        return _select_dense_outlier_groups(
+            chunk_to_compress,
+            self.group_size,
+            outlier_group_k=self.outlier_k,
+        )
+
+    def encode(self, chunk_to_compress: torch.Tensor, layer_idx: int, global_block_id: int) -> EncodedChunk:
+        grouped = chunk_to_compress.view(self.chunk_tokens, self.num_groups, self.group_size)
+        int4_group_mask = self._select_int4_group_mask(chunk_to_compress)
+
+        int4_groups = grouped[int4_group_mask]
+        int2_groups = grouped[~int4_group_mask]
+
+        if int4_groups.numel() > 0:
+            int4_quantized, int4_scale, int4_min = self.int4_quantizer.quantize(int4_groups)
+        else:
+            int4_quantized = torch.empty(0, self.group_size // 2, dtype=torch.uint8, device=chunk_to_compress.device)
+            int4_scale = torch.empty(0, 1, dtype=torch.float16, device=chunk_to_compress.device)
+            int4_min = torch.empty(0, 1, dtype=torch.float16, device=chunk_to_compress.device)
+
+        if int2_groups.numel() > 0:
+            int2_min = int2_groups.amin(dim=-1, keepdim=True).to(torch.float16)
+            int2_max = int2_groups.amax(dim=-1, keepdim=True).to(torch.float16)
+            int2_scale = ((int2_max - int2_min) / 3.0).clamp(min=1e-5).to(torch.float16)
+            int2_quantized = torch.round((int2_groups - int2_min) / int2_scale).clamp(0, 3).to(torch.uint8)
+            int2_packed = _pack_uint2_sequential(int2_quantized)
+        else:
+            int2_min = torch.empty(0, 1, dtype=torch.float16, device=chunk_to_compress.device)
+            int2_scale = torch.empty(0, 1, dtype=torch.float16, device=chunk_to_compress.device)
+            int2_packed = torch.empty(0, self.group_size // 4, dtype=torch.uint8, device=chunk_to_compress.device)
+
+        group_mask_bytes = int4_group_mask.to(torch.uint8).reshape(-1)
+        int4_scale_bytes = int4_scale.contiguous().view(torch.uint8).reshape(-1)
+        int4_min_bytes = int4_min.contiguous().view(torch.uint8).reshape(-1)
+        int4_quantized_bytes = int4_quantized.contiguous().view(torch.uint8).reshape(-1)
+        int2_scale_bytes = int2_scale.contiguous().view(torch.uint8).reshape(-1)
+        int2_min_bytes = int2_min.contiguous().view(torch.uint8).reshape(-1)
+        int2_packed_bytes = int2_packed.contiguous().view(torch.uint8).reshape(-1)
+
+        # Payload: [group INT4 mask][INT4 scales][INT4 mins][INT4 packed groups][INT2 scales][INT2 mins][INT2 packed groups].
+        payload = torch.cat([
+            group_mask_bytes,
+            int4_scale_bytes,
+            int4_min_bytes,
+            int4_quantized_bytes,
+            int2_scale_bytes,
+            int2_min_bytes,
+            int2_packed_bytes,
+        ], dim=0)
+        return EncodedChunk(payload=payload, actual_bytes=payload.numel())
+
+    def decode(self, compressed: torch.Tensor, anchor: Optional[torch.Tensor], layer_idx: int, global_block_id: int) -> torch.Tensor:
+        mask_bytes_len = self.chunk_tokens * self.num_groups
+        int4_group_mask = compressed[:mask_bytes_len].contiguous().view(torch.uint8).reshape(
+            self.chunk_tokens, self.num_groups).to(torch.bool)
+
+        num_int4_groups = int(int4_group_mask.sum().item())
+        num_int2_groups = self.chunk_tokens * self.num_groups - num_int4_groups
+
+        int4_scale_bytes_len = num_int4_groups * 2
+        int4_min_bytes_len = num_int4_groups * 2
+        int4_packed_bytes_len = num_int4_groups * (self.group_size // 2)
+        int2_scale_bytes_len = num_int2_groups * 2
+        int2_min_bytes_len = num_int2_groups * 2
+        int2_packed_bytes_len = num_int2_groups * (self.group_size // 4)
+
+        p_mask = mask_bytes_len
+        p_int4_scale = p_mask + int4_scale_bytes_len
+        p_int4_min = p_int4_scale + int4_min_bytes_len
+        p_int4_packed = p_int4_min + int4_packed_bytes_len
+        p_int2_scale = p_int4_packed + int2_scale_bytes_len
+        p_int2_min = p_int2_scale + int2_min_bytes_len
+
+        grouped = torch.empty(
+            (self.chunk_tokens, self.num_groups, self.group_size),
+            dtype=torch.float16,
+            device=compressed.device,
+        )
+
+        if num_int4_groups > 0:
+            int4_scale = compressed[p_mask:p_int4_scale].contiguous().view(torch.float16).reshape(num_int4_groups, 1)
+            int4_min = compressed[p_int4_scale:p_int4_min].contiguous().view(torch.float16).reshape(num_int4_groups, 1)
+            int4_quantized = compressed[p_int4_min:p_int4_packed].contiguous().reshape(num_int4_groups, self.group_size // 2)
+            grouped[int4_group_mask] = self.int4_dequantizer.dequantize(int4_quantized, int4_scale, int4_min)
+
+        if num_int2_groups > 0:
+            int2_scale = compressed[p_int4_packed:p_int2_scale].contiguous().view(torch.float16).reshape(num_int2_groups, 1)
+            int2_min = compressed[p_int2_scale:p_int2_min].contiguous().view(torch.float16).reshape(num_int2_groups, 1)
+            int2_packed = compressed[p_int2_min:p_int2_min + int2_packed_bytes_len].contiguous().view(torch.uint8).reshape(
+                num_int2_groups, self.group_size // 4)
+
+            q0 = (int2_packed >> 6) & 0x03
+            q1 = (int2_packed >> 4) & 0x03
+            q2 = (int2_packed >> 2) & 0x03
+            q3 = int2_packed & 0x03
+
+            int2_quantized = torch.empty((num_int2_groups, self.group_size), dtype=torch.float16, device=int2_packed.device)
+            int2_quantized[:, 0::4] = q0.to(torch.float16)
+            int2_quantized[:, 1::4] = q1.to(torch.float16)
+            int2_quantized[:, 2::4] = q2.to(torch.float16)
+            int2_quantized[:, 3::4] = q3.to(torch.float16)
+
+            grouped[~int4_group_mask] = int2_quantized * int2_scale + int2_min
+
+        return grouped.view(self.chunk_tokens, self.hidden_dim)
+
+"""
+HS Grouped Asymmetric INT2 With Chunk-Global Top-k INT2-Error Groups Quantized To DS INT4
+"""
+class GroupedAsymINT2DenseOutlierInt4GlobalTopkCodec(GroupedAsymINT2DenseOutlierDSInt4Codec):
+    def _select_int4_group_mask(self, chunk_to_compress: torch.Tensor) -> torch.Tensor:
+        return _select_dense_outlier_groups_global(
+            chunk_to_compress,
+            self.group_size,
+            outlier_group_k=self.outlier_k,
+        )
+
+"""
+HS Grouped Asymmetric INT2 With Per-Token Top-k INT2-Error Groups Kept In FP16
+"""
+class GroupedAsymINT2DenseOutlierFP16Codec(Codec):
+    def __init__(self, hidden_dim: int, chunk_tokens: int, num_layers: int, outlier_k: int = 1, group_size: int = 64):
+        super().__init__(hidden_dim, chunk_tokens, num_layers)
+        assert hidden_dim % 4 == 0, "hidden_dim must be divisible by 4 for INT2 packing"
+        assert group_size % 4 == 0, "group_size must be divisible by 4 for INT2 packing"
+        assert hidden_dim % group_size == 0, "hidden_dim must be divisible by group_size"
+        assert outlier_k >= 0, "outlier_k must be >= 0"
+        self.outlier_k = outlier_k
+        self.group_size = group_size
+        self.num_groups = hidden_dim // group_size
+
+    def _select_fp16_group_mask(self, chunk_to_compress: torch.Tensor) -> torch.Tensor:
+        return _select_dense_outlier_groups(
+            chunk_to_compress,
+            self.group_size,
+            outlier_group_k=self.outlier_k,
+        )
+
+    def encode(self, chunk_to_compress: torch.Tensor, layer_idx: int, global_block_id: int) -> EncodedChunk:
+        grouped = chunk_to_compress.view(self.chunk_tokens, self.num_groups, self.group_size)
+        fp16_group_mask = self._select_fp16_group_mask(chunk_to_compress)
+
+        fp16_groups = grouped[fp16_group_mask]
+        int2_groups = grouped[~fp16_group_mask]
+
+        if int2_groups.numel() > 0:
+            min_val = int2_groups.amin(dim=-1, keepdim=True).to(torch.float16)
+            max_val = int2_groups.amax(dim=-1, keepdim=True).to(torch.float16)
+            scale = ((max_val - min_val) / 3.0).clamp(min=1e-5).to(torch.float16)
+            quantized = torch.round((int2_groups - min_val) / scale).clamp(0, 3).to(torch.uint8)
+            packed = _pack_uint2_sequential(quantized)
+        else:
+            min_val = torch.empty(0, 1, dtype=torch.float16, device=chunk_to_compress.device)
+            scale = torch.empty(0, 1, dtype=torch.float16, device=chunk_to_compress.device)
+            packed = torch.empty(0, self.group_size // 4, dtype=torch.uint8, device=chunk_to_compress.device)
+
+        group_mask_bytes = fp16_group_mask.to(torch.uint8).reshape(-1)
+        fp16_bytes = fp16_groups.contiguous().view(torch.uint8).reshape(-1)
+        scale_bytes = scale.contiguous().view(torch.uint8).reshape(-1)
+        min_bytes = min_val.contiguous().view(torch.uint8).reshape(-1)
+        packed_bytes = packed.contiguous().view(torch.uint8).reshape(-1)
+
+        # Payload: [group FP16 mask][FP16 groups][FP16 scales][FP16 mins][packed uint2 groups].
+        payload = torch.cat([group_mask_bytes, fp16_bytes, scale_bytes, min_bytes, packed_bytes], dim=0)
+        return EncodedChunk(payload=payload, actual_bytes=payload.numel())
+
+    def decode(self, compressed: torch.Tensor, anchor: Optional[torch.Tensor], layer_idx: int, global_block_id: int) -> torch.Tensor:
+        mask_bytes_len = self.chunk_tokens * self.num_groups
+        fp16_group_mask = compressed[:mask_bytes_len].contiguous().view(torch.uint8).reshape(
+            self.chunk_tokens, self.num_groups).to(torch.bool)
+
+        num_fp16_groups = int(fp16_group_mask.sum().item())
+        num_int2_groups = self.chunk_tokens * self.num_groups - num_fp16_groups
+
+        fp16_bytes_len = num_fp16_groups * self.group_size * 2
+        scale_bytes_len = num_int2_groups * 2
+        min_bytes_len = num_int2_groups * 2
+        packed_bytes_len = num_int2_groups * (self.group_size // 4)
+
+        p_mask = mask_bytes_len
+        p_fp16 = p_mask + fp16_bytes_len
+        p_scale = p_fp16 + scale_bytes_len
+        p_min = p_scale + min_bytes_len
+
+        grouped = torch.empty(
+            (self.chunk_tokens, self.num_groups, self.group_size),
+            dtype=torch.float16,
+            device=compressed.device,
+        )
+
+        if num_fp16_groups > 0:
+            fp16_groups = compressed[p_mask:p_fp16].contiguous().view(torch.float16).reshape(
+                num_fp16_groups, self.group_size)
+            grouped[fp16_group_mask] = fp16_groups
+
+        if num_int2_groups > 0:
+            scale = compressed[p_fp16:p_scale].contiguous().view(torch.float16).reshape(num_int2_groups, 1)
+            min_val = compressed[p_scale:p_min].contiguous().view(torch.float16).reshape(num_int2_groups, 1)
+            packed = compressed[p_min:p_min + packed_bytes_len].contiguous().view(torch.uint8).reshape(
+                num_int2_groups, self.group_size // 4)
+
+            q0 = (packed >> 6) & 0x03
+            q1 = (packed >> 4) & 0x03
+            q2 = (packed >> 2) & 0x03
+            q3 = packed & 0x03
+
+            quantized = torch.empty((num_int2_groups, self.group_size), dtype=torch.float16, device=packed.device)
+            quantized[:, 0::4] = q0.to(torch.float16)
+            quantized[:, 1::4] = q1.to(torch.float16)
+            quantized[:, 2::4] = q2.to(torch.float16)
+            quantized[:, 3::4] = q3.to(torch.float16)
+
+            grouped[~fp16_group_mask] = quantized * scale + min_val
+
+        return grouped.view(self.chunk_tokens, self.hidden_dim)
+
+"""
+HS Grouped Asymmetric INT2 With Chunk-Global Top-k INT2-Error Groups Kept In FP16
+Use outlier_k to choose the total top-k INT2-error groups across the full [chunk_tokens, hidden_dim / group_size] grid.
+"""
+class GroupedAsymINT2DenseOutlierFP16GlobalTopkCodec(GroupedAsymINT2DenseOutlierFP16Codec):
+    def _select_fp16_group_mask(self, chunk_to_compress: torch.Tensor) -> torch.Tensor:
+        return _select_dense_outlier_groups_global(
+            chunk_to_compress,
+            self.group_size,
+            outlier_group_k=self.outlier_k,
+        )
+
+"""
+HS Block-Wise Asymmetric INT2 With Per-Token-Block Top-k INT2-Error Blocks Quantized To DS INT4
+"""
+class BlockAsymINT2DenseOutlierInt4Codec(Codec):
+    def __init__(
+        self,
+        hidden_dim: int,
+        chunk_tokens: int,
+        num_layers: int,
+        group_size: int = 64,
+        token_block_size: int = 64,
+        outlier_k: int = 1,
+        int4_inner_group_size: Optional[int] = None,
+        int2_inner_group_size: Optional[int] = None,
+        block_outlier_score: str = "int2_full_block_mse",
+    ):
+        super().__init__(hidden_dim, chunk_tokens, num_layers)
+        self.group_size = group_size
+        self.token_block_size = token_block_size
+        self.outlier_k = outlier_k
+        self.num_token_blocks = chunk_tokens // token_block_size
+        self.num_dim_blocks = hidden_dim // group_size
+        self.block_values = token_block_size * group_size
+        if int4_inner_group_size is None:
+            int4_inner_group_size = self.block_values
+        if int2_inner_group_size is None:
+            int2_inner_group_size = self.block_values
+        self.int4_inner_group_size = int4_inner_group_size
+        self.int2_inner_group_size = int2_inner_group_size
+        self.block_outlier_score = block_outlier_score
+        assert self.outlier_k >= 0, "outlier_k must be >= 0"
+        assert self.int4_inner_group_size > 0, "int4_inner_group_size must be > 0"
+        assert self.int2_inner_group_size > 0, "int2_inner_group_size must be > 0"
+        assert self.block_values % self.int4_inner_group_size == 0, "block_values must be divisible by int4_inner_group_size"
+        assert self.block_values % self.int2_inner_group_size == 0, "block_values must be divisible by int2_inner_group_size"
+        assert self.int4_inner_group_size % 2 == 0, "int4_inner_group_size must be divisible by 2 for INT4 packing"
+        assert self.int2_inner_group_size % 4 == 0, "int2_inner_group_size must be divisible by 4 for INT2 packing"
+        assert self.group_size % 4 == 0, "group_size must be divisible by 4 for INT2 packing"
+        assert self.chunk_tokens % self.token_block_size == 0, "chunk_tokens must be divisible by token_block_size"
+        assert self.hidden_dim % self.group_size == 0, "hidden_dim must be divisible by group_size"
+        assert self.block_outlier_score in (
+            "int2_full_block_mse",
+            "int4_gain_inner_mse",
+            "wkv_weighted_int2_mse",
+            "wkv_weighted_int4_gain",
+        ), "block_outlier_score must be one of: int2_full_block_mse, int4_gain_inner_mse, wkv_weighted_int2_mse, wkv_weighted_int4_gain"
+        self.num_int4_inner_groups_per_block = self.block_values // self.int4_inner_group_size
+        self.num_int2_inner_groups_per_block = self.block_values // self.int2_inner_group_size
+        self.int4_quant_config = {
+            'num_bits': 4,
+            'group_size': self.int4_inner_group_size,
+            'group_dim': 1,
+            'symmetric': False,
+        }
+        self.int4_quantizer = Quantizer(self.int4_quant_config)
+        self.int4_dequantizer = DeQuantizer(self.int4_quant_config, dtype=torch.float16)
+
+    def _select_int4_block_mask(self, chunk_to_compress: torch.Tensor, layer_idx: int) -> torch.Tensor:
+        if self.block_outlier_score == "int2_full_block_mse":
+            return _select_dense_outlier_blocks(
+                chunk_to_compress,
+                self.group_size,
+                self.token_block_size,
+                outlier_block_k=self.outlier_k,
+            )
+        if self.block_outlier_score == "int4_gain_inner_mse":
+            return _select_dense_outlier_blocks_gain_inner(
+                chunk_to_compress,
+                group_size=self.group_size,
+                token_block_size=self.token_block_size,
+                outlier_block_k=self.outlier_k,
+                int2_inner_group_size=self.int2_inner_group_size,
+                int4_inner_group_size=self.int4_inner_group_size,
+            )
+        if self.block_outlier_score in ("wkv_weighted_int2_mse", "wkv_weighted_int4_gain"):
+            if layer_idx < 0 or layer_idx >= self.num_layers:
+                raise ValueError(
+                    f"[HSOffload] layer_idx={layer_idx} is out of bounds for codec configured with num_layers={self.num_layers}."
+                )
+            sensitivity = _load_wkv_block_sensitivity(
+                self.num_layers,
+                self.num_dim_blocks,
+                chunk_to_compress.device,
+            )
+            if self.block_outlier_score == "wkv_weighted_int2_mse":
+                return _select_dense_outlier_blocks_wkv_mse(
+                    chunk_to_compress,
+                    layer_idx=layer_idx,
+                    group_size=self.group_size,
+                    token_block_size=self.token_block_size,
+                    outlier_block_k=self.outlier_k,
+                    int2_inner_group_size=self.int2_inner_group_size,
+                    sensitivity=sensitivity,
+                )
+            return _select_dense_outlier_blocks_wkv_gain(
+                chunk_to_compress,
+                layer_idx=layer_idx,
+                group_size=self.group_size,
+                token_block_size=self.token_block_size,
+                outlier_block_k=self.outlier_k,
+                int2_inner_group_size=self.int2_inner_group_size,
+                int4_inner_group_size=self.int4_inner_group_size,
+                sensitivity=sensitivity,
+            )
+        raise AssertionError(f"Unsupported block_outlier_score: {self.block_outlier_score}")
+
+    def encode(self, chunk_to_compress: torch.Tensor, layer_idx: int, global_block_id: int) -> EncodedChunk:
+        blocks = chunk_to_compress.view(
+            self.num_token_blocks,
+            self.token_block_size,
+            self.num_dim_blocks,
+            self.group_size,
+        ).permute(0, 2, 1, 3).contiguous()
+        int4_block_mask = self._select_int4_block_mask(chunk_to_compress, layer_idx)
+
+        int4_blocks = blocks[int4_block_mask]
+        int2_blocks = blocks[~int4_block_mask]
+
+        if int4_blocks.numel() > 0:
+            flat_int4_blocks = int4_blocks.reshape(-1, self.block_values)
+            int4_quantized, int4_scale, int4_min = self.int4_quantizer.quantize(flat_int4_blocks)
+        else:
+            int4_quantized = torch.empty(0, self.block_values // 2, dtype=torch.uint8, device=chunk_to_compress.device)
+            int4_scale = torch.empty(
+                0,
+                self.num_int4_inner_groups_per_block,
+                dtype=torch.float16,
+                device=chunk_to_compress.device,
+            )
+            int4_min = torch.empty(
+                0,
+                self.num_int4_inner_groups_per_block,
+                dtype=torch.float16,
+                device=chunk_to_compress.device,
+            )
+
+        if int2_blocks.numel() > 0:
+            flat_int2_blocks = int2_blocks.reshape(-1, self.block_values)
+            grouped_int2_blocks = flat_int2_blocks.view(
+                -1,
+                self.num_int2_inner_groups_per_block,
+                self.int2_inner_group_size,
+            )
+            int2_min = grouped_int2_blocks.amin(dim=-1).to(torch.float16)
+            int2_max = grouped_int2_blocks.amax(dim=-1).to(torch.float16)
+            int2_scale = ((int2_max - int2_min) / 3.0).clamp(min=1e-5).to(torch.float16)
+            int2_quantized_grouped = torch.round(
+                (grouped_int2_blocks - int2_min.unsqueeze(-1)) / int2_scale.unsqueeze(-1)
+            ).clamp(0, 3).to(torch.uint8)
+            int2_quantized = int2_quantized_grouped.reshape(-1, self.block_values)
+            int2_packed = _pack_uint2_sequential(int2_quantized)
+        else:
+            int2_min = torch.empty(
+                0,
+                self.num_int2_inner_groups_per_block,
+                dtype=torch.float16,
+                device=chunk_to_compress.device,
+            )
+            int2_scale = torch.empty(
+                0,
+                self.num_int2_inner_groups_per_block,
+                dtype=torch.float16,
+                device=chunk_to_compress.device,
+            )
+            int2_packed = torch.empty(0, self.block_values // 4, dtype=torch.uint8, device=chunk_to_compress.device)
+
+        block_mask_bytes = int4_block_mask.to(torch.uint8).reshape(-1)
+        int4_scale_bytes = int4_scale.contiguous().view(torch.uint8).reshape(-1)
+        int4_min_bytes = int4_min.contiguous().view(torch.uint8).reshape(-1)
+        int4_quantized_bytes = int4_quantized.contiguous().view(torch.uint8).reshape(-1)
+        int2_scale_bytes = int2_scale.contiguous().view(torch.uint8).reshape(-1)
+        int2_min_bytes = int2_min.contiguous().view(torch.uint8).reshape(-1)
+        int2_packed_bytes = int2_packed.contiguous().view(torch.uint8).reshape(-1)
+
+        # Payload: [block INT4 mask][INT4 scales][INT4 mins][INT4 packed blocks][INT2 scales][INT2 mins][INT2 packed blocks].
+        payload = torch.cat([
+            block_mask_bytes,
+            int4_scale_bytes,
+            int4_min_bytes,
+            int4_quantized_bytes,
+            int2_scale_bytes,
+            int2_min_bytes,
+            int2_packed_bytes,
+        ], dim=0)
+        return EncodedChunk(payload=payload, actual_bytes=payload.numel())
+
+    def decode(self, compressed: torch.Tensor, anchor: Optional[torch.Tensor], layer_idx: int, global_block_id: int) -> torch.Tensor:
+        mask_bytes_len = self.num_token_blocks * self.num_dim_blocks
+        int4_block_mask = compressed[:mask_bytes_len].contiguous().view(torch.uint8).reshape(
+            self.num_token_blocks, self.num_dim_blocks).to(torch.bool)
+
+        total_blocks = self.num_token_blocks * self.num_dim_blocks
+        num_int4_blocks = int(int4_block_mask.sum().item())
+        num_int2_blocks = total_blocks - num_int4_blocks
+
+        int4_scale_bytes_len = num_int4_blocks * self.num_int4_inner_groups_per_block * 2
+        int4_min_bytes_len = num_int4_blocks * self.num_int4_inner_groups_per_block * 2
+        int4_packed_bytes_len = num_int4_blocks * (self.block_values // 2)
+        int2_scale_bytes_len = num_int2_blocks * self.num_int2_inner_groups_per_block * 2
+        int2_min_bytes_len = num_int2_blocks * self.num_int2_inner_groups_per_block * 2
+        int2_packed_bytes_len = num_int2_blocks * (self.block_values // 4)
+
+        p_mask = mask_bytes_len
+        p_int4_scale = p_mask + int4_scale_bytes_len
+        p_int4_min = p_int4_scale + int4_min_bytes_len
+        p_int4_packed = p_int4_min + int4_packed_bytes_len
+        p_int2_scale = p_int4_packed + int2_scale_bytes_len
+        p_int2_min = p_int2_scale + int2_min_bytes_len
+
+        blocks = torch.empty(
+            (self.num_token_blocks, self.num_dim_blocks, self.token_block_size, self.group_size),
+            dtype=torch.float16,
+            device=compressed.device,
+        )
+
+        if num_int4_blocks > 0:
+            int4_scale = _reinterpret_byte_slice_aligned(compressed[p_mask:p_int4_scale], torch.float16).reshape(
+                num_int4_blocks, self.num_int4_inner_groups_per_block)
+            int4_min = _reinterpret_byte_slice_aligned(compressed[p_int4_scale:p_int4_min], torch.float16).reshape(
+                num_int4_blocks, self.num_int4_inner_groups_per_block)
+            int4_quantized = compressed[p_int4_min:p_int4_packed].contiguous().reshape(num_int4_blocks, self.block_values // 2)
+            int4_q_hi = (int4_quantized >> 4) & 0x0F
+            int4_q_lo = int4_quantized & 0x0F
+            int4_q_flat = torch.empty(
+                (num_int4_blocks, self.block_values),
+                dtype=torch.float16,
+                device=int4_quantized.device,
+            )
+            int4_q_flat[:, 0::2] = int4_q_hi.to(torch.float16)
+            int4_q_flat[:, 1::2] = int4_q_lo.to(torch.float16)
+            int4_q_grouped = int4_q_flat.view(
+                num_int4_blocks,
+                self.num_int4_inner_groups_per_block,
+                self.int4_inner_group_size,
+            )
+            int4_dequantized = (
+                int4_q_grouped / int4_scale.unsqueeze(-1) + int4_min.unsqueeze(-1)
+            ).reshape(num_int4_blocks, self.token_block_size, self.group_size)
+            blocks[int4_block_mask] = int4_dequantized
+
+        if num_int2_blocks > 0:
+            int2_scale = _reinterpret_byte_slice_aligned(compressed[p_int4_packed:p_int2_scale], torch.float16).reshape(
+                num_int2_blocks, self.num_int2_inner_groups_per_block)
+            int2_min = _reinterpret_byte_slice_aligned(compressed[p_int2_scale:p_int2_min], torch.float16).reshape(
+                num_int2_blocks, self.num_int2_inner_groups_per_block)
+            int2_packed = compressed[p_int2_min:p_int2_min + int2_packed_bytes_len].contiguous().view(torch.uint8).reshape(
+                num_int2_blocks, self.block_values // 4)
+
+            q0 = (int2_packed >> 6) & 0x03
+            q1 = (int2_packed >> 4) & 0x03
+            q2 = (int2_packed >> 2) & 0x03
+            q3 = int2_packed & 0x03
+
+            int2_quantized = torch.empty((num_int2_blocks, self.block_values), dtype=torch.float16, device=int2_packed.device)
+            int2_quantized[:, 0::4] = q0.to(torch.float16)
+            int2_quantized[:, 1::4] = q1.to(torch.float16)
+            int2_quantized[:, 2::4] = q2.to(torch.float16)
+            int2_quantized[:, 3::4] = q3.to(torch.float16)
+            int2_quantized_grouped = int2_quantized.view(
+                num_int2_blocks,
+                self.num_int2_inner_groups_per_block,
+                self.int2_inner_group_size,
+            )
+            int2_dequantized = (
+                int2_quantized_grouped * int2_scale.unsqueeze(-1) + int2_min.unsqueeze(-1)
+            ).reshape(num_int2_blocks, self.token_block_size, self.group_size)
+
+            blocks[~int4_block_mask] = int2_dequantized
+
+        return blocks.permute(0, 2, 1, 3).contiguous().view(self.chunk_tokens, self.hidden_dim)
+
+"""
+HS Block-Wise Asymmetric INT2 With Per-Token-Block Top-k INT2-Error Blocks Quantized To DS INT4
+using an INT4 inner group size of 64 within each outlier block.
+"""
+class BlockAsymINT2DenseOutlierInt4Inner64Codec(BlockAsymINT2DenseOutlierInt4Codec):
+    def __init__(
+        self,
+        hidden_dim: int,
+        chunk_tokens: int,
+        num_layers: int,
+        group_size: int = 64,
+        token_block_size: int = 64,
+        outlier_k: int = 1,
+    ):
+        super().__init__(
+            hidden_dim,
+            chunk_tokens,
+            num_layers,
+            group_size=group_size,
+            token_block_size=token_block_size,
+            outlier_k=outlier_k,
+            int4_inner_group_size=64,
+        )
+
+"""
+HS Block-Wise Asymmetric INT2 With Per-Token-Block Top-k INT2-Error Blocks
+using an INT2 inner group size of 64 and an INT4 inner group size of 64.
+"""
+class BlockAsymINT2Inner64DenseOutlierInt4Inner64Codec(BlockAsymINT2DenseOutlierInt4Codec):
+    def __init__(
+        self,
+        hidden_dim: int,
+        chunk_tokens: int,
+        num_layers: int,
+        group_size: int = 64,
+        token_block_size: int = 64,
+        outlier_k: int = 1,
+    ):
+        super().__init__(
+            hidden_dim,
+            chunk_tokens,
+            num_layers,
+            group_size=group_size,
+            token_block_size=token_block_size,
+            outlier_k=outlier_k,
+            int4_inner_group_size=64,
+            int2_inner_group_size=64,
+        )
+
+"""
+HS Block-Wise Asymmetric INT2 With Per-Token-Block Top-k INT2-error blocks selected
+by inner-group gain: MSE(INT2 inner64) - MSE(INT4 inner64).
+"""
+class BlockAsymINT2Inner64DenseOutlierInt4Inner64GainCodec(BlockAsymINT2DenseOutlierInt4Codec):
+    def __init__(
+        self,
+        hidden_dim: int,
+        chunk_tokens: int,
+        num_layers: int,
+        group_size: int = 64,
+        token_block_size: int = 64,
+        outlier_k: int = 1,
+    ):
+        super().__init__(
+            hidden_dim,
+            chunk_tokens,
+            num_layers,
+            group_size=group_size,
+            token_block_size=token_block_size,
+            outlier_k=outlier_k,
+            int4_inner_group_size=64,
+            int2_inner_group_size=64,
+            block_outlier_score="int4_gain_inner_mse",
+        )
+
+"""
+HS Block-Wise Asymmetric INT2 With Per-Token-Block Top-k INT2-error blocks selected
+by W_K/W_V-weighted INT2 block MSE.
+"""
+class BlockAsymINT2Inner64DenseOutlierInt4Inner64WKVMSECodec(BlockAsymINT2DenseOutlierInt4Codec):
+    def __init__(
+        self,
+        hidden_dim: int,
+        chunk_tokens: int,
+        num_layers: int,
+        group_size: int = 64,
+        token_block_size: int = 64,
+        outlier_k: int = 1,
+    ):
+        super().__init__(
+            hidden_dim,
+            chunk_tokens,
+            num_layers,
+            group_size=group_size,
+            token_block_size=token_block_size,
+            outlier_k=outlier_k,
+            int4_inner_group_size=64,
+            int2_inner_group_size=64,
+            block_outlier_score="wkv_weighted_int2_mse",
+        )
+
+"""
+HS Block-Wise Asymmetric INT2 With Per-Token-Block Top-k INT2-error blocks selected
+by W_K/W_V-weighted INT4 gain.
+"""
+class BlockAsymINT2Inner64DenseOutlierInt4Inner64WKVGainCodec(BlockAsymINT2DenseOutlierInt4Codec):
+    def __init__(
+        self,
+        hidden_dim: int,
+        chunk_tokens: int,
+        num_layers: int,
+        group_size: int = 64,
+        token_block_size: int = 64,
+        outlier_k: int = 1,
+    ):
+        super().__init__(
+            hidden_dim,
+            chunk_tokens,
+            num_layers,
+            group_size=group_size,
+            token_block_size=token_block_size,
+            outlier_k=outlier_k,
+            int4_inner_group_size=64,
+            int2_inner_group_size=64,
+            block_outlier_score="wkv_weighted_int4_gain",
+        )
+
+"""
+HS Block-Wise Asymmetric INT2/INT4 With Per-Token Top-k Channels Rescued In FP16.
+The rescued channels are zeroed before block quantization, then restored exactly on decode.
+"""
+class BlockAsymINT2Inner64DenseOutlierInt4Inner64TokenTop1FP16RescueCodec(Codec):
+    def __init__(
+        self,
+        hidden_dim: int,
+        chunk_tokens: int,
+        num_layers: int,
+        group_size: int = 64,
+        token_block_size: int = 64,
+        outlier_k: int = 1,
+        rescue_k: int = 1,
+    ):
+        super().__init__(hidden_dim, chunk_tokens, num_layers)
+        assert rescue_k >= 0, "rescue_k must be >= 0"
+        self.group_size = group_size
+        self.token_block_size = token_block_size
+        self.outlier_k = outlier_k
+        self.rescue_k = rescue_k
+        self.base_codec = BlockAsymINT2DenseOutlierInt4Codec(
+            hidden_dim,
+            chunk_tokens,
+            num_layers,
+            group_size=group_size,
+            token_block_size=token_block_size,
+            outlier_k=outlier_k,
+            int4_inner_group_size=64,
+            int2_inner_group_size=64,
+            block_outlier_score="int2_full_block_mse",
+        )
+
+    def encode(self, chunk_to_compress: torch.Tensor, layer_idx: int, global_block_id: int) -> EncodedChunk:
+        body, rescue_indices, rescue_values = _extract_token_topk_fp16_rescue(chunk_to_compress, self.rescue_k)
+        base_encoded = self.base_codec.encode(body, layer_idx, global_block_id)
+
+        rescue_indices_bytes = rescue_indices.contiguous().view(torch.uint8).reshape(-1)
+        rescue_values_bytes = rescue_values.contiguous().view(torch.uint8).reshape(-1)
+        payload = torch.cat([rescue_indices_bytes, rescue_values_bytes, base_encoded.payload], dim=0)
+        return EncodedChunk(payload=payload, actual_bytes=payload.numel(), anchor=base_encoded.anchor)
+
+    def decode(self, compressed: torch.Tensor, anchor: Optional[torch.Tensor], layer_idx: int, global_block_id: int) -> torch.Tensor:
+        index_bytes_len = self.chunk_tokens * self.rescue_k * 2
+        value_bytes_len = self.chunk_tokens * self.rescue_k * 2
+        p_values = index_bytes_len
+        p_base = p_values + value_bytes_len
+
+        rescue_indices = _reinterpret_byte_slice_aligned(compressed[:p_values], torch.int16).reshape(self.chunk_tokens, self.rescue_k)
+        rescue_values = _reinterpret_byte_slice_aligned(compressed[p_values:p_base], torch.float16).reshape(self.chunk_tokens, self.rescue_k)
+        decoded_body = self.base_codec.decode(compressed[p_base:], anchor, layer_idx, global_block_id)
+
+        if self.rescue_k > 0:
+            decoded_body.scatter_(1, rescue_indices.to(torch.int64), rescue_values)
+        return decoded_body
+
+    def reset(self):
+        super().reset()
+        self.base_codec.reset()
+
+"""
+HS Block-Wise Asymmetric INT2 With Per-Token-Block Top-k INT2-Error Blocks Kept In FP16
+"""
+class BlockAsymINT2DenseOutlierFP16Codec(Codec):
+    def __init__(
+        self,
+        hidden_dim: int,
+        chunk_tokens: int,
+        num_layers: int,
+        group_size: int = 64,
+        token_block_size: int = 64,
+        outlier_k: int = 1,
+    ):
+        super().__init__(hidden_dim, chunk_tokens, num_layers)
+        assert group_size % 4 == 0, "group_size must be divisible by 4 for INT2 packing"
+        assert hidden_dim % group_size == 0, "hidden_dim must be divisible by group_size"
+        assert chunk_tokens % token_block_size == 0, "chunk_tokens must be divisible by token_block_size"
+        assert outlier_k >= 0, "outlier_k must be >= 0"
+        self.group_size = group_size
+        self.token_block_size = token_block_size
+        self.outlier_k = outlier_k
+        self.num_token_blocks = chunk_tokens // token_block_size
+        self.num_dim_blocks = hidden_dim // group_size
+        self.block_values = token_block_size * group_size
+
+    def _select_fp16_block_mask(self, chunk_to_compress: torch.Tensor) -> torch.Tensor:
+        return _select_dense_outlier_blocks(
+            chunk_to_compress,
+            self.group_size,
+            self.token_block_size,
+            outlier_block_k=self.outlier_k,
+        )
+
+    def encode(self, chunk_to_compress: torch.Tensor, layer_idx: int, global_block_id: int) -> EncodedChunk:
+        blocks = chunk_to_compress.view(
+            self.num_token_blocks,
+            self.token_block_size,
+            self.num_dim_blocks,
+            self.group_size,
+        ).permute(0, 2, 1, 3).contiguous()
+        fp16_block_mask = self._select_fp16_block_mask(chunk_to_compress)
+
+        fp16_blocks = blocks[fp16_block_mask]
+        int2_blocks = blocks[~fp16_block_mask]
+
+        if int2_blocks.numel() > 0:
+            flat_int2_blocks = int2_blocks.reshape(-1, self.block_values)
+            min_val = flat_int2_blocks.amin(dim=-1, keepdim=True).to(torch.float16)
+            max_val = flat_int2_blocks.amax(dim=-1, keepdim=True).to(torch.float16)
+            scale = ((max_val - min_val) / 3.0).clamp(min=1e-5).to(torch.float16)
+            quantized = torch.round((flat_int2_blocks - min_val) / scale).clamp(0, 3).to(torch.uint8)
+            packed = _pack_uint2_sequential(quantized)
+        else:
+            min_val = torch.empty(0, 1, dtype=torch.float16, device=chunk_to_compress.device)
+            scale = torch.empty(0, 1, dtype=torch.float16, device=chunk_to_compress.device)
+            packed = torch.empty(0, self.block_values // 4, dtype=torch.uint8, device=chunk_to_compress.device)
+
+        block_mask_bytes = fp16_block_mask.to(torch.uint8).reshape(-1)
+        fp16_bytes = fp16_blocks.contiguous().view(torch.uint8).reshape(-1)
+        scale_bytes = scale.contiguous().view(torch.uint8).reshape(-1)
+        min_bytes = min_val.contiguous().view(torch.uint8).reshape(-1)
+        packed_bytes = packed.contiguous().view(torch.uint8).reshape(-1)
+
+        # Payload: [block FP16 mask][FP16 blocks][INT2 scales][INT2 mins][packed uint2 blocks].
+        payload = torch.cat([block_mask_bytes, fp16_bytes, scale_bytes, min_bytes, packed_bytes], dim=0)
+        return EncodedChunk(payload=payload, actual_bytes=payload.numel())
+
+    def decode(self, compressed: torch.Tensor, anchor: Optional[torch.Tensor], layer_idx: int, global_block_id: int) -> torch.Tensor:
+        mask_bytes_len = self.num_token_blocks * self.num_dim_blocks
+        fp16_block_mask = compressed[:mask_bytes_len].contiguous().view(torch.uint8).reshape(
+            self.num_token_blocks, self.num_dim_blocks).to(torch.bool)
+
+        total_blocks = self.num_token_blocks * self.num_dim_blocks
+        num_fp16_blocks = int(fp16_block_mask.sum().item())
+        num_int2_blocks = total_blocks - num_fp16_blocks
+
+        fp16_bytes_len = num_fp16_blocks * self.block_values * 2
+        scale_bytes_len = num_int2_blocks * 2
+        min_bytes_len = num_int2_blocks * 2
+        packed_bytes_len = num_int2_blocks * (self.block_values // 4)
+
+        p_mask = mask_bytes_len
+        p_fp16 = p_mask + fp16_bytes_len
+        p_scale = p_fp16 + scale_bytes_len
+        p_min = p_scale + min_bytes_len
+
+        blocks = torch.empty(
+            (self.num_token_blocks, self.num_dim_blocks, self.token_block_size, self.group_size),
+            dtype=torch.float16,
+            device=compressed.device,
+        )
+
+        if num_fp16_blocks > 0:
+            fp16_blocks = compressed[p_mask:p_fp16].contiguous().view(torch.float16).reshape(
+                num_fp16_blocks, self.token_block_size, self.group_size)
+            blocks[fp16_block_mask] = fp16_blocks
+
+        if num_int2_blocks > 0:
+            scale = compressed[p_fp16:p_scale].contiguous().view(torch.float16).reshape(num_int2_blocks, 1)
+            min_val = compressed[p_scale:p_min].contiguous().view(torch.float16).reshape(num_int2_blocks, 1)
+            packed = compressed[p_min:p_min + packed_bytes_len].contiguous().view(torch.uint8).reshape(
+                num_int2_blocks, self.block_values // 4)
+
+            q0 = (packed >> 6) & 0x03
+            q1 = (packed >> 4) & 0x03
+            q2 = (packed >> 2) & 0x03
+            q3 = packed & 0x03
+
+            quantized = torch.empty((num_int2_blocks, self.block_values), dtype=torch.float16, device=packed.device)
+            quantized[:, 0::4] = q0.to(torch.float16)
+            quantized[:, 1::4] = q1.to(torch.float16)
+            quantized[:, 2::4] = q2.to(torch.float16)
+            quantized[:, 3::4] = q3.to(torch.float16)
+
+            blocks[~fp16_block_mask] = (quantized * scale + min_val).reshape(
+                num_int2_blocks, self.token_block_size, self.group_size)
+
+        return blocks.permute(0, 2, 1, 3).contiguous().view(self.chunk_tokens, self.hidden_dim)
+
+"""
+HS Grouped Symmetric INT2 With Outliers
+"""
+class GroupedSymINT2OutlierCodec(Codec):
+    def __init__(self, hidden_dim: int, chunk_tokens: int, num_layers: int, outlier_k: int = 64, group_size: int = 64):
+        super().__init__(hidden_dim, chunk_tokens, num_layers)
+        assert hidden_dim % 4 == 0, "hidden_dim must be divisible by 4 for INT2 packing"
+        assert 0 <= outlier_k <= hidden_dim, "outlier_k must be in [0, hidden_dim]"
+        assert hidden_dim <= torch.iinfo(torch.int16).max, "hidden_dim must fit int16 outlier indices"
+        assert hidden_dim % group_size == 0, "hidden_dim must be divisible by group_size"
+        self.outlier_k = outlier_k
+        self.group_size = group_size
+        self.num_groups = hidden_dim // group_size
+
+    def encode(self, chunk_to_compress: torch.Tensor, layer_idx: int, global_block_id: int) -> EncodedChunk:
+        body, outlier_indices, outlier_vals = _extract_token_outliers(chunk_to_compress, self.outlier_k)
+
+        body_grouped = body.view(self.chunk_tokens, self.num_groups, self.group_size)
+        scale = body_grouped.abs().amax(dim=-1, keepdim=True).clamp(min=1e-5).to(torch.float16)
+        ternary_grouped = torch.round(body_grouped / scale).clamp(-1, 1).to(torch.int8)
+
+        codes = (ternary_grouped + 1).to(torch.uint8).view(self.chunk_tokens, self.hidden_dim)
+        packed = _pack_uint2_sequential(codes)
+
+        scale_bytes = scale.contiguous().view(torch.uint8).reshape(-1)
+        idx_bytes = outlier_indices.contiguous().view(torch.uint8).reshape(-1)
+        val_bytes = outlier_vals.contiguous().view(torch.uint8).reshape(-1)
+        packed_bytes = packed.contiguous().view(torch.uint8).reshape(-1)
+
+        # Payload structure: [Scale][Outlier_Idx][Outlier_Val][Packed_INT2].
+        payload = torch.cat([scale_bytes, idx_bytes, val_bytes, packed_bytes], dim=0)
+        return EncodedChunk(payload=payload, actual_bytes=payload.numel())
+
+    def decode(self, compressed: torch.Tensor, anchor: Optional[torch.Tensor], layer_idx: int, global_block_id: int) -> torch.Tensor:
+        scale_bytes_len = self.chunk_tokens * self.num_groups * 2   # FP16
+        idx_bytes_len = self.chunk_tokens * self.outlier_k * 2      # INT16
+        val_bytes_len = self.chunk_tokens * self.outlier_k * 2      # FP16
+        packed_bytes_len = self.chunk_tokens * (self.hidden_dim // 4)
+
+        p_scale = scale_bytes_len
+        p_idx = p_scale + idx_bytes_len
+        p_val = p_idx + val_bytes_len
+
+        scale = compressed[:p_scale].contiguous().view(torch.float16).reshape(self.chunk_tokens, self.num_groups, 1)
+        outlier_indices = compressed[p_scale:p_idx].contiguous().view(torch.int16).reshape(self.chunk_tokens, self.outlier_k)
+        outlier_vals = compressed[p_idx:p_val].contiguous().view(torch.float16).reshape(self.chunk_tokens, self.outlier_k)
+        packed = compressed[p_val : p_val + packed_bytes_len].contiguous().view(torch.uint8).reshape(
+            self.chunk_tokens, self.hidden_dim // 4)
+
+        q0 = (packed >> 6) & 0x03
+        q1 = (packed >> 4) & 0x03
+        q2 = (packed >> 2) & 0x03
+        q3 = packed & 0x03
+
+        codes = torch.empty((self.chunk_tokens, self.hidden_dim), dtype=torch.float16, device=packed.device)
+        codes[:, 0::4] = q0.to(torch.float16)
+        codes[:, 1::4] = q1.to(torch.float16)
+        codes[:, 2::4] = q2.to(torch.float16)
+        codes[:, 3::4] = q3.to(torch.float16)
+
+        ternary_grouped = (codes - 1.0).view(self.chunk_tokens, self.num_groups, self.group_size)
+        dequantized = (ternary_grouped * scale).view(self.chunk_tokens, self.hidden_dim)
+
+        if self.outlier_k > 0:
+            dequantized.scatter_(1, outlier_indices.to(torch.int64), outlier_vals)
+
+        return dequantized
+
+"""
 HS Grouped Asymmetric INT2 With Outliers
 """
 class GroupedAsymINT2OutlierCodec(Codec):
@@ -1946,6 +3492,22 @@ CODEC_REGISTRY = {
     "ds_sym_int8": DSSymInt8Codec,
     "ds_sym_int4": DSSymInt4Codec,
     "sym_int2_outlier_last4_int8": SymINT2OutlierLast4Int8Codec,
+    "sym_int2_outlier_layer0_fp16": SymINT2OutlierLayer0FP16Codec,
+    "asym_int2_outlier_layer0_fp16": AsymINT2OutlierLayer0FP16Codec,
     "asym_int2_outlier_last4_fp16": AsymINT2OutlierLast4FP16Codec,
+    "per_channel_asym_int2_outlier": PerChannelAsymINT2OutlierCodec,
+    "grouped_asym_int2_dense_outlier_ds_int4": GroupedAsymINT2DenseOutlierDSInt4Codec,
+    "grouped_asym_int2_dense_outlier_int4_global_topk": GroupedAsymINT2DenseOutlierInt4GlobalTopkCodec,
+    "grouped_asym_int2_dense_outlier_fp16": GroupedAsymINT2DenseOutlierFP16Codec,
+    "grouped_asym_int2_dense_outlier_fp16_global_topk": GroupedAsymINT2DenseOutlierFP16GlobalTopkCodec,
+    "block_asym_int2_dense_outlier_int4": BlockAsymINT2DenseOutlierInt4Codec,
+    "block_asym_int2_dense_outlier_int4_inner64": BlockAsymINT2DenseOutlierInt4Inner64Codec,
+    "block_asym_int2_inner64_dense_outlier_int4_inner64": BlockAsymINT2Inner64DenseOutlierInt4Inner64Codec,
+    "block_asym_int2_inner64_dense_outlier_int4_inner64_gain": BlockAsymINT2Inner64DenseOutlierInt4Inner64GainCodec,
+    "block_asym_int2_inner64_dense_outlier_int4_inner64_wkv_mse": BlockAsymINT2Inner64DenseOutlierInt4Inner64WKVMSECodec,
+    "block_asym_int2_inner64_dense_outlier_int4_inner64_wkv_gain": BlockAsymINT2Inner64DenseOutlierInt4Inner64WKVGainCodec,
+    "block_asym_int2_inner64_dense_outlier_int4_inner64_token_top1_fp16_rescue": BlockAsymINT2Inner64DenseOutlierInt4Inner64TokenTop1FP16RescueCodec,
+    "block_asym_int2_dense_outlier_fp16": BlockAsymINT2DenseOutlierFP16Codec,
+    "grouped_sym_int2_outlier": GroupedSymINT2OutlierCodec,
     "grouped_asym_int2_outlier": GroupedAsymINT2OutlierCodec,
 }

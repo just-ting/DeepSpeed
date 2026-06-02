@@ -1,0 +1,67 @@
+{
+  "counters": {},
+  "sections": {
+    "adapter.config_load": {
+      "avg_s": 0.00033632898703217506,
+      "count": 1,
+      "first_s": 0.00033632898703217506,
+      "max_s": 0.00033632898703217506,
+      "total_s": 0.00033632898703217506
+    },
+    "adapter.deepspeed_initialize": {
+      "avg_s": 0.34414522210136056,
+      "count": 1,
+      "first_s": 0.34414522210136056,
+      "max_s": 0.34414522210136056,
+      "total_s": 0.34414522210136056
+    },
+    "adapter.distributed_init": {
+      "avg_s": 9.819865226745605e-06,
+      "count": 1,
+      "first_s": 9.819865226745605e-06,
+      "max_s": 9.819865226745605e-06,
+      "total_s": 9.819865226745605e-06
+    },
+    "adapter.hf_deepspeed_config": {
+      "avg_s": 0.000794196967035532,
+      "count": 1,
+      "first_s": 0.000794196967035532,
+      "max_s": 0.000794196967035532,
+      "total_s": 0.000794196967035532
+    },
+    "adapter.model_from_pretrained": {
+      "avg_s": 19.021042640786618,
+      "count": 1,
+      "first_s": 19.021042640786618,
+      "max_s": 19.021042640786618,
+      "total_s": 19.021042640786618
+    },
+    "adapter.set_hidden_state_offload": {
+      "avg_s": 0.00022426899522542953,
+      "count": 1,
+      "first_s": 0.00022426899522542953,
+      "max_s": 0.00022426899522542953,
+      "total_s": 0.00022426899522542953
+    },
+    "adapter.tokenizer_load": {
+      "avg_s": 0.054189045913517475,
+      "count": 1,
+      "first_s": 0.054189045913517475,
+      "max_s": 0.054189045913517475,
+      "total_s": 0.054189045913517475
+    }
+  },
+  "values": {
+    "adapter.async_kv_offload": false,
+    "adapter.hs_codec_name": "grouped_asym_int2_outlier",
+    "adapter.hs_device": "cpu",
+    "adapter.hs_layer_alias_enabled": false,
+    "adapter.hs_layer_alias_threshold": null,
+    "adapter.hs_outlier_k": "0 8",
+    "adapter.kv_offload": false,
+    "adapter.pin_kv_cache": false,
+    "adapter.pretrained": "/home/share/models/opt-6.7b",
+    "adapter.quant_bits": 4,
+    "adapter.quant_group_size": 128
+  }
+}

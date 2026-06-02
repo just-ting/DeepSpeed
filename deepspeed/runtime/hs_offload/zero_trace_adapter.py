@@ -3,6 +3,12 @@ from __future__ import annotations
 import time
 from typing import Any, Optional, Set
 
+from deepspeed.runtime.hs_offload.modeling_utils import (
+    get_layer_self_attn,
+    has_attention_output_proj_name,
+    has_decoder_mlp_name,
+    iter_decoder_layers,
+)
 from deepspeed.runtime.zero.partitioned_param_coordinator import HSCompleteTrace
 from deepspeed.utils import logger
 
@@ -168,14 +174,13 @@ class HSZeroTraceAdapter:
 
     def _hs_collect_decode_omitted_modules(self) -> Set[object]:
         omitted_modules = set()
-        inner_model = getattr(self.root_model, "model", None)
-        if inner_model is None:
+        try:
+            layer_iter = iter_decoder_layers(self.root_model)
+        except RuntimeError:
             return omitted_modules
 
-        for layer in getattr(inner_model, "layers", []):
-            attn = getattr(layer, "self_attn", None)
-            if attn is None:
-                continue
+        for _, layer in layer_iter:
+            attn = get_layer_self_attn(layer)
             if getattr(attn, "_hs_cpu_q_projection", False) and getattr(attn, "q_proj_cpu", None) is not None:
                 q_proj = getattr(attn, "q_proj", None)
                 if q_proj is not None:
@@ -281,13 +286,9 @@ class HSZeroTraceAdapter:
             "contains_q_proj": self._hs_param_name_contains(param_names, ".q_proj."),
             "contains_k_proj": self._hs_param_name_contains(param_names, ".k_proj."),
             "contains_v_proj": self._hs_param_name_contains(param_names, ".v_proj."),
-            "contains_o_proj": self._hs_param_name_contains(param_names, ".o_proj."),
-            "contains_mlp": (
-                self._hs_param_name_contains(param_names, ".mlp.")
-                or self._hs_param_name_contains(param_names, ".gate_proj.")
-                or self._hs_param_name_contains(param_names, ".up_proj.")
-                or self._hs_param_name_contains(param_names, ".down_proj.")
-            ),
+            # LLaMA uses o_proj/gate|up|down_proj while OPT uses out_proj/fc1/fc2.
+            "contains_o_proj": has_attention_output_proj_name(param_names),
+            "contains_mlp": has_decoder_mlp_name(param_names),
         }
 
         if event_name == "fetch_submit" and not self._first_decode_fetch["seen"] and self._active_decode_forward_index == 1:

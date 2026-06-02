@@ -1,12 +1,23 @@
 import inspect
+import os
 import torch
 from copy import deepcopy
 from dataclasses import dataclass
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 from deepspeed.utils import logger
+from .block_w4a2 import (
+    BLOCK_W4A2_CODEC_NAME,
+    BLOCK_W4A2_DIM_BLOCK_SIZE,
+    BLOCK_W4A2_RESCUE_K,
+    BLOCK_W4A2_TOKEN_BLOCK_SIZE,
+    estimate_block_w4a2_chunk_payload_bytes,
+)
 from .codecs import CODEC_REGISTRY
 from .profiler import enabled as hs_profile_enabled
 from .profiler import nvtx_range
+
+CUDA_PAYLOAD_ARENA_ALIGNMENT = 32
+
 
 @dataclass
 class EncodedChunk:
@@ -19,6 +30,9 @@ class EncodedChunk:
     source_layer_idx: Optional[int] = None
     is_alias: bool = False
     chunk_kind: str = "encoded"
+    payload_arena: Optional[torch.Tensor] = None
+    payload_offset: int = 0
+    payload_owner_key: Optional[Any] = None
 
 
 @dataclass
@@ -46,6 +60,18 @@ class CPUHiddenStore:
         self.codec_name = config.codec_name
         self.async_offload_enabled = bool(getattr(config, "async_store", True))
         self.async_compression_enabled = bool(getattr(config, "async_compression", False))
+        self.storage_device = str(getattr(config, "device", "cpu") or "cpu").lower()
+        self.max_gen_len = int(getattr(config, "max_gen_len", 0) or 0)
+        
+        if self.storage_device not in ("cpu", "cuda"):
+            raise ValueError(
+                f"[HSOffload] Unsupported hidden-store device: {self.storage_device!r}. "
+                "Expected 'cpu' or 'cuda'."
+            )
+
+        if self.storage_device == "cuda" and not torch.cuda.is_available():
+            raise RuntimeError("[HSOffload] hidden-store device='cuda' requires CUDA.")
+
         if self.async_compression_enabled and not self.async_offload_enabled:
             raise ValueError(
                 "[HSOffload] async_compression requires async_store/async offload to stay enabled."
@@ -103,7 +129,8 @@ class CPUHiddenStore:
         )
         logger.info(
             f"[HSOffload] CPUHiddenStore initialized with codec: {self.codec_name}, "
-            f"num_layers={self.num_layers}{outlier_msg}{alias_msg}"
+            f"num_layers={self.num_layers}{outlier_msg}{alias_msg}, "
+            f"storage_device={self.storage_device}"
         )
 
         # Store structure: layer_idx -> TList[Tensor of shape [seq_len, hidden_size]]
@@ -138,6 +165,16 @@ class CPUHiddenStore:
         self._aliased_block_count_by_layer: Dict[int, int] = {}
         self._prefill_prev_layer_hidden: Optional[torch.Tensor] = None
         self._prefill_prev_layer_idx: Optional[int] = None
+        self._cuda_payload_arenas: Dict[Tuple[int, int], Dict[str, Any]] = {}
+        self._hidden_store_payload_arena_live_bytes = 0
+        self._hidden_store_payload_arena_capacity_bytes = 0
+        self._hidden_store_payload_arena_exact_alloc_count = 0
+        self._hidden_store_payload_arena_exact_alloc_bytes = 0
+        self._hidden_store_payload_arena_formula_estimate_count = 0
+        self._hidden_store_payload_arena_formula_estimated_bytes = 0
+        self._hidden_store_payload_arena_formula_validation_failures = 0
+        self._hidden_store_payload_arena_growth_count = 0
+        self._hidden_store_decode_flush_chunks_total = 0
 
     @staticmethod
     def _timing_pair():
@@ -307,6 +344,417 @@ class CPUHiddenStore:
             chunk_kind="alias",
         )
 
+    @staticmethod
+    def _align_payload_offset(value: int, alignment: int = CUDA_PAYLOAD_ARENA_ALIGNMENT) -> int:
+        return ((int(value) + int(alignment) - 1) // int(alignment)) * int(alignment)
+
+    @staticmethod
+    def _env_flag_enabled(name: str, default: str = "1") -> bool:
+        raw = os.environ.get(name, default)
+        return str(raw).strip().lower() not in ("", "0", "false", "no", "off")
+
+    def _recount_cuda_payload_arena_bytes(self) -> None:
+        live_bytes = 0
+        capacity_bytes = 0
+        for record in self._cuda_payload_arenas.values():
+            live_bytes += int(record.get("used_bytes", 0))
+            capacity_bytes += int(record.get("capacity_bytes", 0))
+        self._hidden_store_payload_arena_live_bytes = int(live_bytes)
+        self._hidden_store_payload_arena_capacity_bytes = int(capacity_bytes)
+
+    def _block_w4a2_formula_arena_enabled(self) -> bool:
+        return self.storage_device == "cuda" and self.codec_name == BLOCK_W4A2_CODEC_NAME
+
+    def _block_w4a2_formula_arena_strict_enabled(self) -> bool:
+        return self._env_flag_enabled("HS_BLOCK_W4A2_FORMULA_ARENA_STRICT", "1")
+
+    @staticmethod
+    def _make_cuda_payload_arena_owner_key(layer_idx: int, batch_idx: int, generation: int) -> Tuple[str, int, int, int]:
+        return ("hidden_store_cuda_payload_arena", int(layer_idx), int(batch_idx), int(generation))
+
+    def _block_w4a2_hot_blocks_per_token_block(self) -> int:
+        value = int(getattr(self.codec, "outlier_k", getattr(self.config, "outlier_k", 0) or 0) or 0)
+        if value < 0:
+            raise RuntimeError(f"[BlockW4A2] outlier_k must be >= 0, got {value}.")
+        return value
+
+    def _block_w4a2_rescue_k(self) -> int:
+        value = int(getattr(self.codec, "rescue_k", BLOCK_W4A2_RESCUE_K) or BLOCK_W4A2_RESCUE_K)
+        if value <= 0:
+            raise RuntimeError(f"[BlockW4A2] rescue_k must be > 0, got {value}.")
+        return value
+
+    def _block_w4a2_token_block_size(self) -> int:
+        return int(getattr(self.codec, "token_block_size", BLOCK_W4A2_TOKEN_BLOCK_SIZE) or BLOCK_W4A2_TOKEN_BLOCK_SIZE)
+
+    def _block_w4a2_dim_block_size(self) -> int:
+        base_codec = getattr(self.codec, "base_codec", self.codec)
+        return int(getattr(base_codec, "group_size", BLOCK_W4A2_DIM_BLOCK_SIZE) or BLOCK_W4A2_DIM_BLOCK_SIZE)
+
+    def _planned_decode_steps_for_prefill_seq_len(self, seq_len: int) -> int:
+        if self.max_gen_len <= 0:
+            return 0
+        return max(int(self.max_gen_len) - int(seq_len) - 1, 0)
+
+    def _planned_decode_flush_chunks_for_prefill_seq_len(self, seq_len: int) -> int:
+        prefill_tail = int(seq_len) % int(self.block_size)
+        planned_decode_steps = self._planned_decode_steps_for_prefill_seq_len(seq_len)
+        return (prefill_tail + planned_decode_steps) // int(self.block_size)
+
+    def _estimate_block_w4a2_chunk_payload_bytes(self, token_len: int) -> int:
+        return estimate_block_w4a2_chunk_payload_bytes(
+            chunk_tokens=int(self.block_size),
+            hidden_dim=int(self.hidden_dim),
+            token_block_size=self._block_w4a2_token_block_size(),
+            dim_block_size=self._block_w4a2_dim_block_size(),
+            hot_blocks_per_token_block=self._block_w4a2_hot_blocks_per_token_block(),
+            rescue_k=self._block_w4a2_rescue_k(),
+            token_len=int(token_len),
+        )
+
+    def _build_exact_cuda_payload_arena_layout(self, expected_lengths: List[int]) -> Tuple[List[int], int]:
+        offsets: List[int] = []
+        total_bytes = 0
+        for expected_length in expected_lengths:
+            total_bytes = self._align_payload_offset(total_bytes)
+            offsets.append(int(total_bytes))
+            total_bytes += int(expected_length)
+        return offsets, int(total_bytes)
+
+    def _allocate_exact_cuda_payload_arena_record(
+        self,
+        *,
+        layer_idx: int,
+        batch_idx: int,
+        payload_device: torch.device,
+        expected_lengths: List[int],
+        record_formula_metrics: bool,
+    ) -> Dict[str, Any]:
+        if not expected_lengths:
+            raise RuntimeError("[HSOffload] expected_lengths must be non-empty for exact CUDA payload arena allocation.")
+        offsets, total_bytes = self._build_exact_cuda_payload_arena_layout(expected_lengths)
+        arena = torch.empty((int(total_bytes),), device=payload_device, dtype=torch.uint8)
+        generation = 0
+        owner_key = self._make_cuda_payload_arena_owner_key(layer_idx, batch_idx, generation)
+        record = {
+            "arena": arena,
+            "used_bytes": 0,
+            "capacity_bytes": int(arena.numel()),
+            "owner_key": owner_key,
+            "generation": generation,
+            "chunks": [],
+            "expected_offsets": tuple(int(v) for v in offsets),
+            "expected_lengths": tuple(int(v) for v in expected_lengths),
+            "next_chunk_idx": 0,
+            "formula_exact": True,
+        }
+        self._cuda_payload_arenas[(int(layer_idx), int(batch_idx))] = record
+        self._hidden_store_payload_arena_exact_alloc_count += 1
+        self._hidden_store_payload_arena_exact_alloc_bytes += int(arena.numel())
+        if record_formula_metrics:
+            self._hidden_store_payload_arena_formula_estimate_count += len(expected_lengths)
+            self._hidden_store_payload_arena_formula_estimated_bytes += int(sum(int(v) for v in expected_lengths))
+        self._recount_cuda_payload_arena_bytes()
+        return record
+
+    def _prepare_block_w4a2_exact_prefill_batch_arena(
+        self,
+        *,
+        layer_idx: int,
+        batch_idx: int,
+        payload_device: torch.device,
+        encoded_token_lens: List[int],
+    ) -> Optional[Dict[str, Any]]:
+        if not self._block_w4a2_formula_arena_enabled() or not encoded_token_lens:
+            return None
+        expected_lengths = [self._estimate_block_w4a2_chunk_payload_bytes(token_len) for token_len in encoded_token_lens]
+        key = (int(layer_idx), int(batch_idx))
+        existing = self._cuda_payload_arenas.get(key)
+        if existing is not None:
+            same_lengths = tuple(int(v) for v in expected_lengths) == tuple(int(v) for v in existing.get("expected_lengths", ()))
+            if existing.get("formula_exact") and same_lengths and int(existing.get("next_chunk_idx", 0)) == 0:
+                return existing
+            if self._block_w4a2_formula_arena_strict_enabled():
+                raise RuntimeError(
+                    "[BlockW4A2] exact CUDA payload arena already exists before prefill allocation and cannot be reused safely: "
+                    f"layer_idx={layer_idx}, batch_idx={batch_idx}, codec_name={self.codec_name}."
+                )
+            self._cuda_payload_arenas.pop(key, None)
+        return self._allocate_exact_cuda_payload_arena_record(
+            layer_idx=layer_idx,
+            batch_idx=batch_idx,
+            payload_device=payload_device,
+            expected_lengths=expected_lengths,
+            record_formula_metrics=True,
+        )
+
+    def _ensure_cuda_payload_arena_record_debug(
+        self,
+        *,
+        layer_idx: int,
+        batch_idx: int,
+        payload_device: torch.device,
+        actual_bytes: int,
+    ) -> Dict[str, Any]:
+        key = (int(layer_idx), int(batch_idx))
+        record = self._cuda_payload_arenas.get(key)
+        aligned_actual = self._align_payload_offset(actual_bytes)
+        if record is None:
+            arena = torch.empty((int(aligned_actual),), device=payload_device, dtype=torch.uint8)
+            record = {
+                "arena": arena,
+                "used_bytes": 0,
+                "capacity_bytes": int(arena.numel()),
+                "owner_key": self._make_cuda_payload_arena_owner_key(layer_idx, batch_idx, 0),
+                "generation": 0,
+                "chunks": [],
+                "expected_offsets": (),
+                "expected_lengths": (),
+                "next_chunk_idx": 0,
+                "formula_exact": False,
+            }
+            self._cuda_payload_arenas[key] = record
+            self._hidden_store_payload_arena_exact_alloc_count += 1
+            self._hidden_store_payload_arena_exact_alloc_bytes += int(arena.numel())
+            self._recount_cuda_payload_arena_bytes()
+            return record
+
+        required_bytes = self._align_payload_offset(int(record.get("used_bytes", 0))) + int(actual_bytes)
+        if required_bytes <= int(record.get("capacity_bytes", 0)):
+            return record
+
+        old_arena = record["arena"]
+        used_bytes = int(record.get("used_bytes", 0))
+        new_arena = torch.empty((int(required_bytes),), device=payload_device, dtype=torch.uint8)
+        if used_bytes > 0:
+            new_arena[:used_bytes].copy_(old_arena[:used_bytes], non_blocking=False)
+        self._hidden_store_payload_arena_growth_count += 1
+        generation = int(record.get("generation", 0)) + 1
+        owner_key = self._make_cuda_payload_arena_owner_key(layer_idx, batch_idx, generation)
+        for chunk in record.get("chunks", []):
+            if getattr(chunk, "is_alias", False):
+                continue
+            payload_offset = int(getattr(chunk, "payload_offset", 0))
+            actual = int(getattr(chunk, "actual_bytes", 0))
+            chunk.payload_arena = new_arena
+            chunk.payload_offset = payload_offset
+            chunk.payload_owner_key = owner_key
+            chunk.payload = new_arena[payload_offset: payload_offset + actual]
+        record.update({
+            "arena": new_arena,
+            "capacity_bytes": int(new_arena.numel()),
+            "owner_key": owner_key,
+            "generation": generation,
+            "formula_exact": False,
+        })
+        self._recount_cuda_payload_arena_bytes()
+        return record
+
+    def _store_encoded_payload_in_cuda_arena_debug(
+        self,
+        encoded_gpu,
+        *,
+        layer_idx: int,
+        batch_idx: int,
+        global_block_id: int,
+        ready_event: Optional[torch.cuda.Event],
+    ) -> EncodedChunk:
+        payload_gpu = encoded_gpu.payload.contiguous()
+        anchor_gpu = encoded_gpu.anchor.contiguous().clone() if encoded_gpu.anchor is not None else None
+        actual_bytes = int(encoded_gpu.actual_bytes)
+        record = self._ensure_cuda_payload_arena_record_debug(
+            layer_idx=layer_idx,
+            batch_idx=batch_idx,
+            payload_device=payload_gpu.device,
+            actual_bytes=actual_bytes,
+        )
+        write_offset = self._align_payload_offset(int(record.get("used_bytes", 0)))
+        arena = record["arena"]
+        arena[write_offset: write_offset + actual_bytes].copy_(
+            payload_gpu[:actual_bytes],
+            non_blocking=ready_event is not None,
+        )
+        chunk = EncodedChunk(
+            payload=arena[write_offset: write_offset + actual_bytes],
+            actual_bytes=actual_bytes,
+            anchor=anchor_gpu,
+            ready_event=ready_event,
+            batch_idx=int(batch_idx),
+            global_block_id=int(global_block_id),
+            payload_arena=arena,
+            payload_offset=int(write_offset),
+            payload_owner_key=record["owner_key"],
+        )
+        record.setdefault("chunks", []).append(chunk)
+        record["used_bytes"] = int(write_offset + actual_bytes)
+        self._recount_cuda_payload_arena_bytes()
+        return chunk
+
+    def _store_encoded_payload_in_exact_cuda_arena(
+        self,
+        encoded_gpu,
+        *,
+        layer_idx: int,
+        batch_idx: int,
+        global_block_id: int,
+        ready_event: Optional[torch.cuda.Event],
+        token_len: int,
+    ) -> EncodedChunk:
+        key = (int(layer_idx), int(batch_idx))
+        actual_bytes = int(encoded_gpu.actual_bytes)
+        record = self._cuda_payload_arenas.get(key)
+        if record is None:
+            record = self._allocate_exact_cuda_payload_arena_record(
+                layer_idx=layer_idx,
+                batch_idx=batch_idx,
+                payload_device=encoded_gpu.payload.device,
+                expected_lengths=[self._estimate_block_w4a2_chunk_payload_bytes(token_len)],
+                record_formula_metrics=True,
+            )
+
+        expected_lengths = tuple(int(v) for v in record.get("expected_lengths", ()))
+        next_chunk_idx = int(record.get("next_chunk_idx", 0))
+        if next_chunk_idx >= len(expected_lengths):
+            message = (
+                "[BlockW4A2] exact CUDA payload arena exhausted and dynamic growth is disabled by default: "
+                f"layer_idx={layer_idx}, batch_idx={batch_idx}, chunk_idx={next_chunk_idx}, "
+                f"planned_chunks={len(expected_lengths)}, token_len={int(token_len)}, hidden_dim={self.hidden_dim}, "
+                f"outlier_k={self._block_w4a2_hot_blocks_per_token_block()}, rescue_k={self._block_w4a2_rescue_k()}, "
+                f"codec_name={self.codec_name}."
+            )
+            if self._block_w4a2_formula_arena_strict_enabled():
+                raise RuntimeError(message)
+            return self._store_encoded_payload_in_cuda_arena_debug(
+                encoded_gpu,
+                layer_idx=layer_idx,
+                batch_idx=batch_idx,
+                global_block_id=global_block_id,
+                ready_event=ready_event,
+            )
+
+        expected_bytes = int(expected_lengths[next_chunk_idx])
+        if actual_bytes != expected_bytes:
+            self._hidden_store_payload_arena_formula_validation_failures += 1
+            message = (
+                "[BlockW4A2] formula-exact CUDA payload arena validation failed: "
+                f"layer_idx={layer_idx}, batch_idx={batch_idx}, chunk_idx={next_chunk_idx}, token_len={int(token_len)}, "
+                f"hidden_dim={self.hidden_dim}, outlier_k={self._block_w4a2_hot_blocks_per_token_block()}, "
+                f"rescue_k={self._block_w4a2_rescue_k()}, expected_bytes={expected_bytes}, actual_bytes={actual_bytes}, "
+                f"codec_name={self.codec_name}."
+            )
+            if self._block_w4a2_formula_arena_strict_enabled():
+                raise RuntimeError(message)
+            return self._store_encoded_payload_in_cuda_arena_debug(
+                encoded_gpu,
+                layer_idx=layer_idx,
+                batch_idx=batch_idx,
+                global_block_id=global_block_id,
+                ready_event=ready_event,
+            )
+
+        payload_gpu = encoded_gpu.payload.contiguous()
+        anchor_gpu = encoded_gpu.anchor.contiguous().clone() if encoded_gpu.anchor is not None else None
+        write_offset = int(record["expected_offsets"][next_chunk_idx])
+        arena = record["arena"]
+        arena[write_offset: write_offset + actual_bytes].copy_(
+            payload_gpu[:actual_bytes],
+            non_blocking=ready_event is not None,
+        )
+        chunk = EncodedChunk(
+            payload=arena[write_offset: write_offset + actual_bytes],
+            actual_bytes=actual_bytes,
+            anchor=anchor_gpu,
+            ready_event=ready_event,
+            batch_idx=int(batch_idx),
+            global_block_id=int(global_block_id),
+            payload_arena=arena,
+            payload_offset=int(write_offset),
+            payload_owner_key=record["owner_key"],
+        )
+        record.setdefault("chunks", []).append(chunk)
+        record["next_chunk_idx"] = next_chunk_idx + 1
+        record["used_bytes"] = int(write_offset + actual_bytes)
+        self._recount_cuda_payload_arena_bytes()
+        return chunk
+
+    def _store_encoded_payload_in_cuda_arena(
+        self,
+        encoded_gpu,
+        *,
+        layer_idx: int,
+        batch_idx: int,
+        global_block_id: int,
+        ready_event: Optional[torch.cuda.Event],
+        token_len: Optional[int] = None,
+    ) -> EncodedChunk:
+        if self._block_w4a2_formula_arena_enabled():
+            return self._store_encoded_payload_in_exact_cuda_arena(
+                encoded_gpu,
+                layer_idx=layer_idx,
+                batch_idx=batch_idx,
+                global_block_id=global_block_id,
+                ready_event=ready_event,
+                token_len=int(token_len if token_len is not None else self.block_size),
+            )
+        return self._store_encoded_payload_in_cuda_arena_debug(
+            encoded_gpu,
+            layer_idx=layer_idx,
+            batch_idx=batch_idx,
+            global_block_id=global_block_id,
+            ready_event=ready_event,
+        )
+
+    def _rebuild_cuda_payload_arenas_from_grouped_chunks(self, grouped_chunks_by_layer: Dict[int, list]) -> None:
+        if self.storage_device != "cuda":
+            return
+
+        rebuilt_records: Dict[Tuple[int, int], Dict[str, Any]] = {}
+        for layer_idx, grouped_chunks in grouped_chunks_by_layer.items():
+            for batch_idx, batch_chunks in enumerate(grouped_chunks):
+                encoded_chunks = [
+                    chunk
+                    for chunk in batch_chunks
+                    if self._chunk_kind(chunk) == "encoded"
+                    and getattr(chunk, "payload", None) is not None
+                    and int(getattr(chunk, "actual_bytes", 0) or 0) > 0
+                ]
+                if not encoded_chunks:
+                    continue
+
+                payload_device = encoded_chunks[0].payload.device
+                expected_lengths = [int(chunk.actual_bytes) for chunk in encoded_chunks]
+                offsets, used_bytes = self._build_exact_cuda_payload_arena_layout(expected_lengths)
+                arena = torch.empty((int(used_bytes),), device=payload_device, dtype=torch.uint8)
+                owner_key = self._make_cuda_payload_arena_owner_key(layer_idx, batch_idx, 0)
+                for offset, chunk in zip(offsets, encoded_chunks):
+                    actual_bytes = int(chunk.actual_bytes)
+                    arena[offset: offset + actual_bytes].copy_(
+                        chunk.payload[:actual_bytes],
+                        non_blocking=False,
+                    )
+                    chunk.payload = arena[offset: offset + actual_bytes]
+                    chunk.payload_arena = arena
+                    chunk.payload_offset = int(offset)
+                    chunk.payload_owner_key = owner_key
+
+                rebuilt_records[(int(layer_idx), int(batch_idx))] = {
+                    "arena": arena,
+                    "used_bytes": int(used_bytes),
+                    "capacity_bytes": int(arena.numel()),
+                    "owner_key": owner_key,
+                    "generation": 0,
+                    "chunks": encoded_chunks,
+                    "expected_offsets": tuple(int(v) for v in offsets),
+                    "expected_lengths": tuple(expected_lengths),
+                    "next_chunk_idx": len(encoded_chunks),
+                    "formula_exact": False,
+                }
+                self._hidden_store_payload_arena_exact_alloc_count += 1
+                self._hidden_store_payload_arena_exact_alloc_bytes += int(arena.numel())
+
+        self._cuda_payload_arenas = rebuilt_records
+        self._recount_cuda_payload_arena_bytes()
+
     def _clone_codec_state_value(self, value):
         if torch.is_tensor(value):
             return value.clone()
@@ -343,6 +791,70 @@ class CPUHiddenStore:
             dtype=self.config.store_dtype,
             device=device,
         )
+
+    def _clone_encoded_to_gpu_store(
+        self,
+        encoded_gpu,
+        layer_idx: int,
+        batch_idx: int,
+        global_block_id: int,
+        token_len: Optional[int] = None,
+    ) -> EncodedChunk:
+        # Keep completed encoded hidden blocks resident on GPU in a canonical per-layer/per-batch arena.
+        return self._store_encoded_payload_in_cuda_arena(
+            encoded_gpu,
+            layer_idx=layer_idx,
+            batch_idx=batch_idx,
+            global_block_id=global_block_id,
+            ready_event=None,
+            token_len=token_len,
+        )
+
+
+    def _async_encode_and_store_on_gpu(
+        self,
+        chunk_gpu: torch.Tensor,
+        layer_idx: int,
+        batch_idx: int,
+        global_block_id: int,
+        token_len: Optional[int] = None,
+    ) -> EncodedChunk:
+        current_stream = torch.cuda.current_stream()
+        self.offload_stream.wait_stream(current_stream)
+
+        start_event = torch.cuda.Event(enable_timing=True)
+        end_event = torch.cuda.Event(enable_timing=True)
+        ready_event = torch.cuda.Event()
+        with torch.cuda.stream(self.offload_stream):
+            start_event.record(self.offload_stream)
+
+            with nvtx_range(f"HS_STORE_ENCODE_ASYNC_GPU_L{int(layer_idx)}"):
+                encoded_gpu = self.codec.encode(chunk_gpu, layer_idx, global_block_id)
+                stored_chunk = self._store_encoded_payload_in_cuda_arena(
+                    encoded_gpu,
+                    layer_idx=layer_idx,
+                    batch_idx=batch_idx,
+                    global_block_id=global_block_id,
+                    ready_event=ready_event,
+                    token_len=token_len,
+                )
+
+            end_event.record(self.offload_stream)
+            ready_event.record(self.offload_stream)
+
+            chunk_gpu.record_stream(self.offload_stream)
+            stored_chunk.payload.record_stream(self.offload_stream)
+            if stored_chunk.payload_arena is not None:
+                stored_chunk.payload_arena.record_stream(self.offload_stream)
+            if stored_chunk.anchor is not None:
+                stored_chunk.anchor.record_stream(self.offload_stream)
+
+        self._encode_event_pairs.append((start_event, end_event))
+        self._encoded_input_bytes += int(chunk_gpu.numel() * chunk_gpu.element_size())
+        self._encoded_output_bytes += int(encoded_gpu.actual_bytes)
+        self._encoded_block_count += 1
+
+        return stored_chunk
 
     def _async_copy_encoded_to_cpu(self, encoded_gpu, layer_idx: int, batch_idx: int, global_block_id: int) -> EncodedChunk:
         # Clone GPU-side payload/anchor before the async D2H copy.
@@ -495,7 +1007,28 @@ class CPUHiddenStore:
         batch_idx: int,
         global_block_id: int,
         async_compression: bool = False,
+        token_len: Optional[int] = None,
     ) -> EncodedChunk:
+        if self.storage_device == "cuda":
+            if async_compression:
+                self._async_compression_count += 1
+                return self._async_encode_and_store_on_gpu(
+                    chunk_gpu=chunk_gpu,
+                    layer_idx=layer_idx,
+                    batch_idx=batch_idx,
+                    global_block_id=global_block_id,
+                    token_len=token_len,
+                )
+
+            self._sync_compression_count += 1
+            encoded_gpu = self._encode_with_profiling(chunk_gpu, layer_idx, global_block_id)
+            return self._clone_encoded_to_gpu_store(
+                encoded_gpu,
+                layer_idx,
+                batch_idx,
+                global_block_id,
+                token_len=token_len,
+            )
         if async_compression:
             self._async_offload_count += 1
             self._async_compression_count += 1
@@ -531,17 +1064,39 @@ class CPUHiddenStore:
         remainder = seq_len % self.block_size
 
         for batch_idx in range(batch_size):
+            batch_plan = []
             for i in range(num_full_blocks):
                 start_idx = i * self.block_size
                 end_idx = start_idx + self.block_size
                 chunk_gpu = h_gpu[batch_idx, start_idx:end_idx]
-
-                local_block_id = int(self.encoded_block_counts[layer_idx][batch_idx].item())
+                local_block_id = int(self.encoded_block_counts[layer_idx][batch_idx].item()) + len(batch_plan)
                 global_block_id = self._make_codec_block_id(batch_idx, local_block_id)
                 reference_block = None
                 if prev_layer_hidden is not None:
                     reference_block = prev_layer_hidden[batch_idx, start_idx:end_idx]
-                if self._should_alias_block(layer_idx, batch_idx, local_block_id, chunk_gpu, reference_block):
+                will_alias = self._should_alias_block(layer_idx, batch_idx, local_block_id, chunk_gpu, reference_block)
+                batch_plan.append((start_idx, end_idx, local_block_id, global_block_id, will_alias))
+
+            if self._block_w4a2_formula_arena_enabled():
+                encoded_token_lens = [
+                    end_idx - start_idx
+                    for start_idx, end_idx, _, _, will_alias in batch_plan
+                    if not will_alias
+                ]
+                planned_decode_flush_chunks = self._planned_decode_flush_chunks_for_prefill_seq_len(seq_len)
+                if planned_decode_flush_chunks > 0:
+                    encoded_token_lens.extend([int(self.block_size)] * int(planned_decode_flush_chunks))
+                if encoded_token_lens:
+                    self._prepare_block_w4a2_exact_prefill_batch_arena(
+                        layer_idx=layer_idx,
+                        batch_idx=batch_idx,
+                        payload_device=h_gpu.device,
+                        encoded_token_lens=encoded_token_lens,
+                    )
+
+            for start_idx, end_idx, local_block_id, global_block_id, will_alias in batch_plan:
+                chunk_gpu = h_gpu[batch_idx, start_idx:end_idx]
+                if will_alias:
                     logical_chunk = self._make_alias_chunk(
                         batch_idx=batch_idx,
                         global_block_id=global_block_id,
@@ -554,6 +1109,7 @@ class CPUHiddenStore:
                         batch_idx=batch_idx,
                         global_block_id=global_block_id,
                         async_compression=False,
+                        token_len=end_idx - start_idx,
                     )
                 self._append_logical_chunk(layer_idx, batch_idx, logical_chunk)
                 self.encoded_block_counts[layer_idx][batch_idx] += 1
@@ -595,6 +1151,7 @@ class CPUHiddenStore:
 
             # Block is full -> GPU encode + Async D2H
             if int(self.active_block_lens[layer_idx][batch_idx].item()) == self.block_size:
+                self._hidden_store_decode_flush_chunks_total += 1
                 local_block_id = int(self.encoded_block_counts[layer_idx][batch_idx].item())
                 global_block_id = self._make_codec_block_id(batch_idx, local_block_id)
                 chunk_gpu = self.active_blocks_gpu[layer_idx][batch_idx]
@@ -613,6 +1170,7 @@ class CPUHiddenStore:
                         batch_idx=batch_idx,
                         global_block_id=global_block_id,
                         async_compression=self.async_compression_enabled,
+                        token_len=int(chunk_gpu.size(0)),
                     )
                 self._append_logical_chunk(layer_idx, batch_idx, logical_chunk)
                 self.encoded_block_counts[layer_idx][batch_idx] += 1
@@ -704,6 +1262,9 @@ class CPUHiddenStore:
                         source_layer_idx=int(chunk.source_layer_idx) if chunk.source_layer_idx is not None else int(layer_idx),
                         is_alias=bool(chunk.is_alias),
                         chunk_kind=self._chunk_kind(chunk),
+                        payload_arena=getattr(chunk, "payload_arena", None),
+                        payload_offset=int(getattr(chunk, "payload_offset", 0) or 0),
+                        payload_owner_key=getattr(chunk, "payload_owner_key", None),
                     )
                     reordered_grouped_chunks[new_batch_idx].append(reordered_chunk)
                     reordered_chunks.append(
@@ -726,6 +1287,8 @@ class CPUHiddenStore:
             if encoded_counts is not None:
                 self.encoded_block_counts[layer_idx] = encoded_counts.index_select(0, beam_idx_cpu).clone()
 
+        if self.storage_device == "cuda":
+            self._rebuild_cuda_payload_arenas_from_grouped_chunks(self.logical_chunks_by_batch)
         if self._seq_lens is not None:
             self._seq_lens = self._seq_lens.index_select(0, beam_idx_cpu).clone()
             self._seq_len = int(self._seq_lens.max().item())
@@ -751,6 +1314,16 @@ class CPUHiddenStore:
         self.active_blocks_gpu.clear()
         self.active_block_lens.clear()
         self.encoded_block_counts.clear()
+        self._cuda_payload_arenas.clear()
+        self._hidden_store_payload_arena_live_bytes = 0
+        self._hidden_store_payload_arena_capacity_bytes = 0
+        self._hidden_store_payload_arena_exact_alloc_count = 0
+        self._hidden_store_payload_arena_exact_alloc_bytes = 0
+        self._hidden_store_payload_arena_formula_estimate_count = 0
+        self._hidden_store_payload_arena_formula_estimated_bytes = 0
+        self._hidden_store_payload_arena_formula_validation_failures = 0
+        self._hidden_store_payload_arena_growth_count = 0
+        self._hidden_store_decode_flush_chunks_total = 0
         self.batch_size = None
         self._seq_len = 0
         self._seq_lens = None
@@ -761,6 +1334,8 @@ class CPUHiddenStore:
             self.codec.reset()
 
     def cpu_encoded_bytes(self) -> int:
+        if self.storage_device == "cuda":
+            return int(self._hidden_store_payload_arena_live_bytes)
         total = 0
         for _, chunks in self.store.items():
             for chunk in chunks:
@@ -769,6 +1344,32 @@ class CPUHiddenStore:
                 else:
                     total += chunk.payload.numel() * chunk.payload.element_size()
         return total
+
+    def hidden_store_payload_arena_live_bytes(self) -> int:
+        return int(self._hidden_store_payload_arena_live_bytes)
+
+    def hidden_store_compact_chunks_total(self) -> int:
+        return int(self._encoded_block_count)
+
+    def hidden_store_active_tail_tokens_total(self) -> int:
+        total = 0
+        for active_len in self.active_block_lens.values():
+            total += int(active_len.sum().item())
+        return int(total)
+
+    def hidden_store_payload_arena_capacity_bytes(self) -> int:
+        return int(self._hidden_store_payload_arena_capacity_bytes)
+
+    def hidden_store_payload_arena_slack_bytes(self) -> int:
+        return max(
+            int(self._hidden_store_payload_arena_capacity_bytes)
+            - int(self._hidden_store_payload_arena_live_bytes),
+            0,
+        )
+
+    def hidden_store_payload_arena_slack_ratio(self) -> float:
+        live_bytes = max(int(self._hidden_store_payload_arena_live_bytes), 1)
+        return float(int(self._hidden_store_payload_arena_capacity_bytes)) / float(live_bytes)
 
     def gpu_active_tail_live_bytes(self) -> int:
         elem_size = torch.tensor([], dtype=self.config.store_dtype).element_size()
@@ -835,6 +1436,19 @@ class CPUHiddenStore:
             "codec_input_bytes": codec_input_bytes,
             "codec_output_bytes": codec_output_bytes,
             "stored_output_bytes": stored_output_bytes,
+            "hidden_store_payload_arena_live_bytes": float(self.hidden_store_payload_arena_live_bytes()),
+            "hidden_store_payload_arena_capacity_bytes": float(self.hidden_store_payload_arena_capacity_bytes()),
+            "hidden_store_payload_arena_slack_bytes": float(self.hidden_store_payload_arena_slack_bytes()),
+            "hidden_store_payload_arena_slack_ratio": float(self.hidden_store_payload_arena_slack_ratio()),
+            "hidden_store_payload_arena_exact_alloc_count": float(self._hidden_store_payload_arena_exact_alloc_count),
+            "hidden_store_payload_arena_exact_alloc_bytes": float(self._hidden_store_payload_arena_exact_alloc_bytes),
+            "hidden_store_payload_arena_formula_estimate_count": float(self._hidden_store_payload_arena_formula_estimate_count),
+            "hidden_store_payload_arena_formula_estimated_bytes": float(self._hidden_store_payload_arena_formula_estimated_bytes),
+            "hidden_store_payload_arena_formula_validation_failures": float(self._hidden_store_payload_arena_formula_validation_failures),
+            "hidden_store_payload_arena_growth_count": float(self._hidden_store_payload_arena_growth_count),
+            "hidden_store_compact_chunks_total": float(self.hidden_store_compact_chunks_total()),
+            "hidden_store_active_tail_tokens_total": float(self.hidden_store_active_tail_tokens_total()),
+            "hidden_store_decode_flush_chunks_total": float(self._hidden_store_decode_flush_chunks_total),
             "aliased_block_count": aliased_block_count,
             "aliased_block_ratio": aliased_block_count / logical_block_count if logical_block_count > 0 else 0.0,
             "physical_stored_layer_count": float(len(self._physical_layers_with_storage)),
@@ -891,6 +1505,7 @@ class CPUHiddenStore:
             "compression_time_s": self.compression_time_seconds(),
             "offload_d2h_time_s": self._event_pairs_time_seconds(self._d2h_event_pairs),
             "offload_d2h_bytes": float(self._d2h_copy_bytes),
+            "hidden_store_device_cuda": float(self.storage_device == "cuda"),
             "async_hidden_offload_enabled": float(self.async_offload_enabled),
             "async_hidden_compression_enabled": float(self.async_compression_enabled),
             "sync_hidden_offload_count": float(self._sync_offload_count),

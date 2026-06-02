@@ -11,6 +11,8 @@ import gc
 import json
 import os
 import re
+import shlex
+import sys
 import threading
 import time
 from contextlib import nullcontext
@@ -49,9 +51,21 @@ from deepspeed.runtime.test.zero_inference.utils import (
 )
 
 from deepspeed.runtime.hs_offload import profiler as hs_profiler
+from deepspeed.runtime.hs_offload.modeling_utils import (
+    get_decoder_stack,
+    get_layer_self_attn,
+    infer_decoder_layer_idx_from_param_name,
+    iter_decoder_layers,
+    resolve_decoder_stack,
+)
 from deepspeed.runtime.hs_offload.profiler import enabled as hs_profile_enabled
 from deepspeed.runtime.hs_offload.profiler import nvtx_range as _hs_nvtx_range
 from deepspeed.runtime.hs_offload.zero_trace_adapter import attach_hs_zero_trace_adapter
+
+try:
+    from deepspeed.runtime.hs_offload import weight_io_profiler as wio_profiler
+except Exception:
+    wio_profiler = None
 
 
 def semantic_nvtx_range(name: str):
@@ -62,6 +76,80 @@ def semantic_nvtx_mark(name: str) -> None:
     if torch.cuda.is_available():
         torch.cuda.nvtx.mark(str(name))
 
+
+def _wio_enabled() -> bool:
+    return wio_profiler is not None and wio_profiler.enabled()
+
+
+def _wio_case_csv_path(artifact_root: Path = None) -> str:
+    if artifact_root is None:
+        return None
+    return str(Path(artifact_root) / "weight_io_profile.csv")
+
+_GPU_RESERVE_TENSOR = None
+
+
+def reserve_gpu_memory(gb: float):
+    """Artificially reserve GPU memory to create controlled memory pressure."""
+    if gb is None or float(gb) <= 0.0:
+        return None, {
+            "enabled": False,
+            "requested_gb": float(gb or 0.0),
+        }
+
+    if not torch.cuda.is_available():
+        return None, {
+            "enabled": False,
+            "requested_gb": float(gb),
+            "reason": "cuda_not_available",
+        }
+
+    device = torch.device("cuda", torch.cuda.current_device())
+    torch.cuda.synchronize(device)
+
+    free_before, total = torch.cuda.mem_get_info(device)
+    reserve_bytes = int(float(gb) * 1024**3)
+
+    # Add a safety margin to avoid OOM killing the process.
+    safety_bytes = 512 * 1024**2
+    if reserve_bytes > max(0, free_before - safety_bytes):
+        raise RuntimeError(
+            f"[GPUReserve] requested {reserve_bytes / 1024**3:.2f} GiB, "
+            f"but only {free_before / 1024**3:.2f} GiB free "
+            f"with {safety_bytes / 1024**3:.2f} GiB safety margin."
+        )
+
+    numel = reserve_bytes // torch.tensor([], dtype=torch.float16).element_size()
+    reserve = torch.empty(numel, dtype=torch.float16, device=device)
+
+    # Touch the tensor to ensure memory is actually allocated.
+    reserve.zero_()
+    torch.cuda.synchronize(device)
+
+    free_after, _ = torch.cuda.mem_get_info(device)
+
+    info = {
+        "enabled": True,
+        "requested_gb": float(gb),
+        "requested_bytes": int(reserve_bytes),
+        "free_before_bytes": int(free_before),
+        "free_after_bytes": int(free_after),
+        "total_bytes": int(total),
+        "reserved_tensor_numel": int(numel),
+        "dtype": "float16",
+        "device": str(device),
+    }
+
+    print(
+        "[GPUReserve] "
+        f"requested={float(gb):.2f} GiB, "
+        f"free_before={free_before / 1024**3:.2f} GiB, "
+        f"free_after={free_after / 1024**3:.2f} GiB, "
+        f"total={total / 1024**3:.2f} GiB",
+        flush=True,
+    )
+
+    return reserve, info
 
 _CPU_Q_ASYNC_EXECUTOR = None
 _CPU_Q_ASYNC_EXECUTOR_LOCK = threading.Lock()
@@ -379,12 +467,12 @@ def attach_kv_hidden_dump_monkey_patch(
     if getattr(model, "_kv_hidden_dump_patched", False):
         return getattr(model, "_kv_hidden_dump_recorder", None)
 
-    decoder = getattr(model, "model", None)
-    layers = getattr(decoder, "layers", None)
-    if layers is None:
+    try:
+        layers = get_decoder_stack(model)
+    except RuntimeError as exc:
         raise RuntimeError(
-            "[KVHiddenDump] Expected a LlamaForCausalLM-style model with `.model.layers` for monkey patching."
-        )
+            "[KVHiddenDump] Failed to resolve decoder layers for monkey patching."
+        ) from exc
 
     recorder = KVHiddenDumpRecorder(
         root_dir=Path(dump_root),
@@ -396,8 +484,8 @@ def attach_kv_hidden_dump_monkey_patch(
         sample_idx=sample_idx,
     )
 
-    for layer in layers:
-        attn_module = layer.self_attn
+    for _, layer in enumerate(layers):
+        attn_module = get_layer_self_attn(layer)
         original_forward = attn_module.forward
 
         def patched_forward(self, hidden_states, *args, _original_forward=original_forward, **kwargs):
@@ -432,9 +520,15 @@ def attach_kv_hidden_dump_monkey_patch(
     model._kv_hidden_dump_recorder = recorder
     return recorder
 
-def configure_hs_decode_path(args):
+def configure_hs_decode_path(args, model_type=None):
     path = str(args.hs_decode_path)
-    max_layer = str(int(args.hs_decode_path_max_layer))
+    if args.hs_decode_path_max_layer is None:
+        max_layer_int = sys.maxsize
+        max_layer_label = "all"
+    else:
+        max_layer_int = int(args.hs_decode_path_max_layer)
+        max_layer_label = str(max_layer_int)
+    max_layer = str(max_layer_int)
 
     if path not in {
         "rebuild",
@@ -443,6 +537,13 @@ def configure_hs_decode_path(args):
         "fused-kernel",
     }:
         raise ValueError(f"Unknown --hs-decode-path={path!r}")
+
+    if str(model_type).lower() == "opt" and path in {"int4-wk-score", "fused-kernel"}:
+        print(
+            "[HSOffload] OPT Stage-C no-fallback mode: int4-wk-score/fused-kernel requires "
+            "the OPT no-RoPE INT4 W_K kernel and valid INT4 descriptors at runtime; otherwise it raises.",
+            flush=True,
+        )
 
     # Formal benchmark defaults: no correctness oracle, no shadow, no descriptor validation.
     os.environ["HS_M3C_COMPRESSED_SCORE_V_REBUILD"] = "0"
@@ -461,6 +562,17 @@ def configure_hs_decode_path(args):
 
     os.environ["HS_M5C_DS_INT4_WV_PROJ"] = "0"
     os.environ["HS_M5C_DS_V_DECONCAT_VALIDATE"] = "0"
+    os.environ["HS_M3C_NO_FALLBACK"] = "0"
+    os.environ["HS_BLOCK_W4A2_FUSED_ATTN"] = "0"
+    os.environ.setdefault("HS_BLOCK_W4A2_COMPARE", "0")
+    os.environ.setdefault("HS_BLOCK_W4A2_STRICT", "0")
+    os.environ.setdefault("HS_BLOCK_W4A2_COLD_SCORE_COMPARE", "0")
+    os.environ.setdefault("HS_BLOCK_W4A2_HOT_SCORE_COMPARE", "0")
+    os.environ.setdefault(
+        "HS_BLOCK_W4A2_VERBOSE",
+        "1" if bool(args.hs_decode_path_verbose) else "0",
+    )
+    os.environ.setdefault("HS_BLOCK_W4A2_MAX_LAYER", max_layer)
 
     os.environ["HS_DECODE_PATH_VERBOSE"] = (
         "1" if bool(args.hs_decode_path_verbose) else "0"
@@ -471,11 +583,13 @@ def configure_hs_decode_path(args):
 
     elif path == "compressed-score":
         os.environ["HS_M3C_COMPRESSED_SCORE_V_REBUILD"] = "1"
+        os.environ["HS_M3C_NO_FALLBACK"] = "1"
 
     elif path == "int4-wk-score":
         os.environ["HS_M3C_COMPRESSED_SCORE_V_REBUILD"] = "1"
         os.environ["HS_M4_INT4_WK_SCORE_ATTN"] = "1"
         os.environ["HS_M4_WK_DESCRIPTOR_SOURCE"] = "deepspeed"
+        os.environ["HS_M3C_NO_FALLBACK"] = "1"
 
     elif path == "fused-kernel":
         os.environ["HS_M3C_COMPRESSED_SCORE_V_REBUILD"] = "1"
@@ -483,12 +597,48 @@ def configure_hs_decode_path(args):
         os.environ["HS_M4_WK_DESCRIPTOR_SOURCE"] = "deepspeed"
         os.environ["HS_M5B_ENCODED_VALUE_ATTN"] = "1"
         os.environ["HS_M5C_DS_INT4_WV_PROJ"] = "1"
+        os.environ["HS_M3C_NO_FALLBACK"] = "1"
+        os.environ["HS_BLOCK_W4A2_FUSED_ATTN"] = "1"
+
+        # Best-known BlockW4A2 fused-kernel defaults.
+        # Keep these as setdefault so external env can override them.
+        os.environ.setdefault("HS_CPU_Q_ASYNC_WORKERS", "1")
+        os.environ.setdefault("HS_BLOCK_W4A2_COLD_SCORE_BACKEND", "coeff-int2-native-tile")
+        os.environ.setdefault("HS_BLOCK_W4A2_HOT_SCORE_BACKEND", "native-tile")
+
+        os.environ.setdefault("HS_BLOCK_W4A2_VALUE_WV_BACKEND", "parallel")
+        os.environ.setdefault("HS_BLOCK_W4A2_VALUE_WEIGHTED_BACKEND", "block-optimized")
+        
+        if int(getattr(args, "batch_size", 1)) >= 4:
+            default_head_group = "1"
+        else:
+            default_head_group = "4"
+        os.environ.setdefault("HS_BLOCK_W4A2_VALUE_WEIGHTED_HEAD_GROUP", default_head_group)
+
+        os.environ.setdefault(
+            "HS_BLOCK_W4A2_LEGACY_NATIVE_STAGING",
+            os.environ.get("HS_BLOCK_W4A2_NATIVE_STAGING", "0"),
+        )
+        os.environ.setdefault("HS_BLOCK_W4A2_RESCUE_APPROX", "1")
+        os.environ.setdefault("HS_BLOCK_W4A2_METADATA_CACHE", "1")
+
+        os.environ.setdefault("HS_BLOCK_W4A2_HOT_BACKEND", "atomic")
+        os.environ.setdefault("HS_BLOCK_W4A2_COLD_NOSYNC", "1")
+        os.environ.setdefault("HS_BLOCK_W4A2_HOT_NO_ATOMIC", "0")
 
     print(
-        "[HSOffload] formal decode path: "
-        f"path={path}, "
-        f"max_layer={max_layer}, "
-        f"verbose={bool(args.hs_decode_path_verbose)}",
+        "[HSOffload] BlockW4A2 fused defaults: "
+        f"cold_score={os.environ.get('HS_BLOCK_W4A2_COLD_SCORE_BACKEND')}, "
+        f"hot_score={os.environ.get('HS_BLOCK_W4A2_HOT_SCORE_BACKEND')}, "
+        f"value_wv={os.environ.get('HS_BLOCK_W4A2_VALUE_WV_BACKEND')}, "
+        f"weighted={os.environ.get('HS_BLOCK_W4A2_VALUE_WEIGHTED_BACKEND')}, "
+        f"head_group={os.environ.get('HS_BLOCK_W4A2_VALUE_WEIGHTED_HEAD_GROUP')}, "
+        f"legacy_native_staging={os.environ.get('HS_BLOCK_W4A2_LEGACY_NATIVE_STAGING')}, "
+        f"rescue_approx={os.environ.get('HS_BLOCK_W4A2_RESCUE_APPROX')}, "
+        f"metadata_cache={os.environ.get('HS_BLOCK_W4A2_METADATA_CACHE')}, "
+        f"hot_backend={os.environ.get('HS_BLOCK_W4A2_HOT_BACKEND')}, "
+        f"cold_nosync={os.environ.get('HS_BLOCK_W4A2_COLD_NOSYNC')}, "
+        f"hot_no_atomic={os.environ.get('HS_BLOCK_W4A2_HOT_NO_ATOMIC')}",
         flush=True,
     )
 
@@ -503,6 +653,39 @@ def write_text(path_str, content):
     path = Path(path_str)
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(content, encoding="utf-8")
+
+
+def _read_proc_cmdline(proc_path):
+    try:
+        raw_cmdline = Path(proc_path).read_bytes()
+    except OSError:
+        return []
+
+    return [
+        part.decode("utf-8", errors="replace")
+        for part in raw_cmdline.split(b"\0")
+        if part
+    ]
+
+
+def build_invocation_artifact():
+    worker_cmdline = _read_proc_cmdline("/proc/self/cmdline")
+    if not worker_cmdline:
+        worker_cmdline = [sys.executable, *sys.argv]
+
+    parent_cmdline = _read_proc_cmdline(f"/proc/{os.getppid()}/cmdline")
+    lines = [
+        f"cd {shlex.quote(os.getcwd())}",
+        shlex.join(worker_cmdline),
+    ]
+    if parent_cmdline and parent_cmdline != worker_cmdline:
+        lines.extend([
+            "",
+            f"# parent_pid={os.getppid()}",
+            shlex.join(parent_cmdline),
+        ])
+    lines.append("")
+    return "\n".join(lines)
 
 
 def maybe_float(value):
@@ -923,12 +1106,11 @@ class DecodeResidencyController:
         self.param_numel = 0
         self.approx_live_bytes = 0
         for name, param in selected:
-            match = re.search(r"\.layers\.(\d+)\.self_attn\.(k_proj|v_proj)\.weight$", name)
-            if match is None:
+            layer_idx = infer_decoder_layer_idx_from_param_name(name)
+            if layer_idx < 0:
                 raise RuntimeError(
                     f"[DecodeResidencyController] Could not infer layer index from resident K/V parameter name {name!r}."
                 )
-            layer_idx = int(match.group(1))
             self.layer_to_entries.setdefault(layer_idx, []).append((name, param))
             self.param_names.append(name)
             numel = int(getattr(param, "ds_numel", param.numel()))
@@ -1044,10 +1226,11 @@ def make_zero_kv_resident(
     debug=False,
 ):
     """
-    Keep Llama-family K/V projection weights resident under ZeRO-3 inference.
+    Keep decoder K/V projection weights resident under ZeRO-3 inference.
     Default pattern matches:
       model.layers.N.self_attn.k_proj.weight
       model.layers.N.self_attn.v_proj.weight
+    and also model.decoder.layers.N.self_attn.{k_proj,v_proj}.weight.
     """
     regex = re.compile(pattern)
     named = list(ds_engine.module.named_parameters())
@@ -1152,7 +1335,11 @@ def verify_resident_kv_after_generate(model):
                     }
                 )
 
-    controller = getattr(getattr(model, "model", None), "_hs_decode_residency_controller", None)
+    try:
+        owner, _, _ = resolve_decoder_stack(model)
+        controller = getattr(owner, "_hs_decode_residency_controller", None)
+    except RuntimeError:
+        controller = None
     summary = controller.summary() if controller is not None else {}
 
     print(
@@ -1199,11 +1386,8 @@ def patch_zero_parameter_container_for_late_module(module):
         submodule._parameters = new_params
 
 def _infer_layer_idx_from_q_proj_name(name: str) -> int:
-    # e.g. model.layers.12.self_attn.q_proj.weight
-    m = re.search(r"\.layers\.(\d+)\.self_attn\.q_proj\.weight$", name)
-    if m is None:
-        m = re.search(r"model\.layers\.(\d+)\.self_attn\.q_proj\.weight$", name)
-    return int(m.group(1)) if m is not None else -1
+    # Supports both LLaMA-style model.layers.N and OPT-style model.decoder.layers.N.
+    return infer_decoder_layer_idx_from_param_name(name)
 
 class CPUQProjection(nn.Module):
     """
@@ -1720,7 +1904,7 @@ def _get_submodule_by_path(root, module_path: str):
 def _materialize_zero_weight_to_cpu(attn_module, param, dtype=torch.float16):
     """
     param must be AVAILABLE/full when this is called.
-    Reuse LlamaAttention's quantized-weight materializer when present.
+    Reuse attention module quantized-weight materializer when present.
     """
     if hasattr(attn_module, "_hs_materialize_projection_weight"):
         live_weight = attn_module._hs_materialize_projection_weight(param)
@@ -1898,15 +2082,11 @@ class CPUQBuilder:
 
 
 def _attach_decode_residency_controller(model, controller):
-    inner_model = getattr(model, "model", None)
-    if inner_model is None:
-        raise RuntimeError("[DecodeResidencyController] Expected a decoder-only model with a .model attribute.")
-
-    inner_model._hs_decode_residency_controller = controller
-    for layer in getattr(inner_model, "layers", []):
-        attn = getattr(layer, "self_attn", None)
-        if attn is not None:
-            attn._hs_decode_residency_controller = controller
+    owner, _, _ = resolve_decoder_stack(model)
+    owner._hs_decode_residency_controller = controller
+    for _, layer in iter_decoder_layers(model):
+        attn = get_layer_self_attn(layer)
+        attn._hs_decode_residency_controller = controller
 
 
 def _attach_hs_zero_trace_adapter(ds_engine, enabled: bool, debug: bool = False):
@@ -1958,8 +2138,8 @@ def verify_cpu_q_after_generate(model):
     fp32_ref_devices = set()
     kernel_counts = {}
 
-    for layer_idx, layer in enumerate(getattr(model.model, "layers", [])):
-        attn = layer.self_attn
+    for layer_idx, layer in iter_decoder_layers(model):
+        attn = get_layer_self_attn(layer)
         q_proj_cpu = getattr(attn, "q_proj_cpu", None)
         q_proj = getattr(attn, "q_proj", None)
 
@@ -2232,6 +2412,9 @@ def get_ds_model(
     batch_size,
     pin_memory,
     use_gds,
+    zero_weight_budget_gb=0.0,
+    zero_prefetch_fraction=0.5,
+    zero_runtime_margin_gb=2.0,
     resident_kv=False,
     resident_kv_pattern=r"\.self_attn\.(k_proj|v_proj)\.weight$",
     resident_kv_debug=False,
@@ -2248,6 +2431,79 @@ def get_ds_model(
     hidden_size = config.hidden_size
     deepspeed.init_distributed("nccl")
 
+    def _gb_to_bytes(x):
+        return int(float(x) * 1024 ** 3)
+
+    # DeepSpeed ZeRO stage3_* budget is expressed roughly in parameter elements,
+    # not bytes. For fp16/bf16 parameter accounting, use 2 bytes per element.
+    # With INT4 quantized weights this is only an approximate control knob,
+    # so the real effect must be verified with GPU peak memory and WIO profile.
+    param_accounting_bytes = 2
+
+    if torch.cuda.is_available():
+        torch.cuda.synchronize()
+        free_bytes, total_bytes = torch.cuda.mem_get_info()
+    else:
+        free_bytes, total_bytes = 0, 0
+
+    if float(zero_weight_budget_gb) > 0.0:
+        requested_budget_bytes = _gb_to_bytes(zero_weight_budget_gb)
+    else:
+        # Default behavior: keep your original conservative setting.
+        requested_budget_bytes = 0
+
+    if requested_budget_bytes > 0:
+        safety_bytes = _gb_to_bytes(zero_runtime_margin_gb)
+
+        # Do not let requested live-weight budget exceed currently visible free memory
+        # after reserving runtime margin. This avoids obviously impossible configs.
+        if free_bytes > 0:
+            max_safe_budget_bytes = max(0, free_bytes - safety_bytes)
+            effective_budget_bytes = min(requested_budget_bytes, max_safe_budget_bytes)
+        else:
+            effective_budget_bytes = requested_budget_bytes
+
+        zero_max_live_parameters = max(
+            1,
+            int(effective_budget_bytes // param_accounting_bytes),
+        )
+
+        zero_prefetch_bucket_size = max(
+            1,
+            int(zero_max_live_parameters * float(zero_prefetch_fraction)),
+        )
+
+        zero_budget_info = {
+            "enabled": True,
+            "requested_budget_gb": float(zero_weight_budget_gb),
+            "effective_budget_gb": float(effective_budget_bytes / 1024 ** 3),
+            "runtime_margin_gb": float(zero_runtime_margin_gb),
+            "prefetch_fraction": float(zero_prefetch_fraction),
+            "stage3_max_live_parameters": int(zero_max_live_parameters),
+            "stage3_prefetch_bucket_size": int(zero_prefetch_bucket_size),
+            "cuda_free_before_ds_bytes": int(free_bytes),
+            "cuda_total_bytes": int(total_bytes),
+            "param_accounting_bytes": int(param_accounting_bytes),
+        }
+    else:
+        zero_max_live_parameters = int(2 * hidden_size * hidden_size)
+        zero_prefetch_bucket_size = int(2 * hidden_size * hidden_size)
+        zero_budget_info = {
+            "enabled": False,
+            "requested_budget_gb": 0.0,
+            "stage3_max_live_parameters": int(zero_max_live_parameters),
+            "stage3_prefetch_bucket_size": int(zero_prefetch_bucket_size),
+        }
+
+    print(
+        "[ZeROWeightBudget] "
+        f"enabled={zero_budget_info['enabled']} "
+        f"requested={float(zero_weight_budget_gb):.2f} GiB "
+        f"max_live={zero_max_live_parameters} "
+        f"prefetch_bucket={zero_prefetch_bucket_size}",
+        flush=True,
+    )
+
     if getattr(config, 'torch_dtype', None) is None:
         dtype = torch.float16
     else:
@@ -2260,11 +2516,18 @@ def get_ds_model(
         "bf16": {
             "enabled": dtype == torch.bfloat16,
         },
+        # "zero_optimization": {
+        #     "stage": 3,
+        #     "stage3_prefetch_bucket_size": 2 * hidden_size * hidden_size, 
+        #     "stage3_param_persistence_threshold": hidden_size,
+        #     "stage3_max_live_parameters": 2 * hidden_size * hidden_size,
+        #     "log_trace_cache_warnings": bool(cpu_q_debug),
+        # },
         "zero_optimization": {
             "stage": 3,
-            "stage3_prefetch_bucket_size": 2 * hidden_size * hidden_size, 
+            "stage3_prefetch_bucket_size": int(zero_prefetch_bucket_size),
             "stage3_param_persistence_threshold": hidden_size,
-            "stage3_max_live_parameters": 2 * hidden_size * hidden_size,
+            "stage3_max_live_parameters": int(zero_max_live_parameters),
             "log_trace_cache_warnings": bool(cpu_q_debug),
         },
         "steps_per_print": 2000,
@@ -2363,6 +2626,9 @@ def get_ds_model(
     ds_engine = deepspeed.initialize(model=model, config_params=ds_config)[0]
     ds_engine.module.eval()
     model = ds_engine.module
+    ds_engine._zero_weight_budget_info = zero_budget_info
+    if _wio_enabled():
+        wio_profiler.register_named_parameters(ds_engine.module.named_parameters())
 
     resident_kv_info = {"enabled": False}
     if resident_kv:
@@ -2417,9 +2683,13 @@ def run_generation(
     quant_group_size,
     pin_kv_cache,
     async_kv_offload,
+    kv_offload_attn_device,
     pin_memory,
     use_gds,
     loops,
+    zero_weight_budget_gb=0.0,
+    zero_prefetch_fraction=0.5,
+    zero_runtime_margin_gb=2.0,
     hs_offload=False, 
     hs_max_gen_len=None,
     hs_outlier_k=None,
@@ -2428,6 +2698,10 @@ def run_generation(
     hs_async_hidden_offload=True,
     hs_async_hidden_compression=False,
     hs_compressed_staging=True,
+    hs_store_device="cpu",
+    hs_decode_path="rebuild",
+    hs_decode_path_max_layer=None,
+    hs_decode_path_verbose=False,
     prompt_mode="default",
     local_rank=None,
     artifacts_dir=None,
@@ -2458,6 +2732,7 @@ def run_generation(
     dump_layer=0,
     dump_dir=None,
     dump_sample_idx=0,
+    gpu_reserve_gb=0.0,
 ):
     # Load tokenizer
     config = get_model_config(model_name)    
@@ -2502,6 +2777,9 @@ def run_generation(
             batch_size,
             bool(pin_memory),
             bool(use_gds),
+            zero_weight_budget_gb,
+            zero_prefetch_fraction,
+            zero_runtime_margin_gb,
             bool(resident_kv),
             resident_kv_pattern,
             bool(resident_kv_debug),
@@ -2519,8 +2797,6 @@ def run_generation(
     dump_recorder = None
     dump_tag = "hcache" if hs_offload else "baseline"
     if dump_requested:
-        if config.model_type != "llama":
-            raise ValueError("--dump-kv/--dump-hidden currently support only llama models in this runner.")
         if dump_dir is not None:
             dump_root = maybe_mkdir(dump_dir)
         elif artifact_root is not None:
@@ -2564,13 +2840,21 @@ def run_generation(
         hs_config = HSOffloadConfig(
             enabled=True, 
             max_gen_len=int(effective_hs_max_gen_len),
-            device="cpu",
+            device=hs_store_device,
             outlier_k=hs_outlier_k,
+            quant_group_size=int(quant_group_size),
             codec_name=hs_codec_name,
             async_store=bool(hs_async_hidden_offload),
             async_compression=bool(hs_async_hidden_compression),
             decode_hidden_prefetch_overlap=bool(hs_hidden_prefetch_overlap),
             compressed_staging=bool(hs_compressed_staging),
+            decode_path=str(hs_decode_path),
+            decode_path_max_layer=(
+                int(hs_decode_path_max_layer)
+                if hs_decode_path_max_layer is not None
+                else sys.maxsize
+            ),
+            decode_path_verbose=bool(hs_decode_path_verbose),
         )
         ds_engine.set_hidden_state_offload(enabled=True, config=hs_config)
         runtime = ds_engine.hs_runtime
@@ -2609,7 +2893,16 @@ def run_generation(
     padded_prompt_len = int(input_tokens.input_ids.shape[1])
 
     if kv_offload:
-        model.set_kv_cache_offload(True, gen_len, pin_kv_cache, async_kv_offload)
+        model.set_kv_cache_offload(
+            True,
+            gen_len,
+            pin_kv_cache,
+            async_kv_offload,
+            attn_device=kv_offload_attn_device,
+        )
+    
+    global _GPU_RESERVE_TENSOR
+    _GPU_RESERVE_TENSOR, gpu_reserve_info = reserve_gpu_memory(float(gpu_reserve_gb))
 
     add_model_hooks(model)
 
@@ -2618,6 +2911,19 @@ def run_generation(
 
     rank = dist.get_rank() if dist.is_initialized() else 0
     is_rank0 = rank == 0
+    if _wio_enabled():
+        layout_id = case_key or method_name or ("hs" if hs_offload else "kv")
+        if artifact_root is not None:
+            wio_profiler.set_context(case_dir=str(artifact_root))
+        wio_profiler.set_context(
+            rank=int(rank),
+            case_id=case_key or task_name,
+            model=model_name,
+            layout_id=layout_id,
+            batch_size=int(batch_size),
+            prompt_len=int(prompt_len),
+            gen_len=int(gen_len),
+        )
 
     profile_last_decode_steps = int(profile_last_decode_steps)
     if profile_last_decode_steps < 0:
@@ -2702,6 +3008,8 @@ def run_generation(
         if runtime is not None and decode_gpu_stats_recorder is not None:
             runtime.clear_gpu_stats_observer()
             decode_gpu_stats_recorder.close()
+        if _wio_enabled():
+            wio_profiler.flush_csv(path=_wio_case_csv_path(artifact_root))
         return
 
     def remove_model_hooks(module):
@@ -2741,6 +3049,13 @@ def run_generation(
     num_generated_tokens = batch_size * actual_generated_len
     total_throughput = num_generated_tokens / total_latency
     gpu_peak_mem = get_accelerator().max_memory_allocated(torch.device("cuda"))
+    gpu_peak_reserved = torch.cuda.max_memory_reserved() if torch.cuda.is_available() else 0
+    gpu_current_allocated = torch.cuda.memory_allocated() if torch.cuda.is_available() else 0
+    gpu_current_reserved = torch.cuda.memory_reserved() if torch.cuda.is_available() else 0
+    if torch.cuda.is_available():
+        gpu_free_end, gpu_total_end = torch.cuda.mem_get_info()
+    else:
+        gpu_free_end, gpu_total_end = 0, 0
     out_str = ""
     effective_prompt_lens_list = [int(x) for x in effective_prompt_lens.detach().cpu().tolist()]
     prompt_token_ids = input_tokens.input_ids.detach().cpu().tolist()
@@ -2859,6 +3174,7 @@ def run_generation(
             "adapter.kv_offload": bool(kv_offload),
             "adapter.pin_kv_cache": bool(pin_kv_cache),
             "adapter.async_kv_offload": bool(async_kv_offload),
+            "adapter.kv_offload_attn_device": str(kv_offload_attn_device),
             "resident_kv": resident_kv_info,
             "cpu_q": cpu_q_info,
             "hs_overlap": hs_overlap_profile,
@@ -2896,6 +3212,7 @@ def run_generation(
                 "hs_hidden_prefetch_overlap": bool(hs_hidden_prefetch_overlap),
                 "hs_async_hidden_offload": bool(hs_async_hidden_offload),
                 "hs_async_hidden_compression": bool(hs_async_hidden_compression),
+                "hs_store_device": hs_store_device,
             },
         }
     )
@@ -2908,7 +3225,7 @@ def run_generation(
         profile_payload["values"]["hs_config"] = {
             "enabled": True,
             "max_gen_len": int(effective_hs_max_gen_len),
-            "device": "cpu",
+            "device": hs_store_device,
             "codec_name": hs_codec_name,
             "outlier_k": hs_outlier_k,
             "num_layers": hs_num_layers,
@@ -2940,6 +3257,14 @@ def run_generation(
         "gen_len": int(gen_len),
         "actual_generated_len": int(actual_generated_len),
         "generated_tokens": int(num_generated_tokens),
+        "gpu_reserve_gb": float(gpu_reserve_gb),
+        "gpu_reserve": gpu_reserve_info,
+        "gpu_peak_reserved_mb": float(gpu_peak_reserved / (1024.0 * 1024.0)),
+        "gpu_current_allocated_mb": float(gpu_current_allocated / (1024.0 * 1024.0)),
+        "gpu_current_reserved_mb": float(gpu_current_reserved / (1024.0 * 1024.0)),
+        "gpu_free_end_mb": float(gpu_free_end / (1024.0 * 1024.0)),
+        "gpu_total_mb": float(gpu_total_end / (1024.0 * 1024.0)),
+        "zero_weight_budget": getattr(ds_engine, "_zero_weight_budget_info", None),
         "loops": int(loops),
         "profile_last_decode_steps": int(profile_last_decode_steps),
         "e2e_latency_ms": float(total_latency * 1000.0),
@@ -2959,6 +3284,7 @@ def run_generation(
         "hs_offload": bool(hs_offload),
         "pin_kv_cache": bool(pin_kv_cache),
         "async_kv_offload": bool(async_kv_offload),
+        "adapter.kv_offload_attn_device": str(kv_offload_attn_device),
         "quant_bits": int(quant_bits),
         "quant_group_size": int(quant_group_size),
         "resident_kv": bool(resident_kv),
@@ -2987,12 +3313,14 @@ def run_generation(
         }
 
     if artifact_root is not None:
+        command_path = artifact_root / "command.txt"
         generated_text_path = artifact_root / "generated_text.txt"
         generated_token_ids_path = artifact_root / "generated_token_ids.json"
         metrics_path = artifact_root / "metrics.json"
         profile_filename = "hs_profile.json" if hs_offload else "profile.json"
         profile_path = artifact_root / profile_filename
 
+        write_text(command_path, build_invocation_artifact())
         write_text(
             generated_text_path,
             build_generated_text_report(full_texts, generated_texts, effective_prompt_lens_list),
@@ -3084,6 +3412,8 @@ def run_generation(
     if runtime is not None and decode_gpu_stats_recorder is not None:
         runtime.clear_gpu_stats_observer()
         decode_gpu_stats_recorder.close()
+    if _wio_enabled():
+        wio_profiler.flush_csv(path=_wio_case_csv_path(artifact_root))
 
 
 if __name__ == "__main__":
@@ -3100,6 +3430,16 @@ if __name__ == "__main__":
     parser.add_argument("--disk-offload", action="store_true", help="Use disk offload.")
     parser.add_argument("--offload-dir", type=str, default="~/offload_dir", help="Directory to store offloaded cache.")
     parser.add_argument("--kv-offload", action="store_true", help="Use kv cache cpu offloading.")
+    parser.add_argument(
+        "--kv-offload-attn-device",
+        type=str,
+        default="cpu",
+        choices=["cpu", "cuda"],
+        help=(
+            "For --kv-offload decode, choose where attention is computed. "
+            "cpu = original behavior; cuda = copy the CPU KV cache slice back to GPU and run attention on GPU."
+        ),
+    )
     parser.add_argument("--log-file", type=str, default="auto", help="log file name")
     parser.add_argument("--verbose", type=int, default=2, help="verbose level")
     parser.add_argument("--quant_bits", type=int, default=16, help="model weight quantization bits; one of 4, 8, or 16")
@@ -3108,6 +3448,44 @@ if __name__ == "__main__":
     parser.add_argument("--async_kv_offload", action="store_true", help="Using non_blocking copy for kv cache offloading.")
     parser.add_argument("--use_gds", action="store_true", help="Use NVIDIA GPU DirectStorage to transfer between NVMe and GPU.")
     parser.add_argument("--hs-offload", action="store_true", help="Enable hidden-state offload prototype.")
+    parser.add_argument(
+        "--zero-weight-budget-gb",
+        type=float,
+        default=0.0,
+        help=(
+            "If > 0, use this many GiB as the target ZeRO-3 GPU live-weight budget "
+            "by setting stage3_max_live_parameters. Default 0 keeps original policy."
+        ),
+    )
+
+    parser.add_argument(
+        "--zero-prefetch-fraction",
+        type=float,
+        default=0.5,
+        help=(
+            "stage3_prefetch_bucket_size = zero_prefetch_fraction * "
+            "stage3_max_live_parameters when --zero-weight-budget-gb > 0."
+        ),
+    )
+
+    parser.add_argument(
+        "--zero-runtime-margin-gb",
+        type=float,
+        default=2.0,
+        help=(
+            "Runtime/safety GPU memory margin reserved when clamping "
+            "--zero-weight-budget-gb against currently free CUDA memory."
+        ),
+    )
+    parser.add_argument(
+        "--gpu-reserve-gb",
+        type=float,
+        default=0.0,
+        help=(
+            "Artificially reserve this many GiB of GPU memory after model/ZeRO setup "
+            "and before generation, to test memory pressure effects on prefetch/offload."
+        ),
+    )
     parser.add_argument(
         "--hs-max-gen-len",
         type=int,
@@ -3173,6 +3551,17 @@ if __name__ == "__main__":
         ),
     )
     parser.add_argument(
+        "--hs-store-device",
+        type=str,
+        default="cpu",
+        choices=["cpu", "cuda"],
+        help=(
+            "Where completed encoded hidden-state blocks live. "
+            "'cpu' keeps the original HS offload path; "
+            "'cuda' keeps encoded chunks resident on GPU and skips hidden D2H/H2D."
+        ),
+    )
+    parser.add_argument(
         "--hs-decode-path",
         type=str,
         default="rebuild",
@@ -3194,7 +3583,7 @@ if __name__ == "__main__":
     parser.add_argument(
         "--hs-decode-path-max-layer",
         type=int,
-        default=39,
+        default=None,
         help="Largest layer index to enable the selected formal HS decode path.",
     )
 
@@ -3239,13 +3628,13 @@ if __name__ == "__main__":
     parser.add_argument(
         "--resident-kv",
         action="store_true",
-        help="Keep Llama-family self_attn.k_proj/v_proj weights resident on GPU under ZeRO-3.",
+        help="Keep decoder self_attn.k_proj/v_proj weights resident on GPU under ZeRO-3.",
     )
     parser.add_argument(
         "--resident-kv-pattern",
         type=str,
         default=r"\.self_attn\.(k_proj|v_proj)\.weight$",
-        help="Regex for parameters to keep resident. Default matches Llama k_proj/v_proj weights.",
+        help="Regex for parameters to keep resident. Default matches decoder k_proj/v_proj weights.",
     )
     parser.add_argument(
         "--resident-kv-debug",
@@ -3255,7 +3644,7 @@ if __name__ == "__main__":
     parser.add_argument(
         "--cpu-q",
         action="store_true",
-        help="Keep Llama-family self_attn.q_proj weight on CPU and run Q projection on CPU.",
+        help="Keep decoder self_attn.q_proj weight on CPU and run Q projection on CPU.",
     )
     parser.add_argument(
         "--cpu-q-pattern",
@@ -3301,12 +3690,12 @@ if __name__ == "__main__":
     parser.add_argument(
         "--dump-kv",
         action="store_true",
-        help="Dump per-step KV cache snapshots for one layer using a monkey patch on Llama attention modules.",
+        help="Dump per-step KV cache snapshots for one layer using a monkey patch on decoder attention modules.",
     )
     parser.add_argument(
         "--dump-hidden",
         action="store_true",
-        help="Dump per-step pre-QKV hidden states (post-layernorm) for all Llama layers using a monkey patch.",
+        help="Dump per-step pre-QKV hidden states for all decoder layers using a monkey patch.",
     )
     parser.add_argument(
         "--dump-layer",
@@ -3345,8 +3734,13 @@ if __name__ == "__main__":
         raise ValueError("--decode-gpu-stats-print-tokens must be non-negative.")
     if args.hs_async_hidden_compression and not args.hs_async_hidden_offload:
         raise ValueError("--hs-async-hidden-compression requires --hs-async-hidden-offload.")
+    if args.hs_store_device == "cuda" and not torch.cuda.is_available():
+        raise RuntimeError("--hs-store-device cuda requires CUDA.")
+    if args.gpu_reserve_gb < 0.0:
+        raise ValueError("--gpu-reserve-gb must be non-negative.")
     
-    configure_hs_decode_path(args)
+    config = get_model_config(args.model)
+    configure_hs_decode_path(args, model_type=getattr(config, "model_type", None))
 
     deepspeed.init_distributed()    
     num_gpus_per_node = get_accelerator().device_count()
@@ -3370,9 +3764,13 @@ if __name__ == "__main__":
         args.quant_group_size,
         args.pin_kv_cache,
         args.async_kv_offload,
+        args.kv_offload_attn_device,
         args.pin_memory,
         args.use_gds,
         args.loops,
+        args.zero_weight_budget_gb,
+        args.zero_prefetch_fraction,
+        args.zero_runtime_margin_gb,
         args.hs_offload,
         args.hs_max_gen_len,
         args.hs_outlier_k,
@@ -3381,6 +3779,10 @@ if __name__ == "__main__":
         args.hs_async_hidden_offload,
         args.hs_async_hidden_compression,
         args.hs_compressed_staging,
+        args.hs_store_device,
+        args.hs_decode_path,
+        args.hs_decode_path_max_layer,
+        args.hs_decode_path_verbose,
         args.prompt_mode,
         args.local_rank,
         args.artifacts_dir,
@@ -3411,4 +3813,5 @@ if __name__ == "__main__":
         args.dump_layer,
         args.dump_dir,
         args.dump_sample_idx,
+        args.gpu_reserve_gb,
     )

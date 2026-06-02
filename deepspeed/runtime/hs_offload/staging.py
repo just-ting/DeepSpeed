@@ -34,6 +34,9 @@ class StagedCompressedChunk:
     source_layer_idx: int = 0
     global_block_id: int = 0
     chunk_kind: str = "encoded"
+    payload_arena: Optional[torch.Tensor] = None
+    payload_offset: int = 0
+    payload_owner_key: Optional[object] = None
 
 @dataclass
 class CompressedPastView:
@@ -47,6 +50,10 @@ class CompressedPastView:
     hidden_dim: int
     group_size: Optional[int] = None
     outlier_k: Optional[int] = None
+    payloads_by_batch: Optional[List[torch.Tensor]] = None
+    token_starts_by_batch: Optional[List[torch.Tensor]] = None
+    token_lens_by_batch: Optional[List[torch.Tensor]] = None
+    encoded_lens_by_batch: Optional[List[int]] = None
 
     @property
     def max_past_len(self) -> int:
@@ -60,7 +67,7 @@ class CompressedPastView:
 class StagedRestore:
     layer_idx: int
     slot_idx: int
-    restored_hidden: torch.Tensor
+    restored_hidden: Optional[torch.Tensor]
     past_lens: torch.Tensor
     compressed_past: Optional[CompressedPastView] = None
 
@@ -101,6 +108,11 @@ class GPUStageManager:
         self._compressed_view_chunk_count = 0
         self._compressed_view_payload_bytes = 0
         self._compressed_view_active_tail_tokens = 0
+        self._compressed_only_restore_count = 0
+        self._full_hidden_restore_count = 0
+        self._full_hidden_decode_block_count = 0
+        self._compressed_payload_h2d_bytes = 0
+        self._active_tail_copy_bytes = 0
 
     @staticmethod
     def _timing_pair():
@@ -170,6 +182,53 @@ class GPUStageManager:
             return None
         return batch_chunks[int(local_block_id)]
 
+    @staticmethod
+    def _tensor_nbytes(tensor: Optional[torch.Tensor]) -> int:
+        if tensor is None:
+            return 0
+        return int(tensor.numel() * tensor.element_size())
+
+    def _build_cached_metadata_for_batch(
+        self,
+        batch_chunks: List[StagedCompressedChunk],
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, int]:
+        empty_payload_dtype = batch_chunks[0].payload.dtype if batch_chunks else torch.uint8
+        empty_payload = torch.empty((0,), device=self.device, dtype=empty_payload_dtype)
+        empty_tokens = torch.empty((0,), device=self.device, dtype=torch.int32)
+
+        if not batch_chunks:
+            return empty_payload, empty_tokens, empty_tokens.clone(), 0
+
+        token_starts = torch.tensor(
+            [int(chunk.token_start) for chunk in batch_chunks],
+            device=self.device,
+            dtype=torch.int32,
+        )
+        token_lens = torch.tensor(
+            [int(chunk.token_len) for chunk in batch_chunks],
+            device=self.device,
+            dtype=torch.int32,
+        )
+        encoded_len = int((token_starts + token_lens).max().item()) if token_starts.numel() > 0 else 0
+
+        payload_lens = [int(chunk.payload.numel()) for chunk in batch_chunks]
+        if len(set(payload_lens)) != 1:
+            return empty_payload, token_starts, token_lens, encoded_len
+
+        payloads = torch.stack(
+            [chunk.payload.contiguous() for chunk in batch_chunks],
+            dim=0,
+        ).contiguous()
+        return payloads, token_starts, token_lens, encoded_len
+
+    def _encoded_chunk_token_len(self) -> int:
+        token_len = int(getattr(self.config, "block_size", 0) or 0)
+        if token_len <= 0:
+            raise RuntimeError(
+                "[HSOffload] compressed restore requires a positive block_size to recover encoded token spans."
+            )
+        return token_len
+
     def _restore_encoded_chunk_with_compressed_view(
         self,
         chunk,
@@ -177,31 +236,37 @@ class GPUStageManager:
         batch_idx: int,
         token_start: int,
         codec,
-    ) -> Tuple[torch.Tensor, Optional[StagedCompressedChunk]]:
+        decode_hidden: bool = True,
+    ) -> Tuple[Optional[torch.Tensor], Optional[StagedCompressedChunk]]:
         payload_gpu, anchor_gpu = self._stage_encoded_payload_to_gpu(
             chunk,
             fallback_layer_idx,
         )
         chunk_id = getattr(chunk, "global_block_id", "na")
-
-        start_event = torch.cuda.Event(enable_timing=True)
-        end_event = torch.cuda.Event(enable_timing=True)
-        start_event.record(self.restore_stream)
         decode_layer_idx = int(getattr(chunk, "source_layer_idx", fallback_layer_idx))
+        decoded = None
+        token_len = self._encoded_chunk_token_len()
 
-        with nvtx_range(f"HS_RESTORE_DECODE_L{int(fallback_layer_idx)}_C{chunk_id}"):
-            decoded = codec.decode(payload_gpu, anchor_gpu, decode_layer_idx, chunk.global_block_id)
+        if decode_hidden:
+            start_event = torch.cuda.Event(enable_timing=True)
+            end_event = torch.cuda.Event(enable_timing=True)
+            start_event.record(self.restore_stream)
 
-        end_event.record(self.restore_stream)
-        self._decode_event_pairs.append((start_event, end_event))
-        self._decoded_block_count += 1
+            with nvtx_range(f"HS_RESTORE_DECODE_L{int(fallback_layer_idx)}_C{chunk_id}"):
+                decoded = codec.decode(payload_gpu, anchor_gpu, decode_layer_idx, chunk.global_block_id)
+
+            end_event.record(self.restore_stream)
+            self._decode_event_pairs.append((start_event, end_event))
+            self._decoded_block_count += 1
+            self._full_hidden_decode_block_count += 1
+            token_len = int(decoded.size(0))
 
         compressed_chunk = None
         if self.compressed_staging:
             compressed_chunk = StagedCompressedChunk(
                 batch_idx=int(batch_idx),
                 token_start=int(token_start),
-                token_len=int(decoded.size(0)),
+                token_len=int(token_len),
                 payload=payload_gpu,
                 actual_bytes=int(getattr(chunk, "actual_bytes", payload_gpu.numel())),
                 anchor=anchor_gpu,
@@ -209,6 +274,9 @@ class GPUStageManager:
                 source_layer_idx=int(getattr(chunk, "source_layer_idx", fallback_layer_idx)),
                 global_block_id=int(chunk.global_block_id),
                 chunk_kind=self._chunk_kind(chunk),
+                payload_arena=getattr(chunk, "payload_arena", None),
+                payload_offset=int(getattr(chunk, "payload_offset", 0) or 0),
+                payload_owner_key=getattr(chunk, "payload_owner_key", None),
             )
             self._compressed_view_chunk_count += 1
             self._compressed_view_payload_bytes += int(payload_gpu.numel() * payload_gpu.element_size())
@@ -223,6 +291,14 @@ class GPUStageManager:
         if hasattr(chunk, "ready_event") and chunk.ready_event is not None:
             self.restore_stream.wait_event(chunk.ready_event)
 
+        if chunk.payload.is_cuda:
+            payload_gpu = chunk.payload
+            anchor_gpu = chunk.anchor if (chunk.anchor is not None and chunk.anchor.is_cuda) else None
+            if chunk.anchor is not None and anchor_gpu is None:
+                anchor_gpu = chunk.anchor.to(self.device, non_blocking=True)
+                self._compressed_payload_h2d_bytes += self._tensor_nbytes(anchor_gpu)
+            return payload_gpu, anchor_gpu
+
         h2d_events = self._timing_pair()
         self._record_start(h2d_events, self.restore_stream)
 
@@ -233,6 +309,8 @@ class GPUStageManager:
                 if chunk.anchor is not None
                 else None
             )
+            self._compressed_payload_h2d_bytes += self._tensor_nbytes(payload_gpu)
+            self._compressed_payload_h2d_bytes += self._tensor_nbytes(anchor_gpu)
 
         self._record_end(h2d_events, self.restore_stream, self._h2d_event_pairs)
 
@@ -319,8 +397,9 @@ class GPUStageManager:
         token_start: int,
         logical_chunks_by_layer: Optional[Dict[int, List[List]]],
         codec,
+        decode_hidden: bool = True,
         visiting: Optional[Set[Tuple[int, int, int]]] = None,
-    ) -> Tuple[torch.Tensor, Optional[StagedCompressedChunk]]:
+    ) -> Tuple[Optional[torch.Tensor], Optional[StagedCompressedChunk]]:
         visit_key = (int(layer_idx), int(batch_idx), int(local_block_id))
         if visiting is None:
             visiting = set()
@@ -340,6 +419,7 @@ class GPUStageManager:
                     batch_idx=batch_idx,
                     token_start=token_start,
                     codec=codec,
+                    decode_hidden=decode_hidden,
                 )
 
             if chunk_kind == "alias":
@@ -370,6 +450,7 @@ class GPUStageManager:
                     token_start=token_start,
                     logical_chunks_by_layer=logical_chunks_by_layer,
                     codec=codec,
+                    decode_hidden=decode_hidden,
                     visiting=visiting,
                 )
 
@@ -385,11 +466,15 @@ class GPUStageManager:
         finally:
             visiting.remove(visit_key)
 
-    def async_restore_and_decode(self, past_hiddens: LayerPastHiddens, codec):
+    def async_restore_and_decode(self, past_hiddens: LayerPastHiddens, codec, decode_hidden: bool = True):
         batch_size = past_hiddens.batch_size
         if past_hiddens.past_lens.numel() != batch_size:
             raise ValueError(
                 f"[HSOffload] past_lens batch mismatch in staging restore. Expected {batch_size}, got {past_hiddens.past_lens.numel()}."
+            )
+        if not decode_hidden and not self.compressed_staging:
+            raise RuntimeError(
+                "[HSOffload] decode_hidden=False requires compressed_staging=True so compressed_past can be built."
             )
         self._ensure_slots(batch_size)
         slot_idx = self.current_slot_idx % len(self.slots)
@@ -411,10 +496,14 @@ class GPUStageManager:
         restore_events = self._timing_pair()
         self._restore_call_count += 1
         self._restored_token_count += int(max_past_len) * int(batch_size)
+        if decode_hidden:
+            self._full_hidden_restore_count += 1
+        else:
+            self._compressed_only_restore_count += 1
 
         with torch.cuda.stream(self.restore_stream), nvtx_range(f"HS_RESTORE_TOTAL_L{layer_idx}_S{int(slot_idx)}"):
             self._record_start(restore_events, self.restore_stream)
-            if max_past_len > 0:
+            if decode_hidden and max_past_len > 0:
                 zero_events = self._timing_pair()
                 self._record_start(zero_events, self.restore_stream)
                 out_buffer[:, :max_past_len].zero_()
@@ -445,18 +534,24 @@ class GPUStageManager:
                         token_start=offset,
                         logical_chunks_by_layer=logical_chunks_by_layer,
                         codec=codec,
+                        decode_hidden=decode_hidden,
                     )
-                    chunk_len = decoded.size(0)
+                    if decoded is not None:
+                        chunk_len = int(decoded.size(0))
+                    elif compressed_chunk is not None:
+                        chunk_len = int(compressed_chunk.token_len)
+                    else:
+                        chunk_len = self._encoded_chunk_token_len()
 
                     if compressed_chunks_by_batch is not None and compressed_chunk is not None:
                         compressed_chunks_by_batch[batch_idx].append(compressed_chunk)
 
-                    # Write to slot
-                    slot_copy_events = self._timing_pair()
-                    self._record_start(slot_copy_events, self.restore_stream)
-                    with nvtx_range(f"HS_RESTORE_SLOT_COPY_L{layer_idx}_B{int(batch_idx)}_S{int(slot_idx)}"):
-                        out_buffer[batch_idx, offset : offset + chunk_len].copy_(decoded, non_blocking=True)
-                    self._record_end(slot_copy_events, self.restore_stream, self._slot_copy_event_pairs)
+                    if decode_hidden:
+                        slot_copy_events = self._timing_pair()
+                        self._record_start(slot_copy_events, self.restore_stream)
+                        with nvtx_range(f"HS_RESTORE_SLOT_COPY_L{layer_idx}_B{int(batch_idx)}_S{int(slot_idx)}"):
+                            out_buffer[batch_idx, offset : offset + chunk_len].copy_(decoded, non_blocking=True)
+                        self._record_end(slot_copy_events, self.restore_stream, self._slot_copy_event_pairs)
                     offset += chunk_len
 
                 # In GPU -> Zero copy
@@ -471,11 +566,13 @@ class GPUStageManager:
                     self._record_start(active_copy_events, self.restore_stream)
                     with nvtx_range(f"HS_RESTORE_ACTIVE_TAIL_COPY_L{layer_idx}_B{int(batch_idx)}_S{int(slot_idx)}"):
                         active_tail_src = past_hiddens.active_blocks_gpu[batch_idx, :batch_active_len]
+                        self._active_tail_copy_bytes += self._tensor_nbytes(active_tail_src)
 
-                        out_buffer[batch_idx, offset : offset + batch_active_len].copy_(
-                            active_tail_src,
-                            non_blocking=True,
-                        )
+                        if decode_hidden:
+                            out_buffer[batch_idx, offset : offset + batch_active_len].copy_(
+                                active_tail_src,
+                                non_blocking=True,
+                            )
 
                         if self.compressed_staging and slot.active_tail_buffer is not None:
                             slot.active_tail_buffer[batch_idx, :batch_active_len].copy_(
@@ -500,6 +597,24 @@ class GPUStageManager:
             compressed_past = None
             if self.compressed_staging:
                 codec_name = getattr(self.config, "codec_name", type(codec).__name__)
+                payloads_by_batch = None
+                token_starts_by_batch = None
+                token_lens_by_batch = None
+                encoded_lens_by_batch = None
+                if str(codec_name) != "block_asym_int2_inner64_dense_outlier_int4_inner64_token_top1_fp16_rescue":
+                    payloads_by_batch = []
+                    token_starts_by_batch = []
+                    token_lens_by_batch = []
+                    encoded_lens_by_batch = []
+                    for batch_chunks in compressed_chunks_by_batch:
+                        batch_payloads, batch_token_starts, batch_token_lens, batch_encoded_len = (
+                            self._build_cached_metadata_for_batch(batch_chunks)
+                        )
+                        payloads_by_batch.append(batch_payloads)
+                        token_starts_by_batch.append(batch_token_starts)
+                        token_lens_by_batch.append(batch_token_lens)
+                        encoded_lens_by_batch.append(int(batch_encoded_len))
+
                 compressed_past = CompressedPastView(
                     layer_idx=int(past_hiddens.layer_idx),
                     chunks_by_batch=compressed_chunks_by_batch,
@@ -519,6 +634,10 @@ class GPUStageManager:
                         if getattr(codec, "outlier_k", None) is not None
                         else None
                     ),
+                    payloads_by_batch=payloads_by_batch,
+                    token_starts_by_batch=token_starts_by_batch,
+                    token_lens_by_batch=token_lens_by_batch,
+                    encoded_lens_by_batch=encoded_lens_by_batch,
                 )
                 self._compressed_view_count += 1
 
@@ -528,7 +647,7 @@ class GPUStageManager:
         return StagedRestore(
             layer_idx=past_hiddens.layer_idx,
             slot_idx=slot_idx,
-            restored_hidden=out_buffer[:, :max_past_len],
+            restored_hidden=out_buffer[:, :max_past_len] if decode_hidden else None,
             past_lens=past_hiddens.past_lens.clone(),
             compressed_past=compressed_past,
         )
@@ -577,6 +696,11 @@ class GPUStageManager:
             "compressed_view_chunk_count": float(self._compressed_view_chunk_count),
             "compressed_view_payload_bytes": float(self._compressed_view_payload_bytes),
             "compressed_view_active_tail_tokens": float(self._compressed_view_active_tail_tokens),
+            "compressed_only_restore_count": float(self._compressed_only_restore_count),
+            "full_hidden_restore_count": float(self._full_hidden_restore_count),
+            "full_hidden_decode_block_count": float(self._full_hidden_decode_block_count),
+            "compressed_payload_h2d_bytes": float(self._compressed_payload_h2d_bytes),
+            "active_tail_copy_bytes": float(self._active_tail_copy_bytes),
         }
 
     def reset_profiler(self):
@@ -594,3 +718,8 @@ class GPUStageManager:
         self._compressed_view_chunk_count = 0
         self._compressed_view_payload_bytes = 0
         self._compressed_view_active_tail_tokens = 0
+        self._compressed_only_restore_count = 0
+        self._full_hidden_restore_count = 0
+        self._full_hidden_decode_block_count = 0
+        self._compressed_payload_h2d_bytes = 0
+        self._active_tail_copy_bytes = 0
