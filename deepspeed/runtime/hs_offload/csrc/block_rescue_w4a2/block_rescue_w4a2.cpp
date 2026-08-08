@@ -61,6 +61,24 @@ void validate_query_args(
     TORCH_CHECK(q.size(1) == head_dim, "q head_dim mismatch");
 }
 
+void validate_query_batch_args(
+    const torch::Tensor& q_batch,
+    int64_t batch_size,
+    int64_t num_heads,
+    int64_t head_dim
+) {
+    BRW4A2_CHECK_CUDA(q_batch);
+    BRW4A2_CHECK_CONTIGUOUS(q_batch);
+    TORCH_CHECK(
+        q_batch.dtype() == torch::kFloat16 || q_batch.dtype() == torch::kFloat32,
+        "q_batch must be fp16 or fp32"
+    );
+    TORCH_CHECK(q_batch.dim() == 3, "q_batch must be [batch_size, num_heads, head_dim]");
+    TORCH_CHECK(q_batch.size(0) == batch_size, "q_batch batch_size mismatch");
+    TORCH_CHECK(q_batch.size(1) == num_heads, "q_batch num_heads mismatch");
+    TORCH_CHECK(q_batch.size(2) == head_dim, "q_batch head_dim mismatch");
+}
+
 void validate_alpha_args(
     const torch::Tensor& alpha,
     int64_t num_heads,
@@ -112,11 +130,13 @@ enum BlockRescueW4A2ColdScoreBackend : int64_t {
     kColdScoreBackendDp4a = 1,
     kColdScoreBackendCoeffInt2 = 2,
     kColdScoreBackendCoeffInt2NativeTile = 3,
+    kColdScoreBackendCoeffInt2HeadTile = 4,
 };
 
 enum BlockRescueW4A2HotScoreBackend : int64_t {
     kHotScoreBackendCompact = 0,
     kHotScoreBackendNativeTile = 1,
+    kHotScoreBackendHeadTile = 2,
 };
 
 enum BlockRescueW4A2ValueWvBackend : int64_t {
@@ -137,6 +157,10 @@ enum BlockRescueW4A2HotBackend : int64_t {
 };
 
 constexpr int64_t kHotBackendUnset = -1;
+
+bool is_supported_score_heads_per_cta(int64_t heads_per_cta) {
+    return heads_per_cta == 1 || heads_per_cta == 2 || heads_per_cta == 4 || heads_per_cta == 8;
+}
 
 int64_t resolve_block_rescue_w4a2_hot_backend_code(int64_t hot_backend_code, bool hot_no_atomic) {
     if (hot_backend_code == kHotBackendUnset) {
@@ -782,6 +806,7 @@ torch::Tensor block_rescue_w4a2_score_wk_int4_no_rope_impl(
     torch::Tensor hot_scale,
     torch::Tensor hot_min,
     torch::Tensor hot_dim_block_ids,
+    int64_t heads_per_cta,
     BlockRescueW4A2ScoreTimingBreakdown* timing_breakdown
 ) {
     const c10::cuda::CUDAGuard device_guard(q.device());
@@ -823,10 +848,19 @@ torch::Tensor block_rescue_w4a2_score_wk_int4_no_rope_impl(
         TORCH_CHECK(num_heads % num_key_value_heads == 0, "num_heads must be divisible by num_key_value_heads");
         TORCH_CHECK(
             hot_score_backend == static_cast<int64_t>(kHotScoreBackendCompact)
-                || hot_score_backend == static_cast<int64_t>(kHotScoreBackendNativeTile),
+                || hot_score_backend == static_cast<int64_t>(kHotScoreBackendNativeTile)
+                || hot_score_backend == static_cast<int64_t>(kHotScoreBackendHeadTile),
             "unsupported block_rescue_w4a2 hot score backend: ",
             hot_score_backend
         );
+        if (hot_score_backend == static_cast<int64_t>(kHotScoreBackendHeadTile)
+            || cold_score_backend == static_cast<int64_t>(kColdScoreBackendCoeffInt2HeadTile)) {
+            TORCH_CHECK(
+                is_supported_score_heads_per_cta(heads_per_cta),
+                "score head-tile backend supports heads_per_cta in {1,2,4,8}, got ",
+                heads_per_cta
+            );
+        }
         validate_query_args(q, num_heads, head_dim);
 
         const int64_t out_dim = num_key_value_heads * head_dim;
@@ -899,10 +933,42 @@ torch::Tensor block_rescue_w4a2_score_wk_int4_no_rope_impl(
         cold_score_backend == kColdScoreBackendDp4a
         || cold_score_backend == kColdScoreBackendCoeffInt2
         || cold_score_backend == kColdScoreBackendCoeffInt2NativeTile
+        || cold_score_backend == kColdScoreBackendCoeffInt2HeadTile
     ) {
         const bool use_native_hot_score = hot_score_backend == static_cast<int64_t>(kHotScoreBackendNativeTile);
+        const bool use_head_tile_hot_score = hot_score_backend == static_cast<int64_t>(kHotScoreBackendHeadTile);
         torch::Tensor hot_rescue_scores;
         auto hot_score_call = [&]() {
+            if (use_head_tile_hot_score) {
+                TORCH_CHECK(
+                    !tensor_has_values(hot_q4) && !tensor_has_values(hot_scale) && !tensor_has_values(hot_min)
+                        && !tensor_has_values(hot_dim_block_ids),
+                    "head-tile hot score backend only supports descriptor-only compact metadata"
+                );
+                return block_rescue_w4a2_scores_hot_from_compact_head_tile_hidden_coeffs_int4_cuda(
+                    payload_arena,
+                    payload_offsets,
+                    payload_lengths,
+                    token_chunk_indices,
+                    token_local_indices,
+                    rescue_indices_offsets,
+                    rescue_values_offsets,
+                    int4_scale_offsets,
+                    int4_min_offsets,
+                    int4_payload_offsets,
+                    int2_scale_offsets,
+                    int2_min_offsets,
+                    int2_payload_offsets,
+                    int4_block_ordinals,
+                    int2_block_ordinals,
+                    hidden_coeffs,
+                    hidden_dim,
+                    chunk_tokens,
+                    outlier_k,
+                    encoded_len,
+                    heads_per_cta
+                );
+            }
             if (use_native_hot_score) {
                 if (tensor_has_values(hot_q4) && tensor_has_values(hot_scale) && tensor_has_values(hot_min) && tensor_has_values(hot_dim_block_ids)) {
                     return block_rescue_w4a2_scores_hot_from_native_hidden_coeffs_int4_cuda(
@@ -1012,7 +1078,7 @@ torch::Tensor block_rescue_w4a2_score_wk_int4_no_rope_impl(
             );
         };
         if (timing_breakdown == nullptr) {
-            if (use_native_hot_score) {
+            if (use_native_hot_score || use_head_tile_hot_score) {
                 auto hot_scores = hot_score_call();
                 auto rescue_scores = rescue_score_call();
                 hot_rescue_scores = hot_scores + rescue_scores;
@@ -1025,7 +1091,7 @@ torch::Tensor block_rescue_w4a2_score_wk_int4_no_rope_impl(
                 &timing_breakdown->score_hot_from_hidden_coeff_ms,
                 hot_score_call
             );
-            if (use_native_hot_score) {
+            if (use_native_hot_score || use_head_tile_hot_score) {
                 timing_breakdown->score_hot_native_tile_ms = timing_breakdown->score_hot_from_hidden_coeff_ms;
             } else {
                 timing_breakdown->score_hot_compact_ms = timing_breakdown->score_hot_from_hidden_coeff_ms;
@@ -1073,6 +1139,35 @@ torch::Tensor block_rescue_w4a2_score_wk_int4_no_rope_impl(
                     num_key_value_heads,
                     head_dim,
                     wk_group_size
+                );
+            }
+            if (cold_score_backend == kColdScoreBackendCoeffInt2HeadTile) {
+                TORCH_CHECK(
+                    !tensor_has_values(cold_q2) && !tensor_has_values(cold_scale) && !tensor_has_values(cold_min),
+                    "head-tile cold score backend only supports descriptor-only compact metadata"
+                );
+                return block_rescue_w4a2_scores_cold_from_compact_head_tile_hidden_coeffs_int2_cuda(
+                    payload_arena,
+                    payload_offsets,
+                    payload_lengths,
+                    token_chunk_indices,
+                    token_local_indices,
+                    rescue_indices_offsets,
+                    rescue_values_offsets,
+                    int4_scale_offsets,
+                    int4_min_offsets,
+                    int4_payload_offsets,
+                    int2_scale_offsets,
+                    int2_min_offsets,
+                    int2_payload_offsets,
+                    int4_block_ordinals,
+                    int2_block_ordinals,
+                    hidden_coeffs,
+                    hidden_dim,
+                    chunk_tokens,
+                    outlier_k,
+                    encoded_len,
+                    heads_per_cta
                 );
             }
             if (cold_score_backend == kColdScoreBackendCoeffInt2NativeTile) {
@@ -1136,7 +1231,10 @@ torch::Tensor block_rescue_w4a2_score_wk_int4_no_rope_impl(
             cold_scores = cold_score_call();
         } else if (cold_score_backend == kColdScoreBackendDp4a) {
             cold_scores = run_profiled_cuda_phase(stream, &timing_breakdown->score_cold_dp4a_ms, cold_score_call);
-        } else if (cold_score_backend == kColdScoreBackendCoeffInt2NativeTile) {
+        } else if (
+            cold_score_backend == kColdScoreBackendCoeffInt2NativeTile
+            || cold_score_backend == kColdScoreBackendCoeffInt2HeadTile
+        ) {
             cold_scores = run_profiled_cuda_phase(
                 stream,
                 &timing_breakdown->score_cold_coeff_int2_native_tile_ms,
@@ -1331,7 +1429,8 @@ torch::Tensor block_rescue_w4a2_score_wk_int4_no_rope(
     torch::Tensor hot_q4,
     torch::Tensor hot_scale,
     torch::Tensor hot_min,
-    torch::Tensor hot_dim_block_ids
+    torch::Tensor hot_dim_block_ids,
+    int64_t heads_per_cta
 ) {
     return block_rescue_w4a2_score_wk_int4_no_rope_impl(
         payload_arena,
@@ -1376,8 +1475,187 @@ torch::Tensor block_rescue_w4a2_score_wk_int4_no_rope(
         hot_scale,
         hot_min,
         hot_dim_block_ids,
+        heads_per_cta,
         nullptr
     );
+}
+
+torch::Tensor block_rescue_w4a2_score_wk_int4_no_rope_batch(
+    torch::Tensor payload_arena,
+    torch::Tensor payload_offsets,
+    torch::Tensor payload_lengths,
+    torch::Tensor token_chunk_indices,
+    torch::Tensor token_local_indices,
+    torch::Tensor rescue_indices_offsets,
+    torch::Tensor rescue_values_offsets,
+    torch::Tensor int4_scale_offsets,
+    torch::Tensor int4_min_offsets,
+    torch::Tensor int4_payload_offsets,
+    torch::Tensor int2_scale_offsets,
+    torch::Tensor int2_min_offsets,
+    torch::Tensor int2_payload_offsets,
+    torch::Tensor int4_block_ordinals,
+    torch::Tensor int2_block_ordinals,
+    torch::Tensor q_batch,
+    torch::Tensor wk_q_packed,
+    torch::Tensor wk_scale,
+    torch::Tensor wk_min,
+    torch::Tensor wk_qsum,
+    torch::Tensor wk_q_packed_reordered,
+    torch::Tensor wk_scale_reordered,
+    torch::Tensor wk_min_reordered,
+    torch::Tensor wk_qsum_reordered,
+    int64_t hidden_dim,
+    int64_t chunk_tokens,
+    int64_t outlier_k,
+    int64_t encoded_len,
+    int64_t num_heads,
+    int64_t num_key_value_heads,
+    int64_t head_dim,
+    int64_t wk_group_size,
+    int64_t cold_score_backend,
+    double softmax_scale,
+    torch::Tensor cold_q2,
+    torch::Tensor cold_scale,
+    torch::Tensor cold_min,
+    int64_t hot_score_backend,
+    torch::Tensor hot_q4,
+    torch::Tensor hot_scale,
+    torch::Tensor hot_min,
+    torch::Tensor hot_dim_block_ids
+) {
+    const auto meta = validate_block_rescue_metadata_batch_args(
+        payload_arena,
+        payload_offsets,
+        payload_lengths,
+        token_chunk_indices,
+        token_local_indices,
+        rescue_indices_offsets,
+        rescue_values_offsets,
+        int4_scale_offsets,
+        int4_min_offsets,
+        int4_payload_offsets,
+        int2_scale_offsets,
+        int2_min_offsets,
+        int2_payload_offsets,
+        int4_block_ordinals,
+        int2_block_ordinals,
+        hidden_dim,
+        chunk_tokens,
+        encoded_len
+    );
+    (void)outlier_k;
+    validate_query_batch_args(q_batch, meta.batch_size, num_heads, head_dim);
+    TORCH_CHECK(num_heads > 0, "num_heads must be > 0");
+    TORCH_CHECK(num_key_value_heads > 0, "num_key_value_heads must be > 0");
+    TORCH_CHECK(head_dim > 0, "head_dim must be > 0");
+    TORCH_CHECK(num_heads % num_key_value_heads == 0, "num_heads must be divisible by num_key_value_heads");
+    validate_ds_int4_projection_args(wk_q_packed, wk_scale, wk_min, hidden_dim, num_key_value_heads * head_dim, wk_group_size);
+    validate_qsum_descriptor(wk_qsum, wk_q_packed, wk_scale, num_key_value_heads * head_dim, hidden_dim, wk_group_size);
+    TORCH_CHECK(
+        cold_score_backend == kColdScoreBackendCoeffInt2NativeTile,
+        "batched OPT score path only supports cold_score_backend=coeff-int2-native-tile"
+    );
+    TORCH_CHECK(
+        hot_score_backend == static_cast<int64_t>(kHotScoreBackendNativeTile),
+        "batched OPT score path only supports hot_score_backend=native-tile"
+    );
+    TORCH_CHECK(
+        !tensor_has_values(cold_q2) && !tensor_has_values(cold_scale) && !tensor_has_values(cold_min),
+        "batched OPT score path only supports descriptor-only compact cold metadata"
+    );
+    TORCH_CHECK(
+        !tensor_has_values(hot_q4) && !tensor_has_values(hot_scale) && !tensor_has_values(hot_min)
+            && !tensor_has_values(hot_dim_block_ids),
+        "batched OPT score path only supports descriptor-only compact hot metadata"
+    );
+    (void)wk_q_packed_reordered;
+    (void)wk_scale_reordered;
+    (void)wk_min_reordered;
+    (void)wk_qsum_reordered;
+
+    auto hidden_coeffs = block_rescue_w4a2_project_query_wk_hidden_batch_cuda(
+        q_batch,
+        wk_q_packed,
+        wk_scale,
+        wk_min,
+        hidden_dim,
+        num_heads,
+        num_key_value_heads,
+        head_dim,
+        wk_group_size
+    );
+    auto hot_scores = block_rescue_w4a2_scores_hot_from_compact_native_tile_hidden_coeffs_int4_batch_cuda(
+        payload_arena,
+        payload_offsets,
+        payload_lengths,
+        token_chunk_indices,
+        token_local_indices,
+        rescue_indices_offsets,
+        rescue_values_offsets,
+        int4_scale_offsets,
+        int4_min_offsets,
+        int4_payload_offsets,
+        int2_scale_offsets,
+        int2_min_offsets,
+        int2_payload_offsets,
+        int4_block_ordinals,
+        int2_block_ordinals,
+        hidden_coeffs,
+        hidden_dim,
+        chunk_tokens,
+        outlier_k,
+        encoded_len
+    );
+    auto rescue_scores = block_rescue_w4a2_scores_rescue_from_hidden_coeffs_batch_cuda(
+        payload_arena,
+        payload_offsets,
+        payload_lengths,
+        token_chunk_indices,
+        token_local_indices,
+        rescue_indices_offsets,
+        rescue_values_offsets,
+        int4_scale_offsets,
+        int4_min_offsets,
+        int4_payload_offsets,
+        int2_scale_offsets,
+        int2_min_offsets,
+        int2_payload_offsets,
+        int4_block_ordinals,
+        int2_block_ordinals,
+        hidden_coeffs,
+        hidden_dim,
+        chunk_tokens,
+        outlier_k,
+        encoded_len
+    );
+    auto cold_scores = block_rescue_w4a2_scores_cold_from_compact_native_tile_hidden_coeffs_int2_batch_cuda(
+        payload_arena,
+        payload_offsets,
+        payload_lengths,
+        token_chunk_indices,
+        token_local_indices,
+        rescue_indices_offsets,
+        rescue_values_offsets,
+        int4_scale_offsets,
+        int4_min_offsets,
+        int4_payload_offsets,
+        int2_scale_offsets,
+        int2_min_offsets,
+        int2_payload_offsets,
+        int4_block_ordinals,
+        int2_block_ordinals,
+        hidden_coeffs,
+        hidden_dim,
+        chunk_tokens,
+        outlier_k,
+        encoded_len
+    );
+    auto scores = hot_scores + rescue_scores + cold_scores;
+    if (softmax_scale != 1.0) {
+        scores = scores.mul(static_cast<float>(softmax_scale));
+    }
+    return scores;
 }
 
 py::tuple block_rescue_w4a2_score_wk_int4_no_rope_profiled(
@@ -1422,7 +1700,8 @@ py::tuple block_rescue_w4a2_score_wk_int4_no_rope_profiled(
     torch::Tensor hot_q4,
     torch::Tensor hot_scale,
     torch::Tensor hot_min,
-    torch::Tensor hot_dim_block_ids
+    torch::Tensor hot_dim_block_ids,
+    int64_t heads_per_cta
 ) {
     BlockRescueW4A2ScoreTimingBreakdown timing_breakdown;
     auto scores = block_rescue_w4a2_score_wk_int4_no_rope_impl(
@@ -1468,12 +1747,378 @@ py::tuple block_rescue_w4a2_score_wk_int4_no_rope_profiled(
         hot_scale,
         hot_min,
         hot_dim_block_ids,
+        heads_per_cta,
         &timing_breakdown
     );
     return py::make_tuple(scores, timing_breakdown.to_dict());
 }
 
-torch::Tensor block_rescue_w4a2_value_wv_int4_no_rope_impl(
+
+py::tuple block_rescue_w4a2_score_wk_int4_rope_profiled(
+    torch::Tensor payload_arena,
+    torch::Tensor payload_offsets,
+    torch::Tensor payload_lengths,
+    torch::Tensor token_chunk_indices,
+    torch::Tensor token_local_indices,
+    torch::Tensor rescue_indices_offsets,
+    torch::Tensor rescue_values_offsets,
+    torch::Tensor int4_scale_offsets,
+    torch::Tensor int4_min_offsets,
+    torch::Tensor int4_payload_offsets,
+    torch::Tensor int2_scale_offsets,
+    torch::Tensor int2_min_offsets,
+    torch::Tensor int2_payload_offsets,
+    torch::Tensor int4_block_ordinals,
+    torch::Tensor int2_block_ordinals,
+    torch::Tensor q_raw,
+    torch::Tensor wk_q_packed,
+    torch::Tensor wk_scale,
+    torch::Tensor wk_min,
+    torch::Tensor token_positions,
+    torch::Tensor current_position_ids,
+    torch::Tensor cos,
+    torch::Tensor sin,
+    int64_t hidden_dim,
+    int64_t chunk_tokens,
+    int64_t rescue_k,
+    int64_t encoded_len,
+    int64_t num_heads,
+    int64_t num_key_value_heads,
+    int64_t head_dim,
+    int64_t wk_group_size,
+    double softmax_scale,
+    torch::Tensor wk_q_packed_reordered,
+    torch::Tensor wk_scale_reordered,
+    torch::Tensor wk_min_reordered,
+    torch::Tensor wk_qsum_reordered,
+    int64_t rope_score_backend
+) {
+    BlockRescueW4A2RopeScoreTimingBreakdown timing_breakdown;
+    auto scores = block_rescue_w4a2_score_wk_int4_rope_impl_cuda(
+        payload_arena,
+        payload_offsets,
+        payload_lengths,
+        token_chunk_indices,
+        token_local_indices,
+        rescue_indices_offsets,
+        rescue_values_offsets,
+        int4_scale_offsets,
+        int4_min_offsets,
+        int4_payload_offsets,
+        int2_scale_offsets,
+        int2_min_offsets,
+        int2_payload_offsets,
+        int4_block_ordinals,
+        int2_block_ordinals,
+        q_raw,
+        wk_q_packed,
+        wk_scale,
+        wk_min,
+        token_positions,
+        current_position_ids,
+        cos,
+        sin,
+        hidden_dim,
+        chunk_tokens,
+        rescue_k,
+        encoded_len,
+        num_heads,
+        num_key_value_heads,
+        head_dim,
+        wk_group_size,
+        softmax_scale,
+        wk_q_packed_reordered,
+        wk_scale_reordered,
+        wk_min_reordered,
+        wk_qsum_reordered,
+        rope_score_backend,
+        &timing_breakdown
+    );
+    py::dict timing;
+    timing["score_total_ms"] = timing_breakdown.score_total_ms;
+    timing["score_validate_ms"] = timing_breakdown.score_validate_ms;
+    timing["block_w4a2_rope_score_reference_qhead_ms"] = timing_breakdown.block_w4a2_rope_score_reference_qhead_ms;
+    timing["block_w4a2_rope_score_kvhead_tile_ms"] = timing_breakdown.block_w4a2_rope_score_kvhead_tile_ms;
+    timing["block_w4a2_rope_score_rope_coeff_reference_ms"] = timing_breakdown.block_w4a2_rope_score_rope_coeff_reference_ms;
+    timing["block_w4a2_rope_score_rope_coeff_head_tile_ms"] = timing_breakdown.block_w4a2_rope_score_rope_coeff_head_tile_ms;
+    timing["block_w4a2_rope_score_rope_packed_coeff_head_tile_ms"] = timing_breakdown.block_w4a2_rope_score_rope_packed_coeff_head_tile_ms;
+    timing["block_w4a2_rope_score_rope_packed_coeff_head_tile_v2_ms"] = timing_breakdown.block_w4a2_rope_score_rope_packed_coeff_head_tile_v2_ms;
+    timing["block_w4a2_rope_score_rope_packed_coeff_head_tile_v2b_ms"] = timing_breakdown.block_w4a2_rope_score_rope_packed_coeff_head_tile_v2b_ms;
+    timing["q_rope_prepare_ms"] = timing_breakdown.q_rope_prepare_ms;
+    timing["wk_dequant_or_tile_ms"] = timing_breakdown.wk_dequant_or_tile_ms;
+    timing["hidden_tile_decode_ms"] = timing_breakdown.hidden_tile_decode_ms;
+    timing["rescue_correction_ms"] = timing_breakdown.rescue_correction_ms;
+    switch (timing_breakdown.block_w4a2_rope_score_backend) {
+        case static_cast<int64_t>(kRopeScoreBackendKvHeadTile):
+            timing["block_w4a2_rope_score_backend"] = "kvhead-tile";
+            break;
+        case static_cast<int64_t>(kRopeScoreBackendRopeCoeffReference):
+            timing["block_w4a2_rope_score_backend"] = "rope-coeff-reference";
+            break;
+        case static_cast<int64_t>(kRopeScoreBackendRopeCoeffHeadTile):
+            timing["block_w4a2_rope_score_backend"] = "rope-coeff-head-tile";
+            break;
+        case static_cast<int64_t>(kRopeScoreBackendRopePackedCoeffHeadTile):
+            timing["block_w4a2_rope_score_backend"] = "rope-packed-coeff-head-tile";
+            break;
+        case static_cast<int64_t>(kRopeScoreBackendRopePackedCoeffHeadTileV2):
+            timing["block_w4a2_rope_score_backend"] = "rope-packed-coeff-head-tile-v2";
+            break;
+        case static_cast<int64_t>(kRopeScoreBackendRopePackedCoeffHeadTileV2B):
+            timing["block_w4a2_rope_score_backend"] = "rope-packed-coeff-head-tile-v2b";
+            break;
+        case static_cast<int64_t>(kRopeScoreBackendReferenceQHead):
+        default:
+            timing["block_w4a2_rope_score_backend"] = "reference-qhead";
+            break;
+    }
+    return py::make_tuple(scores, timing);
+}
+
+
+py::tuple block_rescue_w4a2_score_wk_int4_rope_batch_profiled(
+    torch::Tensor payload_arena,
+    torch::Tensor payload_offsets,
+    torch::Tensor payload_lengths,
+    torch::Tensor token_chunk_indices,
+    torch::Tensor token_local_indices,
+    torch::Tensor rescue_indices_offsets,
+    torch::Tensor rescue_values_offsets,
+    torch::Tensor int4_scale_offsets,
+    torch::Tensor int4_min_offsets,
+    torch::Tensor int4_payload_offsets,
+    torch::Tensor int2_scale_offsets,
+    torch::Tensor int2_min_offsets,
+    torch::Tensor int2_payload_offsets,
+    torch::Tensor int4_block_ordinals,
+    torch::Tensor int2_block_ordinals,
+    torch::Tensor q_batch,
+    torch::Tensor wk_q_packed,
+    torch::Tensor wk_scale,
+    torch::Tensor wk_min,
+    torch::Tensor token_positions,
+    torch::Tensor current_position_ids,
+    torch::Tensor cos,
+    torch::Tensor sin,
+    int64_t hidden_dim,
+    int64_t chunk_tokens,
+    int64_t rescue_k,
+    int64_t encoded_len,
+    int64_t num_heads,
+    int64_t num_key_value_heads,
+    int64_t head_dim,
+    int64_t wk_group_size,
+    double softmax_scale,
+    torch::Tensor wk_q_packed_reordered,
+    torch::Tensor wk_scale_reordered,
+    torch::Tensor wk_min_reordered,
+    torch::Tensor wk_qsum_reordered,
+    int64_t rope_score_backend
+) {
+    BlockRescueW4A2RopeScoreTimingBreakdown timing_breakdown;
+    auto scores = block_rescue_w4a2_score_wk_int4_rope_batch_impl_cuda(
+        payload_arena,
+        payload_offsets,
+        payload_lengths,
+        token_chunk_indices,
+        token_local_indices,
+        rescue_indices_offsets,
+        rescue_values_offsets,
+        int4_scale_offsets,
+        int4_min_offsets,
+        int4_payload_offsets,
+        int2_scale_offsets,
+        int2_min_offsets,
+        int2_payload_offsets,
+        int4_block_ordinals,
+        int2_block_ordinals,
+        q_batch,
+        wk_q_packed,
+        wk_scale,
+        wk_min,
+        token_positions,
+        current_position_ids,
+        cos,
+        sin,
+        hidden_dim,
+        chunk_tokens,
+        rescue_k,
+        encoded_len,
+        num_heads,
+        num_key_value_heads,
+        head_dim,
+        wk_group_size,
+        softmax_scale,
+        wk_q_packed_reordered,
+        wk_scale_reordered,
+        wk_min_reordered,
+        wk_qsum_reordered,
+        rope_score_backend,
+        &timing_breakdown
+    );
+    py::dict timing;
+    timing["score_total_ms"] = timing_breakdown.score_total_ms;
+    timing["score_validate_ms"] = timing_breakdown.score_validate_ms;
+    timing["block_w4a2_rope_score_reference_qhead_ms"] = timing_breakdown.block_w4a2_rope_score_reference_qhead_ms;
+    timing["block_w4a2_rope_score_kvhead_tile_ms"] = timing_breakdown.block_w4a2_rope_score_kvhead_tile_ms;
+    timing["block_w4a2_rope_score_rope_coeff_reference_ms"] = timing_breakdown.block_w4a2_rope_score_rope_coeff_reference_ms;
+    timing["block_w4a2_rope_score_rope_coeff_head_tile_ms"] = timing_breakdown.block_w4a2_rope_score_rope_coeff_head_tile_ms;
+    timing["block_w4a2_rope_score_rope_packed_coeff_head_tile_ms"] = timing_breakdown.block_w4a2_rope_score_rope_packed_coeff_head_tile_ms;
+    timing["block_w4a2_rope_score_rope_packed_coeff_head_tile_v2_ms"] = timing_breakdown.block_w4a2_rope_score_rope_packed_coeff_head_tile_v2_ms;
+    timing["block_w4a2_rope_score_rope_packed_coeff_head_tile_v2b_ms"] = timing_breakdown.block_w4a2_rope_score_rope_packed_coeff_head_tile_v2b_ms;
+    timing["q_rope_prepare_ms"] = timing_breakdown.q_rope_prepare_ms;
+    timing["wk_dequant_or_tile_ms"] = timing_breakdown.wk_dequant_or_tile_ms;
+    timing["hidden_tile_decode_ms"] = timing_breakdown.hidden_tile_decode_ms;
+    timing["rescue_correction_ms"] = timing_breakdown.rescue_correction_ms;
+    switch (timing_breakdown.block_w4a2_rope_score_backend) {
+        case static_cast<int64_t>(kRopeScoreBackendRopePackedCoeffHeadTile):
+            timing["block_w4a2_rope_score_backend"] = "rope-packed-coeff-head-tile";
+            break;
+        case static_cast<int64_t>(kRopeScoreBackendRopePackedCoeffHeadTileV2):
+            timing["block_w4a2_rope_score_backend"] = "rope-packed-coeff-head-tile-v2";
+            break;
+        case static_cast<int64_t>(kRopeScoreBackendRopePackedCoeffHeadTileV2B):
+            timing["block_w4a2_rope_score_backend"] = "rope-packed-coeff-head-tile-v2b";
+            break;
+        case static_cast<int64_t>(kRopeScoreBackendKvHeadTile):
+            timing["block_w4a2_rope_score_backend"] = "kvhead-tile";
+            break;
+        case static_cast<int64_t>(kRopeScoreBackendRopeCoeffReference):
+            timing["block_w4a2_rope_score_backend"] = "rope-coeff-reference";
+            break;
+        case static_cast<int64_t>(kRopeScoreBackendRopeCoeffHeadTile):
+            timing["block_w4a2_rope_score_backend"] = "rope-coeff-head-tile";
+            break;
+        case static_cast<int64_t>(kRopeScoreBackendReferenceQHead):
+        default:
+            timing["block_w4a2_rope_score_backend"] = "reference-qhead";
+            break;
+    }
+    return py::make_tuple(scores, timing);
+}
+
+py::tuple block_rescue_w4a2_score_wk_int4_rope_batch_multi_arena_profiled(
+    torch::Tensor payload_arena_ptrs,
+    torch::Tensor payload_offsets,
+    torch::Tensor payload_lengths,
+    torch::Tensor token_chunk_indices,
+    torch::Tensor token_local_indices,
+    torch::Tensor rescue_indices_offsets,
+    torch::Tensor rescue_values_offsets,
+    torch::Tensor int4_scale_offsets,
+    torch::Tensor int4_min_offsets,
+    torch::Tensor int4_payload_offsets,
+    torch::Tensor int2_scale_offsets,
+    torch::Tensor int2_min_offsets,
+    torch::Tensor int2_payload_offsets,
+    torch::Tensor int4_block_ordinals,
+    torch::Tensor int2_block_ordinals,
+    torch::Tensor q_batch,
+    torch::Tensor wk_q_packed,
+    torch::Tensor wk_scale,
+    torch::Tensor wk_min,
+    torch::Tensor token_positions,
+    torch::Tensor current_position_ids,
+    torch::Tensor cos,
+    torch::Tensor sin,
+    int64_t hidden_dim,
+    int64_t chunk_tokens,
+    int64_t rescue_k,
+    int64_t encoded_len,
+    int64_t num_heads,
+    int64_t num_key_value_heads,
+    int64_t head_dim,
+    int64_t wk_group_size,
+    double softmax_scale,
+    torch::Tensor wk_q_packed_reordered,
+    torch::Tensor wk_scale_reordered,
+    torch::Tensor wk_min_reordered,
+    torch::Tensor wk_qsum_reordered,
+    int64_t rope_score_backend
+) {
+    BlockRescueW4A2RopeScoreTimingBreakdown timing_breakdown;
+    auto scores = block_rescue_w4a2_score_wk_int4_rope_batch_multi_arena_impl_cuda(
+        payload_arena_ptrs,
+        payload_offsets,
+        payload_lengths,
+        token_chunk_indices,
+        token_local_indices,
+        rescue_indices_offsets,
+        rescue_values_offsets,
+        int4_scale_offsets,
+        int4_min_offsets,
+        int4_payload_offsets,
+        int2_scale_offsets,
+        int2_min_offsets,
+        int2_payload_offsets,
+        int4_block_ordinals,
+        int2_block_ordinals,
+        q_batch,
+        wk_q_packed,
+        wk_scale,
+        wk_min,
+        token_positions,
+        current_position_ids,
+        cos,
+        sin,
+        hidden_dim,
+        chunk_tokens,
+        rescue_k,
+        encoded_len,
+        num_heads,
+        num_key_value_heads,
+        head_dim,
+        wk_group_size,
+        softmax_scale,
+        wk_q_packed_reordered,
+        wk_scale_reordered,
+        wk_min_reordered,
+        wk_qsum_reordered,
+        rope_score_backend,
+        &timing_breakdown
+    );
+    py::dict timing;
+    timing["score_total_ms"] = timing_breakdown.score_total_ms;
+    timing["score_validate_ms"] = timing_breakdown.score_validate_ms;
+    timing["block_w4a2_rope_score_reference_qhead_ms"] = timing_breakdown.block_w4a2_rope_score_reference_qhead_ms;
+    timing["block_w4a2_rope_score_kvhead_tile_ms"] = timing_breakdown.block_w4a2_rope_score_kvhead_tile_ms;
+    timing["block_w4a2_rope_score_rope_coeff_reference_ms"] = timing_breakdown.block_w4a2_rope_score_rope_coeff_reference_ms;
+    timing["block_w4a2_rope_score_rope_coeff_head_tile_ms"] = timing_breakdown.block_w4a2_rope_score_rope_coeff_head_tile_ms;
+    timing["block_w4a2_rope_score_rope_packed_coeff_head_tile_ms"] = timing_breakdown.block_w4a2_rope_score_rope_packed_coeff_head_tile_ms;
+    timing["block_w4a2_rope_score_rope_packed_coeff_head_tile_v2_ms"] = timing_breakdown.block_w4a2_rope_score_rope_packed_coeff_head_tile_v2_ms;
+    timing["block_w4a2_rope_score_rope_packed_coeff_head_tile_v2b_ms"] = timing_breakdown.block_w4a2_rope_score_rope_packed_coeff_head_tile_v2b_ms;
+    timing["q_rope_prepare_ms"] = timing_breakdown.q_rope_prepare_ms;
+    timing["wk_dequant_or_tile_ms"] = timing_breakdown.wk_dequant_or_tile_ms;
+    timing["hidden_tile_decode_ms"] = timing_breakdown.hidden_tile_decode_ms;
+    timing["rescue_correction_ms"] = timing_breakdown.rescue_correction_ms;
+    switch (timing_breakdown.block_w4a2_rope_score_backend) {
+        case static_cast<int64_t>(kRopeScoreBackendRopePackedCoeffHeadTile):
+            timing["block_w4a2_rope_score_backend"] = "rope-packed-coeff-head-tile";
+            break;
+        case static_cast<int64_t>(kRopeScoreBackendRopePackedCoeffHeadTileV2):
+            timing["block_w4a2_rope_score_backend"] = "rope-packed-coeff-head-tile-v2";
+            break;
+        case static_cast<int64_t>(kRopeScoreBackendRopePackedCoeffHeadTileV2B):
+            timing["block_w4a2_rope_score_backend"] = "rope-packed-coeff-head-tile-v2b";
+            break;
+        case static_cast<int64_t>(kRopeScoreBackendKvHeadTile):
+            timing["block_w4a2_rope_score_backend"] = "kvhead-tile";
+            break;
+        case static_cast<int64_t>(kRopeScoreBackendRopeCoeffReference):
+            timing["block_w4a2_rope_score_backend"] = "rope-coeff-reference";
+            break;
+        case static_cast<int64_t>(kRopeScoreBackendRopeCoeffHeadTile):
+            timing["block_w4a2_rope_score_backend"] = "rope-coeff-head-tile";
+            break;
+        case static_cast<int64_t>(kRopeScoreBackendReferenceQHead):
+        default:
+            timing["block_w4a2_rope_score_backend"] = "reference-qhead";
+            break;
+    }
+    return py::make_tuple(scores, timing);
+}
+
+torch::Tensor block_rescue_w4a2_encoded_value_wv_int4_impl(
     torch::Tensor payload_arena,
     torch::Tensor payload_offsets,
     torch::Tensor payload_lengths,
@@ -1669,7 +2314,7 @@ torch::Tensor block_rescue_w4a2_value_wv_int4_no_rope_impl(
     return output;
 }
 
-torch::Tensor block_rescue_w4a2_value_wv_int4_no_rope(
+torch::Tensor block_rescue_w4a2_encoded_value_wv_int4(
     torch::Tensor payload_arena,
     torch::Tensor payload_offsets,
     torch::Tensor payload_lengths,
@@ -1719,7 +2364,7 @@ torch::Tensor block_rescue_w4a2_value_wv_int4_no_rope(
     torch::Tensor hot_active_dim_block_ids,
     int64_t hot_backend_code
 ) {
-    return block_rescue_w4a2_value_wv_int4_no_rope_impl(
+    return block_rescue_w4a2_encoded_value_wv_int4_impl(
         payload_arena,
         payload_offsets,
         payload_lengths,
@@ -1772,7 +2417,7 @@ torch::Tensor block_rescue_w4a2_value_wv_int4_no_rope(
     );
 }
 
-py::tuple block_rescue_w4a2_value_wv_int4_no_rope_profiled(
+py::tuple block_rescue_w4a2_encoded_value_wv_int4_profiled(
     torch::Tensor payload_arena,
     torch::Tensor payload_offsets,
     torch::Tensor payload_lengths,
@@ -1823,7 +2468,7 @@ py::tuple block_rescue_w4a2_value_wv_int4_no_rope_profiled(
     int64_t hot_backend_code
 ) {
     BlockRescueW4A2ValueTimingBreakdown timing_breakdown;
-    auto output = block_rescue_w4a2_value_wv_int4_no_rope_impl(
+    auto output = block_rescue_w4a2_encoded_value_wv_int4_impl(
         payload_arena,
         payload_offsets,
         payload_lengths,
@@ -1907,7 +2552,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         py::arg("wv_qsum"),
         py::arg("hidden_dim"),
         py::arg("chunk_tokens"),
-        py::arg("outlier_k"),
+        py::arg("rescue_k"),
         py::arg("encoded_len"),
         py::arg("num_key_value_heads"),
         py::arg("head_dim"),
@@ -1919,6 +2564,20 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         &block_rescue_w4a2_project_query_wk_hidden_cuda,
         "Project query states into hidden coefficients using block_rescue_w4a2 DeepSpeed INT4 W_K",
         py::arg("q"),
+        py::arg("wk_q_packed"),
+        py::arg("wk_scale"),
+        py::arg("wk_min"),
+        py::arg("hidden_dim"),
+        py::arg("num_heads"),
+        py::arg("num_key_value_heads"),
+        py::arg("head_dim"),
+        py::arg("wk_group_size")
+    );
+    m.def(
+        "project_query_wk_hidden_batch",
+        &block_rescue_w4a2_project_query_wk_hidden_batch_cuda,
+        "Project batched query states into hidden coefficients using block_rescue_w4a2 DeepSpeed INT4 W_K",
+        py::arg("q_batch"),
         py::arg("wk_q_packed"),
         py::arg("wk_scale"),
         py::arg("wk_min"),
@@ -1977,6 +2636,84 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         py::arg("chunk_tokens"),
         py::arg("outlier_k"),
         py::arg("encoded_len")
+    );
+    m.def(
+        "hot_int4_score_tensor_ab_cuda_debug",
+        &block_rescue_w4a2_hot_int4_score_tensor_ab_cuda_debug,
+        "Debug-only hot INT4 score tensor B backend using q4 x q4 integer-dot correction",
+        py::arg("payload_arena"),
+        py::arg("payload_offsets"),
+        py::arg("token_chunk_indices"),
+        py::arg("token_local_indices"),
+        py::arg("int4_scale_offsets"),
+        py::arg("int4_min_offsets"),
+        py::arg("int4_payload_offsets"),
+        py::arg("int4_block_ordinals"),
+        py::arg("q"),
+        py::arg("wk_q_packed_reordered"),
+        py::arg("wk_scale_reordered"),
+        py::arg("wk_min_reordered"),
+        py::arg("sampled_heads"),
+        py::arg("sampled_tokens"),
+        py::arg("hidden_dim"),
+        py::arg("chunk_tokens"),
+        py::arg("encoded_len"),
+        py::arg("num_heads"),
+        py::arg("num_key_value_heads"),
+        py::arg("head_dim")
+    );
+    m.def(
+        "hot_int4_score_intdot_tiled_v1_debug",
+        &block_rescue_w4a2_hot_int4_score_intdot_tiled_v1_debug,
+        "Prototype tiled HOT INT4 score B backend using q4 x q4 integer-dot correction",
+        py::arg("payload_arena"),
+        py::arg("payload_offsets"),
+        py::arg("token_chunk_indices"),
+        py::arg("token_local_indices"),
+        py::arg("int4_scale_offsets"),
+        py::arg("int4_min_offsets"),
+        py::arg("int4_payload_offsets"),
+        py::arg("int4_block_ordinals"),
+        py::arg("q"),
+        py::arg("wk_q_packed_reordered"),
+        py::arg("wk_scale_reordered"),
+        py::arg("wk_min_reordered"),
+        py::arg("sampled_heads"),
+        py::arg("sampled_tokens"),
+        py::arg("hidden_dim"),
+        py::arg("chunk_tokens"),
+        py::arg("encoded_len"),
+        py::arg("num_heads"),
+        py::arg("num_key_value_heads"),
+        py::arg("head_dim")
+    );
+    m.def(
+        "hot_int4_score_intdot_compact_v1_debug",
+        &block_rescue_w4a2_hot_int4_score_intdot_compact_v1_debug,
+        "Prototype compact-list HOT INT4 score B backend using q4 x q4 integer-dot correction",
+        py::arg("payload_arena"),
+        py::arg("payload_offsets"),
+        py::arg("token_chunk_indices"),
+        py::arg("token_local_indices"),
+        py::arg("int4_scale_offsets"),
+        py::arg("int4_min_offsets"),
+        py::arg("int4_payload_offsets"),
+        py::arg("hot_dim_group_list"),
+        py::arg("hot_ordinal_list"),
+        py::arg("hidden_qsum"),
+        py::arg("q"),
+        py::arg("wk_q_packed_reordered"),
+        py::arg("wk_scale_reordered"),
+        py::arg("wk_min_reordered"),
+        py::arg("wk_qsum_reordered"),
+        py::arg("sampled_heads"),
+        py::arg("sampled_tokens"),
+        py::arg("hidden_dim"),
+        py::arg("chunk_tokens"),
+        py::arg("encoded_len"),
+        py::arg("num_heads"),
+        py::arg("num_key_value_heads"),
+        py::arg("head_dim")
     );
     m.def(
         "score_hot_from_native_hidden_coeffs_int4",
@@ -2122,7 +2859,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         py::arg("wk_qsum_reordered"),
         py::arg("hidden_dim"),
         py::arg("chunk_tokens"),
-        py::arg("outlier_k"),
+        py::arg("rescue_k"),
         py::arg("encoded_len"),
         py::arg("num_heads"),
         py::arg("num_key_value_heads"),
@@ -2137,7 +2874,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         py::arg("hot_q4") = torch::Tensor(),
         py::arg("hot_scale") = torch::Tensor(),
         py::arg("hot_min") = torch::Tensor(),
-        py::arg("hot_dim_block_ids") = torch::Tensor()
+        py::arg("hot_dim_block_ids") = torch::Tensor(),
+        py::arg("heads_per_cta") = static_cast<int64_t>(4)
     );
     m.def(
         "score_wk_int4_no_rope_profiled",
@@ -2184,7 +2922,317 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         py::arg("hot_q4") = torch::Tensor(),
         py::arg("hot_scale") = torch::Tensor(),
         py::arg("hot_min") = torch::Tensor(),
+        py::arg("hot_dim_block_ids") = torch::Tensor(),
+        py::arg("heads_per_cta") = static_cast<int64_t>(4)
+    );
+    m.def(
+        "score_wk_int4_no_rope_batch",
+        &block_rescue_w4a2_score_wk_int4_no_rope_batch,
+        "Batched OPT/no-RoPE block_rescue_w4a2 score path for compact native-tile hidden coefficients",
+        py::arg("payload_arena"),
+        py::arg("payload_offsets"),
+        py::arg("payload_lengths"),
+        py::arg("token_chunk_indices"),
+        py::arg("token_local_indices"),
+        py::arg("rescue_indices_offsets"),
+        py::arg("rescue_values_offsets"),
+        py::arg("int4_scale_offsets"),
+        py::arg("int4_min_offsets"),
+        py::arg("int4_payload_offsets"),
+        py::arg("int2_scale_offsets"),
+        py::arg("int2_min_offsets"),
+        py::arg("int2_payload_offsets"),
+        py::arg("int4_block_ordinals"),
+        py::arg("int2_block_ordinals"),
+        py::arg("q_batch"),
+        py::arg("wk_q_packed"),
+        py::arg("wk_scale"),
+        py::arg("wk_min"),
+        py::arg("wk_qsum"),
+        py::arg("wk_q_packed_reordered"),
+        py::arg("wk_scale_reordered"),
+        py::arg("wk_min_reordered"),
+        py::arg("wk_qsum_reordered"),
+        py::arg("hidden_dim"),
+        py::arg("chunk_tokens"),
+        py::arg("outlier_k"),
+        py::arg("encoded_len"),
+        py::arg("num_heads"),
+        py::arg("num_key_value_heads"),
+        py::arg("head_dim"),
+        py::arg("wk_group_size"),
+        py::arg("cold_score_backend"),
+        py::arg("softmax_scale"),
+        py::arg("cold_q2") = torch::Tensor(),
+        py::arg("cold_scale") = torch::Tensor(),
+        py::arg("cold_min") = torch::Tensor(),
+        py::arg("hot_score_backend") = static_cast<int64_t>(kHotScoreBackendCompact),
+        py::arg("hot_q4") = torch::Tensor(),
+        py::arg("hot_scale") = torch::Tensor(),
+        py::arg("hot_min") = torch::Tensor(),
         py::arg("hot_dim_block_ids") = torch::Tensor()
+    );
+    m.def(
+        "debug_rope_packed_dot_compare",
+        &block_rescue_w4a2_debug_rope_packed_dot_compare_cuda,
+        "Debug-only scalar-vs-DP4A packed RoPE dot helper comparison",
+        py::arg("hidden_rows"),
+        py::arg("wk_group_bases"),
+        py::arg("out_dims"),
+        py::arg("mode")
+    );
+    m.def(
+        "score_wk_int4_rope",
+        &block_rescue_w4a2_score_wk_int4_rope_cuda,
+        "LLaMA/RoPE block_rescue_w4a2 score path: RoPE-aware compressed hidden x DeepSpeed INT4 W_K without materializing K_past",
+        py::arg("payload_arena"),
+        py::arg("payload_offsets"),
+        py::arg("payload_lengths"),
+        py::arg("token_chunk_indices"),
+        py::arg("token_local_indices"),
+        py::arg("rescue_indices_offsets"),
+        py::arg("rescue_values_offsets"),
+        py::arg("int4_scale_offsets"),
+        py::arg("int4_min_offsets"),
+        py::arg("int4_payload_offsets"),
+        py::arg("int2_scale_offsets"),
+        py::arg("int2_min_offsets"),
+        py::arg("int2_payload_offsets"),
+        py::arg("int4_block_ordinals"),
+        py::arg("int2_block_ordinals"),
+        py::arg("q_raw"),
+        py::arg("wk_q_packed"),
+        py::arg("wk_scale"),
+        py::arg("wk_min"),
+        py::arg("token_positions"),
+        py::arg("current_position_ids"),
+        py::arg("cos"),
+        py::arg("sin"),
+        py::arg("hidden_dim"),
+        py::arg("chunk_tokens"),
+        py::arg("rescue_k"),
+        py::arg("encoded_len"),
+        py::arg("num_heads"),
+        py::arg("num_key_value_heads"),
+        py::arg("head_dim"),
+        py::arg("wk_group_size"),
+        py::arg("softmax_scale"),
+        py::arg("wk_q_packed_reordered") = torch::Tensor(),
+        py::arg("wk_scale_reordered") = torch::Tensor(),
+        py::arg("wk_min_reordered") = torch::Tensor(),
+        py::arg("wk_qsum_reordered") = torch::Tensor(),
+        py::arg("rope_score_backend") = static_cast<int64_t>(kRopeScoreBackendReferenceQHead)
+    );
+    m.def(
+        "score_wk_int4_rope_profiled",
+        &block_rescue_w4a2_score_wk_int4_rope_profiled,
+        "Profiled LLaMA/RoPE block_rescue_w4a2 score path with CUDA-event total timing",
+        py::arg("payload_arena"),
+        py::arg("payload_offsets"),
+        py::arg("payload_lengths"),
+        py::arg("token_chunk_indices"),
+        py::arg("token_local_indices"),
+        py::arg("rescue_indices_offsets"),
+        py::arg("rescue_values_offsets"),
+        py::arg("int4_scale_offsets"),
+        py::arg("int4_min_offsets"),
+        py::arg("int4_payload_offsets"),
+        py::arg("int2_scale_offsets"),
+        py::arg("int2_min_offsets"),
+        py::arg("int2_payload_offsets"),
+        py::arg("int4_block_ordinals"),
+        py::arg("int2_block_ordinals"),
+        py::arg("q_raw"),
+        py::arg("wk_q_packed"),
+        py::arg("wk_scale"),
+        py::arg("wk_min"),
+        py::arg("token_positions"),
+        py::arg("current_position_ids"),
+        py::arg("cos"),
+        py::arg("sin"),
+        py::arg("hidden_dim"),
+        py::arg("chunk_tokens"),
+        py::arg("rescue_k"),
+        py::arg("encoded_len"),
+        py::arg("num_heads"),
+        py::arg("num_key_value_heads"),
+        py::arg("head_dim"),
+        py::arg("wk_group_size"),
+        py::arg("softmax_scale"),
+        py::arg("wk_q_packed_reordered") = torch::Tensor(),
+        py::arg("wk_scale_reordered") = torch::Tensor(),
+        py::arg("wk_min_reordered") = torch::Tensor(),
+        py::arg("wk_qsum_reordered") = torch::Tensor(),
+        py::arg("rope_score_backend") = static_cast<int64_t>(kRopeScoreBackendReferenceQHead)
+    );
+
+    m.def(
+        "score_wk_int4_rope_batch",
+        &block_rescue_w4a2_score_wk_int4_rope_batch_cuda,
+        "Batched LLaMA/RoPE block_rescue_w4a2 packed score path without per-batch Python launches",
+        py::arg("payload_arena"),
+        py::arg("payload_offsets"),
+        py::arg("payload_lengths"),
+        py::arg("token_chunk_indices"),
+        py::arg("token_local_indices"),
+        py::arg("rescue_indices_offsets"),
+        py::arg("rescue_values_offsets"),
+        py::arg("int4_scale_offsets"),
+        py::arg("int4_min_offsets"),
+        py::arg("int4_payload_offsets"),
+        py::arg("int2_scale_offsets"),
+        py::arg("int2_min_offsets"),
+        py::arg("int2_payload_offsets"),
+        py::arg("int4_block_ordinals"),
+        py::arg("int2_block_ordinals"),
+        py::arg("q_batch"),
+        py::arg("wk_q_packed"),
+        py::arg("wk_scale"),
+        py::arg("wk_min"),
+        py::arg("token_positions"),
+        py::arg("current_position_ids"),
+        py::arg("cos"),
+        py::arg("sin"),
+        py::arg("hidden_dim"),
+        py::arg("chunk_tokens"),
+        py::arg("rescue_k"),
+        py::arg("encoded_len"),
+        py::arg("num_heads"),
+        py::arg("num_key_value_heads"),
+        py::arg("head_dim"),
+        py::arg("wk_group_size"),
+        py::arg("softmax_scale"),
+        py::arg("wk_q_packed_reordered") = torch::Tensor(),
+        py::arg("wk_scale_reordered") = torch::Tensor(),
+        py::arg("wk_min_reordered") = torch::Tensor(),
+        py::arg("wk_qsum_reordered") = torch::Tensor(),
+        py::arg("rope_score_backend") = static_cast<int64_t>(kRopeScoreBackendRopePackedCoeffHeadTile)
+    );
+    m.def(
+        "score_wk_int4_rope_batch_profiled",
+        &block_rescue_w4a2_score_wk_int4_rope_batch_profiled,
+        "Profiled batched LLaMA/RoPE block_rescue_w4a2 packed score path with CUDA-event timing",
+        py::arg("payload_arena"),
+        py::arg("payload_offsets"),
+        py::arg("payload_lengths"),
+        py::arg("token_chunk_indices"),
+        py::arg("token_local_indices"),
+        py::arg("rescue_indices_offsets"),
+        py::arg("rescue_values_offsets"),
+        py::arg("int4_scale_offsets"),
+        py::arg("int4_min_offsets"),
+        py::arg("int4_payload_offsets"),
+        py::arg("int2_scale_offsets"),
+        py::arg("int2_min_offsets"),
+        py::arg("int2_payload_offsets"),
+        py::arg("int4_block_ordinals"),
+        py::arg("int2_block_ordinals"),
+        py::arg("q_batch"),
+        py::arg("wk_q_packed"),
+        py::arg("wk_scale"),
+        py::arg("wk_min"),
+        py::arg("token_positions"),
+        py::arg("current_position_ids"),
+        py::arg("cos"),
+        py::arg("sin"),
+        py::arg("hidden_dim"),
+        py::arg("chunk_tokens"),
+        py::arg("rescue_k"),
+        py::arg("encoded_len"),
+        py::arg("num_heads"),
+        py::arg("num_key_value_heads"),
+        py::arg("head_dim"),
+        py::arg("wk_group_size"),
+        py::arg("softmax_scale"),
+        py::arg("wk_q_packed_reordered") = torch::Tensor(),
+        py::arg("wk_scale_reordered") = torch::Tensor(),
+        py::arg("wk_min_reordered") = torch::Tensor(),
+        py::arg("wk_qsum_reordered") = torch::Tensor(),
+        py::arg("rope_score_backend") = static_cast<int64_t>(kRopeScoreBackendRopePackedCoeffHeadTile)
+    );
+    m.def(
+        "score_wk_int4_rope_batch_multi_arena",
+        &block_rescue_w4a2_score_wk_int4_rope_batch_multi_arena_cuda,
+        "Multi-arena batched LLaMA/RoPE block_rescue_w4a2 packed score path without per-batch Python launches",
+        py::arg("payload_arena_ptrs"),
+        py::arg("payload_offsets"),
+        py::arg("payload_lengths"),
+        py::arg("token_chunk_indices"),
+        py::arg("token_local_indices"),
+        py::arg("rescue_indices_offsets"),
+        py::arg("rescue_values_offsets"),
+        py::arg("int4_scale_offsets"),
+        py::arg("int4_min_offsets"),
+        py::arg("int4_payload_offsets"),
+        py::arg("int2_scale_offsets"),
+        py::arg("int2_min_offsets"),
+        py::arg("int2_payload_offsets"),
+        py::arg("int4_block_ordinals"),
+        py::arg("int2_block_ordinals"),
+        py::arg("q_batch"),
+        py::arg("wk_q_packed"),
+        py::arg("wk_scale"),
+        py::arg("wk_min"),
+        py::arg("token_positions"),
+        py::arg("current_position_ids"),
+        py::arg("cos"),
+        py::arg("sin"),
+        py::arg("hidden_dim"),
+        py::arg("chunk_tokens"),
+        py::arg("rescue_k"),
+        py::arg("encoded_len"),
+        py::arg("num_heads"),
+        py::arg("num_key_value_heads"),
+        py::arg("head_dim"),
+        py::arg("wk_group_size"),
+        py::arg("softmax_scale"),
+        py::arg("wk_q_packed_reordered") = torch::Tensor(),
+        py::arg("wk_scale_reordered") = torch::Tensor(),
+        py::arg("wk_min_reordered") = torch::Tensor(),
+        py::arg("wk_qsum_reordered") = torch::Tensor(),
+        py::arg("rope_score_backend") = static_cast<int64_t>(kRopeScoreBackendRopePackedCoeffHeadTile)
+    );
+    m.def(
+        "score_wk_int4_rope_batch_multi_arena_profiled",
+        &block_rescue_w4a2_score_wk_int4_rope_batch_multi_arena_profiled,
+        "Profiled multi-arena batched LLaMA/RoPE block_rescue_w4a2 packed score path with CUDA-event timing",
+        py::arg("payload_arena_ptrs"),
+        py::arg("payload_offsets"),
+        py::arg("payload_lengths"),
+        py::arg("token_chunk_indices"),
+        py::arg("token_local_indices"),
+        py::arg("rescue_indices_offsets"),
+        py::arg("rescue_values_offsets"),
+        py::arg("int4_scale_offsets"),
+        py::arg("int4_min_offsets"),
+        py::arg("int4_payload_offsets"),
+        py::arg("int2_scale_offsets"),
+        py::arg("int2_min_offsets"),
+        py::arg("int2_payload_offsets"),
+        py::arg("int4_block_ordinals"),
+        py::arg("int2_block_ordinals"),
+        py::arg("q_batch"),
+        py::arg("wk_q_packed"),
+        py::arg("wk_scale"),
+        py::arg("wk_min"),
+        py::arg("token_positions"),
+        py::arg("current_position_ids"),
+        py::arg("cos"),
+        py::arg("sin"),
+        py::arg("hidden_dim"),
+        py::arg("chunk_tokens"),
+        py::arg("rescue_k"),
+        py::arg("encoded_len"),
+        py::arg("num_heads"),
+        py::arg("num_key_value_heads"),
+        py::arg("head_dim"),
+        py::arg("wk_group_size"),
+        py::arg("softmax_scale"),
+        py::arg("wk_q_packed_reordered") = torch::Tensor(),
+        py::arg("wk_scale_reordered") = torch::Tensor(),
+        py::arg("wk_min_reordered") = torch::Tensor(),
+        py::arg("wk_qsum_reordered") = torch::Tensor(),
+        py::arg("rope_score_backend") = static_cast<int64_t>(kRopeScoreBackendRopePackedCoeffHeadTile)
     );
     m.def(
         "project_hidden_to_kv_output_ds_int4",
@@ -2275,9 +3323,9 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         py::arg("hot_backend_code") = static_cast<int64_t>(kHotBackendUnset)
     );
     m.def(
-        "value_wv_int4_no_rope",
-        &block_rescue_w4a2_value_wv_int4_no_rope,
-        "OPT/no-RoPE block_rescue_w4a2 value path: softmax weights x compressed hidden x DeepSpeed INT4 W_V without materializing V_past",
+        "encoded_value_wv_int4",
+        &block_rescue_w4a2_encoded_value_wv_int4,
+        "Compressed-domain encoded value path: softmax weights x compressed hidden x DeepSpeed INT4 W_V without materializing V_past",
         py::arg("payload_arena"),
         py::arg("payload_offsets"),
         py::arg("payload_lengths"),
@@ -2328,9 +3376,9 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         py::arg("hot_backend_code") = static_cast<int64_t>(kHotBackendUnset)
     );
     m.def(
-        "value_wv_int4_no_rope_profiled",
-        &block_rescue_w4a2_value_wv_int4_no_rope_profiled,
-        "Profiled OPT/no-RoPE block_rescue_w4a2 value path with CUDA-event timing breakdown",
+        "encoded_value_wv_int4_profiled",
+        &block_rescue_w4a2_encoded_value_wv_int4_profiled,
+        "Profiled compressed-domain encoded value path with CUDA-event timing breakdown",
         py::arg("payload_arena"),
         py::arg("payload_offsets"),
         py::arg("payload_lengths"),

@@ -3,13 +3,14 @@
 
 # DeepSpeed Team
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import collections
 from collections import UserDict
 from contextlib import contextmanager, nullcontext
 import os
 import threading
-from typing import Deque, Set, Tuple
+import time
+from typing import Any, Deque, Optional, Set, Tuple
 
 from deepspeed import comm as dist
 from deepspeed.utils import z3_leaf_module
@@ -29,6 +30,13 @@ try:
     from deepspeed.runtime.hs_offload import weight_io_profiler as _wio_profiler
 except Exception:
     _wio_profiler = None
+
+try:
+    from deepspeed.runtime.hs_offload.profiler import nvtx_range as _hs_nvtx_range
+except Exception:
+    @contextmanager
+    def _hs_nvtx_range(name: str):
+        yield
 
 ENABLE_PROFILER = False
 _TRUE_VALUES = {"1", "true", "yes", "on"}
@@ -109,6 +117,54 @@ class HSCompleteTrace:
 
     submodule_order: Tuple[Module, ...]
     param_order: Tuple[HSParamTraceEntry, ...]
+
+
+@dataclass
+class HSParamFetchTicket:
+    """HS-offload async ZeRO parameter fetch lease.
+
+    The ticket keeps selected ZeRO params live across CUDA work launched by the
+    hidden-state runtime. ``ready_event`` is recorded after host-side all-gather
+    handle waits have materialized ``param.data`` on the all-gather stream.
+    Host waiting is driven by the runtime's bounded WKV worker so one prefetch
+    ticket no longer creates one daemon thread.
+    """
+
+    coordinator: Any
+    owner_module: Module
+    owner_id: Any
+    params: Tuple[Parameter, ...]
+    ready_event: Any
+    host_done: threading.Event
+    stream: Any = None
+    error: Optional[BaseException] = None
+    released: bool = False
+    wait_lock: threading.Lock = field(default_factory=threading.Lock)
+    available_fastpath: bool = False
+    inflight_reuse: bool = False
+    not_available_fetch: bool = False
+    host_wait_submit_count: int = 0
+    submit_duration_s: float = 0.0
+
+    def wait_host(self) -> None:
+        if not self.host_done.is_set():
+            with self.wait_lock:
+                if not self.host_done.is_set():
+                    coordinator = self.coordinator
+                    if coordinator is not None:
+                        coordinator.hs_wait_param_fetch_ticket(self)
+        if self.error is not None:
+            raise self.error
+
+    def release(self) -> None:
+        coordinator = self.coordinator
+        if coordinator is not None:
+            coordinator.hs_release_param_fetch_lease(self)
+
+    def release_after_event(self, event) -> None:
+        coordinator = self.coordinator
+        if coordinator is not None:
+            coordinator.hs_release_param_fetch_lease_after_event(self, event)
 
 
 class InflightParamRegistry(UserDict):
@@ -209,6 +265,7 @@ class PartitionedParameterCoordinator:
         self.__leaf_module_lock = threading.Lock()
         self.__leased_param_owner_counts = collections.defaultdict(collections.Counter)
         self.__lease_pending_releases = {}
+        self.__hs_param_fetch_lock = threading.RLock()
 
     @contextmanager
     def lease_parameters(self, owner_module: Module, params) -> None:
@@ -222,13 +279,209 @@ class PartitionedParameterCoordinator:
             yield
             return
 
-        for param in leased_params:
-            self.__leased_param_owner_counts[param][owner_id] += 1
-            param.ds_active_sub_modules.add(owner_id)
+        with self.__hs_param_fetch_lock:
+            for param in leased_params:
+                self.__leased_param_owner_counts[param][owner_id] += 1
+                param.ds_active_sub_modules.add(owner_id)
         try:
             yield
         finally:
-            for param in leased_params:
+            pending_releases = []
+            with self.__hs_param_fetch_lock:
+                for param in leased_params:
+                    owner_counts = self.__leased_param_owner_counts.get(param)
+                    if owner_counts is None:
+                        continue
+                    owner_counts[owner_id] -= 1
+                    if owner_counts[owner_id] <= 0:
+                        del owner_counts[owner_id]
+                        param.ds_active_sub_modules.discard(owner_id)
+                    if not owner_counts:
+                        self.__leased_param_owner_counts.pop(param, None)
+                for param in leased_params:
+                    if param in self.__lease_pending_releases and not self.__is_param_leased(param):
+                        pending_releases.append((param, self.__lease_pending_releases.pop(param)))
+            for param, free_data in pending_releases:
+                self.__release_param(param, free_data=free_data)
+
+    def __is_param_leased(self, param: Parameter) -> bool:
+        with self.__hs_param_fetch_lock:
+            return bool(self.__leased_param_owner_counts.get(param))
+
+    def __mark_param_lease_release_pending(self, param: Parameter, free_data: bool) -> None:
+        with self.__hs_param_fetch_lock:
+            if param in self.__lease_pending_releases:
+                self.__lease_pending_releases[param] = self.__lease_pending_releases[param] and free_data
+            else:
+                self.__lease_pending_releases[param] = free_data
+
+    @staticmethod
+    def _hs_layer_idx(owner_module: Module) -> Any:
+        layer_idx = getattr(owner_module, "layer_idx", None)
+        if layer_idx is not None:
+            try:
+                return int(layer_idx)
+            except Exception:
+                return layer_idx
+        ds_id = getattr(owner_module, "ds_id", None)
+        if ds_id is not None:
+            try:
+                return int(ds_id)
+            except Exception:
+                return ds_id
+        return "na"
+
+    def hs_submit_param_fetch_lease(self, owner_module: Module, params) -> HSParamFetchTicket:
+        """Fetch selected ZeRO params without advancing the ZeRO trace step.
+
+        This is used by HS offload to prefetch next-layer K/V projection weights
+        for an async past-KV projection continuation. It deliberately does not
+        call ``fetch_sub_module()`` because that method mutates the normal ZeRO
+        execution trace cursor. Host-side waits are intentionally left to the HS
+        runtime's bounded worker via ``HSParamFetchTicket.wait_host()``.
+        """
+        submit_start = time.perf_counter()
+        layer_idx = self._hs_layer_idx(owner_module)
+        with _hs_nvtx_range(f"HS_WKV_PREFETCH_LOOKUP_STATE_L{layer_idx}"):
+            zero_params = tuple(
+                sorted(
+                    {param for param in params if hasattr(param, "ds_id")},
+                    key=lambda param: int(getattr(param, "ds_id", -1)),
+                )
+            )
+
+        with _hs_nvtx_range(f"HS_WKV_PREFETCH_EVENT_CREATE_L{layer_idx}"):
+            ready_event = get_accelerator().Event()
+            host_done = threading.Event()
+        owner_ds_id = getattr(owner_module, "ds_id", None)
+        owner_id = ("hs_past_kv", int(owner_ds_id) if owner_ds_id is not None else id(owner_module), id(ready_event))
+        ticket = HSParamFetchTicket(
+            coordinator=self,
+            owner_module=owner_module,
+            owner_id=owner_id,
+            params=zero_params,
+            ready_event=ready_event,
+            host_done=host_done,
+            stream=self.__allgather_stream,
+        )
+
+        if not zero_params:
+            with _hs_nvtx_range(f"HS_WKV_PREFETCH_AVAILABLE_FASTPATH_L{layer_idx}"):
+                with get_accelerator().stream(self.__allgather_stream):
+                    with _hs_nvtx_range(f"HS_WKV_PREFETCH_EVENT_RECORD_L{layer_idx}"):
+                        ready_event.record()
+                ticket.available_fastpath = True
+                with _hs_nvtx_range(f"HS_WKV_PREFETCH_READY_MARK_L{layer_idx}"):
+                    host_done.set()
+                ticket.submit_duration_s = time.perf_counter() - submit_start
+            return ticket
+
+        with _hs_nvtx_range(f"HS_WKV_PREFETCH_LEASE_ACQUIRE_L{layer_idx}"):
+            with self.__hs_param_fetch_lock:
+                for param in zero_params:
+                    self.__leased_param_owner_counts[param][owner_id] += 1
+                    param.ds_active_sub_modules.add(owner_id)
+                    setattr(param, "_hs_param_fetch_ticket", ticket)
+
+        with _hs_nvtx_range(f"HS_WKV_PREFETCH_LOOKUP_STATE_L{layer_idx}"):
+            statuses = tuple(getattr(param, "ds_status", None) for param in zero_params)
+            params_to_fetch = {param for param in zero_params if param.ds_status == ZeroParamStatus.NOT_AVAILABLE}
+            inflight_params = {param for param in zero_params if param in self.__inflight_param_registry}
+
+        if not params_to_fetch and not inflight_params and all(status == ZeroParamStatus.AVAILABLE for status in statuses):
+            with _hs_nvtx_range(f"HS_WKV_PREFETCH_AVAILABLE_FASTPATH_L{layer_idx}"):
+                with get_accelerator().stream(self.__allgather_stream):
+                    with _hs_nvtx_range(f"HS_WKV_PREFETCH_EVENT_RECORD_L{layer_idx}"):
+                        ready_event.record()
+                ticket.available_fastpath = True
+                with _hs_nvtx_range(f"HS_WKV_PREFETCH_READY_MARK_L{layer_idx}"):
+                    host_done.set()
+                ticket.submit_duration_s = time.perf_counter() - submit_start
+            return ticket
+
+        if inflight_params:
+            ticket.inflight_reuse = True
+            with _hs_nvtx_range(f"HS_WKV_PREFETCH_INFLIGHT_REUSE_L{layer_idx}"):
+                pass
+
+        if params_to_fetch:
+            ticket.not_available_fetch = True
+            fetch_numel = sum(param.partition_numel() for param in params_to_fetch)
+            with _hs_nvtx_range(f"HS_WKV_PREFETCH_NOT_AVAILABLE_FETCH_L{layer_idx}"):
+                with _zero_nvtx_range(_zero_module_nvtx_name("HS_WKV_PREFETCH_SUBMIT", owner_module, self.__step_id, fetch_numel)):
+                    self._hs_notify_trace_adapter(
+                        event_name="hs_wkv_prefetch_submit",
+                        current_submodule=owner_module,
+                        params=params_to_fetch,
+                        forward=True,
+                    )
+                    self.__all_gather_params(params_to_fetch, forward=True)
+
+        with _hs_nvtx_range(f"HS_WKV_PREFETCH_HOST_WAIT_SUBMIT_L{layer_idx}"):
+            ticket.host_wait_submit_count += 1
+        ticket.submit_duration_s = time.perf_counter() - submit_start
+        return ticket
+
+    def hs_wait_param_fetch_ticket(self, ticket: HSParamFetchTicket) -> None:
+        if ticket is None or bool(getattr(ticket, "released", False)):
+            return
+        layer_idx = self._hs_layer_idx(getattr(ticket, "owner_module", None))
+        ready_event = getattr(ticket, "ready_event", None)
+        zero_params = tuple(getattr(ticket, "params", ()))
+        try:
+            with get_accelerator().stream(self.__allgather_stream):
+                while self.__ongoing_fetch_events and self.__ongoing_fetch_events[0].query():
+                    self.__ongoing_fetch_events.popleft()
+                if len(self.__ongoing_fetch_events) > self.__max_ongoing_fetch_events:
+                    self.__ongoing_fetch_events.popleft().synchronize()
+
+                waited_any = False
+                with _hs_nvtx_range(f"HS_WKV_PREFETCH_HOST_WAIT_SUBMIT_L{layer_idx}"):
+                    for param in zero_params:
+                        handle = self.__inflight_param_registry.get(param)
+                        if handle is not None:
+                            waited_any = True
+                            handle.wait(handle_dependency=True)
+                            if self.__inflight_param_registry.get(param) is handle:
+                                self.__inflight_param_registry.pop(param, None)
+                        if param.ds_status != ZeroParamStatus.AVAILABLE:
+                            raise RuntimeError(
+                                f"[HSOffload] ZeRO Wk/Wv prefetch did not materialize param {param.ds_summary()}"
+                            )
+
+                if waited_any and not get_accelerator().handles_memory_backpressure():
+                    fetch_event = get_accelerator().Event()
+                    fetch_event.record()
+                    self.__ongoing_fetch_events.append(fetch_event)
+                with _hs_nvtx_range(f"HS_WKV_PREFETCH_EVENT_RECORD_L{layer_idx}"):
+                    if ready_event is not None:
+                        ready_event.record()
+                with _hs_nvtx_range(f"HS_WKV_PREFETCH_READY_MARK_L{layer_idx}"):
+                    ticket.host_done.set()
+        except BaseException as exc:
+            ticket.error = exc
+            try:
+                with get_accelerator().stream(self.__allgather_stream):
+                    if ready_event is not None:
+                        ready_event.record()
+            except Exception:
+                pass
+            finally:
+                ticket.host_done.set()
+
+    def hs_release_param_fetch_lease(self, ticket: HSParamFetchTicket) -> None:
+        if ticket is None or bool(getattr(ticket, "released", False)):
+            return
+        ticket.released = True
+        owner_id = getattr(ticket, "owner_id", None)
+        params = tuple(getattr(ticket, "params", ()))
+        with self.__hs_param_fetch_lock:
+            for param in params:
+                if getattr(param, "_hs_param_fetch_ticket", None) is ticket:
+                    try:
+                        delattr(param, "_hs_param_fetch_ticket")
+                    except AttributeError:
+                        pass
                 owner_counts = self.__leased_param_owner_counts.get(param)
                 if owner_counts is None:
                     continue
@@ -238,19 +491,38 @@ class PartitionedParameterCoordinator:
                     param.ds_active_sub_modules.discard(owner_id)
                 if not owner_counts:
                     self.__leased_param_owner_counts.pop(param, None)
-            for param in leased_params:
+            pending_releases = []
+            for param in params:
                 if param in self.__lease_pending_releases and not self.__is_param_leased(param):
-                    free_data = self.__lease_pending_releases.pop(param)
-                    self.__release_param(param, free_data=free_data)
+                    pending_releases.append((param, self.__lease_pending_releases.pop(param)))
+        for param, free_data in pending_releases:
+            self.__release_param(param, free_data=free_data)
 
-    def __is_param_leased(self, param: Parameter) -> bool:
-        return bool(self.__leased_param_owner_counts.get(param))
+    def hs_release_param_fetch_lease_after_event(self, ticket: HSParamFetchTicket, event) -> None:
+        if ticket is None or event is None or bool(getattr(ticket, "released", False)):
+            return
 
-    def __mark_param_lease_release_pending(self, param: Parameter, free_data: bool) -> None:
-        if param in self.__lease_pending_releases:
-            self.__lease_pending_releases[param] = self.__lease_pending_releases[param] and free_data
-        else:
-            self.__lease_pending_releases[param] = free_data
+        def _release_after_event() -> None:
+            try:
+                event.synchronize()
+            finally:
+                self.hs_release_param_fetch_lease(ticket)
+
+        threading.Thread(
+            target=_release_after_event,
+            name=f"hs-wkv-release-{self._hs_layer_idx(getattr(ticket, 'owner_module', None))}",
+            daemon=True,
+        ).start()
+
+    def _hs_wait_for_param_fetch_ticket_if_active(self, param: Parameter) -> None:
+        ticket = getattr(param, "_hs_param_fetch_ticket", None)
+        if ticket is None or bool(getattr(ticket, "released", False)):
+            return
+        try:
+            ticket.wait_host()
+        except Exception:
+            # Let the regular ZeRO fetch path recover/fallback for this module.
+            self.hs_release_param_fetch_lease(ticket)
 
     """Tracing and Tracking
     TODO. consider performing trace before initializing PartitionedParameterCoordinator
@@ -381,8 +653,9 @@ class PartitionedParameterCoordinator:
         self.__profiler.reset_events()
         self.__ongoing_fetch_events.clear()
         self.__ongoing_fetch_leaf_module_events.clear()
-        self.__leased_param_owner_counts.clear()
-        self.__lease_pending_releases.clear()
+        with self.__hs_param_fetch_lock:
+            self.__leased_param_owner_counts.clear()
+            self.__lease_pending_releases.clear()
         self._hs_clear_release_plan_cache()
 
     def _hs_clear_release_plan_cache(self) -> None:
@@ -622,6 +895,7 @@ class PartitionedParameterCoordinator:
                 param.ds_active_sub_modules.add(current_submodule.ds_id)
                 if logger.isEnabledFor(logging.DEBUG):
                     debug_rank0(f"-wait: {param.ds_summary()}")
+                self._hs_wait_for_param_fetch_ticket_if_active(param)
                 if param in self.__inflight_param_registry:
                     wait_numel += param.partition_numel()
                     with get_accelerator().stream(self.__allgather_stream):

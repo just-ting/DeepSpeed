@@ -24,7 +24,7 @@ import deepspeed
 from deepspeed.ops.op_builder import QuantizerBuilder
 from deepspeed.runtime.hs_offload import codecs as hs_codecs
 from deepspeed.runtime.hs_offload.config import HSOffloadConfig
-from deepspeed.runtime.hs_offload.hidden_store import CPUHiddenStore
+from deepspeed.runtime.hs_offload.hidden_store import HSHiddenStore
 from deepspeed.runtime.hs_offload.staging import GPUStageManager
 
 
@@ -1289,7 +1289,7 @@ def test_hidden_store_staging_restore_with_low_bit_codecs(codec_name):
         hidden_dim=64,
         stage_slots=2,
     )
-    store = CPUHiddenStore(config)
+    store = HSHiddenStore(config)
     stage = GPUStageManager(config)
 
     hidden = _make_chunk(config.block_size, config.hidden_dim).unsqueeze(0).repeat(2, 1, 1)

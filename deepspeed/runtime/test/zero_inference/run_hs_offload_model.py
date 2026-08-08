@@ -535,13 +535,27 @@ def configure_hs_decode_path(args, model_type=None):
         "compressed-score",
         "int4-wk-score",
         "fused-kernel",
+        "rebuild_vdelayed",
     }:
         raise ValueError(f"Unknown --hs-decode-path={path!r}")
 
-    if str(model_type).lower() == "opt" and path in {"int4-wk-score", "fused-kernel"}:
+    model_type_name = str(model_type).lower()
+    codec_name = str(getattr(args, "hs_codec_name", "")).lower()
+    anchor_delta_codec = codec_name == "anchor_delta_int4"
+    ash_codec = codec_name == "adaptive_shared_hidden_int4"
+    qbi_codec = codec_name in {"qbi", "qbi_adaptive"}
+    qbc_codec = codec_name in {"qbc_fp16", "qbc_int4"}
+    qbclerp_codec = codec_name == "qbclerp"
+    if (not anchor_delta_codec) and (not ash_codec) and (not qbc_codec) and (not qbclerp_codec) and model_type_name == "opt" and path in {"int4-wk-score", "fused-kernel"}:
         print(
             "[HSOffload] OPT Stage-C no-fallback mode: int4-wk-score/fused-kernel requires "
             "the OPT no-RoPE INT4 W_K kernel and valid INT4 descriptors at runtime; otherwise it raises.",
+            flush=True,
+        )
+    if (not anchor_delta_codec) and (not ash_codec) and (not qbc_codec) and (not qbclerp_codec) and model_type_name == "llama" and path == "fused-kernel":
+        print(
+            "[HSOffload] LLaMA BlockW4A2 fused-kernel routing selected; "
+            "RoPE-aware compressed-domain routing will be configured below.",
             flush=True,
         )
 
@@ -564,6 +578,16 @@ def configure_hs_decode_path(args, model_type=None):
     os.environ["HS_M5C_DS_V_DECONCAT_VALIDATE"] = "0"
     os.environ["HS_M3C_NO_FALLBACK"] = "0"
     os.environ["HS_BLOCK_W4A2_FUSED_ATTN"] = "0"
+    os.environ["HS_BLOCK_W4A2_ROPE_ATTN"] = "0"
+    os.environ.setdefault("HS_BLOCK_W4A2_ROPE_TRANSIENT", "0")
+    os.environ.setdefault("HS_BLOCK_W4A2_ROPE_SCORE_BACKEND", "kvhead-tile")
+    os.environ.setdefault("HS_BLOCK_W4A2_ROPE_SCORE_COMPARE", "0")
+    os.environ.setdefault("HS_BLOCK_W4A2_ALLOW_REFERENCE_QHEAD_DEBUG", "0")
+    os.environ.setdefault("HS_BLOCK_W4A2_ROPE_Q_COMPARE", "0")
+    os.environ.setdefault("HS_BLOCK_W4A2_ROPE_ALPHA_COMPARE", "0")
+    os.environ.setdefault("HS_BLOCK_W4A2_ENCODED_VALUE_COMPARE", "0")
+    os.environ.setdefault("HS_BLOCK_W4A2_ROPE_VALIDATE", "1")
+    os.environ.setdefault("HS_BLOCK_W4A2_ROPE_STRICT", os.environ.get("HS_BLOCK_W4A2_STRICT", "0"))
     os.environ.setdefault("HS_BLOCK_W4A2_COMPARE", "0")
     os.environ.setdefault("HS_BLOCK_W4A2_STRICT", "0")
     os.environ.setdefault("HS_BLOCK_W4A2_COLD_SCORE_COMPARE", "0")
@@ -577,6 +601,222 @@ def configure_hs_decode_path(args, model_type=None):
     os.environ["HS_DECODE_PATH_VERBOSE"] = (
         "1" if bool(args.hs_decode_path_verbose) else "0"
     )
+
+    if qbclerp_codec:
+        os.environ["HS_ANCHOR_DELTA_FUSED_ATTN"] = "0"
+        os.environ["HS_BLOCK_W4A2_FUSED_ATTN"] = "0"
+        os.environ["HS_BLOCK_W4A2_ROPE_ATTN"] = "0"
+
+        if path == "rebuild":
+            os.environ["HS_COMPRESSED_ONLY_RESTORE"] = "0"
+            os.environ["HS_ASH_FUSED_ATTN"] = "0"
+            os.environ["HS_QBCLERP_FUSED_ATTN"] = "0"
+            os.environ["HS_QBCLERP_VDELAYED_ATTN"] = "0"
+            print(
+                "[HSOffload] QBCLERP rebuild route selected "
+                f"(stride={getattr(args, 'hs_qbclerp_stride', 'n/a')}; "
+                f"prefix_layers={getattr(args, 'hs_qbclerp_prefix_layers', 'n/a')}; "
+                f"quant_group_size={getattr(args, 'hs_qbclerp_quant_group_size', 'n/a')}; "
+                f"block_tokens={getattr(args, 'hs_qbclerp_block_tokens', 'n/a')}).",
+                flush=True,
+            )
+            return
+
+        if path == "rebuild_vdelayed":
+            # Hybrid with plain rebuild: K stays on rebuild's own projection;
+            # this requires the *full* hidden restore (compressed_staging=0),
+            # never the qbclerp compressed-only view fused-kernel needs.
+            os.environ["HS_COMPRESSED_ONLY_RESTORE"] = "0"
+            os.environ["HS_ASH_FUSED_ATTN"] = "0"
+            os.environ["HS_QBCLERP_FUSED_ATTN"] = "0"
+            os.environ["HS_QBCLERP_VDELAYED_ATTN"] = os.environ.get("HS_QBCLERP_VDELAYED_ATTN", "1")
+            os.environ.setdefault("HS_QBCLERP_VDELAYED_STRICT", "0")
+            os.environ.setdefault(
+                "HS_QBCLERP_VDELAYED_VERBOSE",
+                "1" if bool(args.hs_decode_path_verbose) else "0",
+            )
+            print(
+                "[HSOffload] QBCLERP rebuild_vdelayed route selected "
+                f"(stride={getattr(args, 'hs_qbclerp_stride', 'n/a')}; "
+                f"prefix_layers={getattr(args, 'hs_qbclerp_prefix_layers', 'n/a')}; "
+                f"quant_group_size={getattr(args, 'hs_qbclerp_quant_group_size', 'n/a')}; "
+                f"block_tokens={getattr(args, 'hs_qbclerp_block_tokens', 'n/a')}).",
+                flush=True,
+            )
+            return
+
+        if path != "fused-kernel":
+            raise ValueError(
+                "qbclerp supports --hs-decode-path rebuild, fused-kernel, or rebuild_vdelayed; "
+                f"got {path!r}."
+            )
+
+        os.environ["HS_ASH_FUSED_ATTN"] = "0"
+        os.environ["HS_QBCLERP_FUSED_ATTN"] = os.environ.get("HS_QBCLERP_FUSED_ATTN", "1")
+        os.environ["HS_QBCLERP_VDELAYED_ATTN"] = "0"
+        os.environ.setdefault("HS_COMPRESSED_ONLY_RESTORE", "1")
+        os.environ.setdefault("HS_QBCLERP_FUSED_STRICT", "0")
+        os.environ.setdefault(
+            "HS_QBCLERP_FUSED_VERBOSE",
+            "1" if bool(args.hs_decode_path_verbose) else "0",
+        )
+        print(
+            "[HSOffload] QBCLERP fused-kernel route selected "
+            f"(stride={getattr(args, 'hs_qbclerp_stride', 'n/a')}; "
+            f"prefix_layers={getattr(args, 'hs_qbclerp_prefix_layers', 'n/a')}; "
+            f"quant_group_size={getattr(args, 'hs_qbclerp_quant_group_size', 'n/a')}; "
+            f"block_tokens={getattr(args, 'hs_qbclerp_block_tokens', 'n/a')}; "
+            f"compressed_only_restore={os.environ.get('HS_COMPRESSED_ONLY_RESTORE')}).",
+            flush=True,
+        )
+        return
+
+    if qbc_codec:
+        os.environ["HS_COMPRESSED_ONLY_RESTORE"] = "0"
+        os.environ["HS_ASH_FUSED_ATTN"] = "0"
+        os.environ["HS_ANCHOR_DELTA_FUSED_ATTN"] = "0"
+        os.environ["HS_BLOCK_W4A2_FUSED_ATTN"] = "0"
+        os.environ["HS_BLOCK_W4A2_ROPE_ATTN"] = "0"
+        if path != "rebuild":
+            raise ValueError(
+                "qbc_fp16/qbc_int4 currently support --hs-decode-path rebuild only; "
+                f"got {path!r}."
+            )
+        print(
+            "[HSOffload] QBC rebuild route selected "
+            f"(codec={codec_name}; group_size={getattr(args, 'hs_qbc_group_size', 'n/a')}; "
+            f"scheme={getattr(args, 'hs_qbc_scheme', 'n/a')}; "
+            f"split={getattr(args, 'hs_qbc_split', 'n/a')}; "
+            f"prefix_layers={getattr(args, 'hs_qbc_prefix_layers', 'n/a')}; "
+            f"quant_group_size={getattr(args, 'hs_qbc_quant_group_size', 'n/a')}; "
+            f"int4_backend={getattr(args, 'hs_qbc_int4_backend', 'n/a')}).",
+            flush=True,
+        )
+        return
+
+    if qbi_codec:
+        os.environ["HS_COMPRESSED_ONLY_RESTORE"] = "0"
+        os.environ["HS_ASH_FUSED_ATTN"] = "0"
+        os.environ["HS_ANCHOR_DELTA_FUSED_ATTN"] = "0"
+        os.environ["HS_BLOCK_W4A2_FUSED_ATTN"] = "0"
+        os.environ["HS_BLOCK_W4A2_ROPE_ATTN"] = "0"
+        if path != "rebuild":
+            raise ValueError(
+                "qbi currently supports --hs-decode-path rebuild only; "
+                f"got {path!r}."
+            )
+        print(
+            "[HSOffload] QBI rebuild route selected "
+            f"(prefix=0,1,2,3; stride={getattr(args, 'hs_qbi_stride', 'n/a')}; "
+            f"quant_group_size={getattr(args, 'hs_qbi_quant_group_size', 'n/a')}; "
+            f"exact_layers={getattr(args, 'hs_qbi_exact_layers', None)!r}; "
+            f"rel_l2_threshold={getattr(args, 'hs_qbi_rel_l2_threshold', None)!r}).",
+            flush=True,
+        )
+        return
+
+    if ash_codec:
+        os.environ["HS_COMPRESSED_ONLY_RESTORE"] = "0"
+        os.environ["HS_ANCHOR_DELTA_FUSED_ATTN"] = "0"
+        os.environ["HS_ANCHOR_DELTA_COMPARE"] = "0"
+        os.environ["HS_ANCHOR_DELTA_COMPARE_KERNEL"] = "0"
+        os.environ["HS_ANCHOR_DELTA_COMPARE_MODEL"] = "0"
+        os.environ["HS_ANCHOR_DELTA_COMPARE_KV"] = "0"
+        os.environ["HS_BLOCK_W4A2_FUSED_ATTN"] = "0"
+        os.environ["HS_BLOCK_W4A2_ROPE_ATTN"] = "0"
+
+        if path == "rebuild":
+            os.environ["HS_ASH_FUSED_ATTN"] = "0"
+            os.environ["HS_ASH_FUSED_COMPARE"] = "0"
+            print(
+                "[HSOffload] adaptive_shared_hidden_int4 rebuild route selected "
+                "(ASH static layout decode; fused attention disabled).",
+                flush=True,
+            )
+            return
+
+        if path != "fused-kernel":
+            raise ValueError(
+                "adaptive_shared_hidden_int4 supports --hs-decode-path rebuild or fused-kernel; "
+                f"got {path!r}."
+            )
+
+        os.environ["HS_ASH_FUSED_ATTN"] = os.environ.get("HS_ASH_FUSED_ATTN", "1")
+        os.environ.setdefault("HS_ASH_FUSED_COMPARE", "0")
+        os.environ.setdefault("HS_ASH_FUSED_STRICT", "0")
+        os.environ.setdefault("HS_ASH_FUSED_COMPARE_ATOL", "5e-2")
+        os.environ.setdefault("HS_ASH_FUSED_COMPARE_REL_L2_TOL", "5e-3")
+        os.environ.setdefault(
+            "HS_ASH_FUSED_VERBOSE",
+            "1" if bool(args.hs_decode_path_verbose) else "0",
+        )
+        print(
+            "[HSOffload] adaptive_shared_hidden_int4 fused-kernel route selected "
+            "(ASH static layout + ASH fused attention reference kernel; "
+            "BlockW4A2 and anchor_delta fused routes disabled; "
+            f"ash_fused={os.environ.get('HS_ASH_FUSED_ATTN')}; "
+            f"compare={os.environ.get('HS_ASH_FUSED_COMPARE')}; "
+            f"strict={os.environ.get('HS_ASH_FUSED_STRICT')}; "
+            f"atol={os.environ.get('HS_ASH_FUSED_COMPARE_ATOL')}; "
+            f"rel_l2_tol={os.environ.get('HS_ASH_FUSED_COMPARE_REL_L2_TOL')}; "
+            f"verbose={os.environ.get('HS_ASH_FUSED_VERBOSE')}; "
+            f"policy=p{getattr(args, 'hs_ash_prefix_layers', 'n/a')}_"
+            f"b{getattr(args, 'hs_ash_base_group_size', 'n/a')}_"
+            f"s{getattr(args, 'hs_ash_split_group_size', 'n/a')}_"
+            f"k{getattr(args, 'hs_ash_split_topk', 'n/a')}_"
+            f"qg{getattr(args, 'hs_ash_quant_group_size', 'n/a')}).",
+            flush=True,
+        )
+        return
+
+    if anchor_delta_codec:
+        os.environ.setdefault("HS_AD_EXACT_PREFIX", "4")
+        os.environ.setdefault("HS_AD_ANCHOR_INTERVAL", "4")
+        os.environ.setdefault("HS_AD_TOKEN_BLOCK_SIZE", "64")
+        os.environ.setdefault("HS_AD_DIM_BLOCK_SIZE", "64")
+        os.environ.setdefault("HS_ANCHOR_DELTA_VALUE_FUSED", "0")
+        os.environ.setdefault("HS_ANCHOR_DELTA_VALUE_BACKEND", "reference")
+        os.environ.setdefault("HS_ANCHOR_DELTA_VALUE_COMPARE", "0")
+        os.environ.setdefault("HS_ANCHOR_DELTA_VALUE_STRICT", "0")
+        os.environ.setdefault("HS_ANCHOR_DELTA_VALUE_KERNEL_ATOL", "2e-3")
+        os.environ.setdefault("HS_ANCHOR_DELTA_VALUE_KERNEL_REL_L2_TOL", "5e-4")
+        os.environ.setdefault("HS_ANCHOR_DELTA_USE_VALUE_V1", "0")
+        os.environ.setdefault("HS_ANCHOR_DELTA_SCORE_BACKEND", "torch")
+        os.environ.setdefault("HS_ANCHOR_DELTA_COMPARE", "0")
+        os.environ.setdefault("HS_ANCHOR_DELTA_COMPARE_KERNEL", os.environ.get("HS_ANCHOR_DELTA_COMPARE", "0"))
+        os.environ.setdefault("HS_ANCHOR_DELTA_COMPARE_MODEL", os.environ.get("HS_ANCHOR_DELTA_COMPARE", "0"))
+        os.environ.setdefault("HS_ANCHOR_DELTA_KERNEL_ATOL", "2e-3")
+        os.environ.setdefault("HS_ANCHOR_DELTA_KERNEL_RTOL", "1e-4")
+        os.environ.setdefault("HS_ANCHOR_DELTA_SCORE_ATOL", "1e-1")
+        os.environ.setdefault("HS_ANCHOR_DELTA_SCORE_REL_L2_TOL", "1e-3")
+        os.environ.setdefault("HS_ANCHOR_DELTA_OUTPUT_ATOL", "5e-3")
+        os.environ.setdefault("HS_ANCHOR_DELTA_OUTPUT_REL_L2_TOL", "1e-3")
+        os.environ.setdefault("HS_ANCHOR_DELTA_STRICT", "0")
+        os.environ.setdefault("HS_ANCHOR_DELTA_ROPE_COMPARE", "0")
+        if path == "fused-kernel":
+            os.environ.setdefault("HS_ANCHOR_DELTA_FUSED_ATTN", "1")
+            print(
+                "[HSOffload] anchor_delta_int4 fused-kernel route selected "
+                "(clean anchor/delta path; BlockW4A2 and M3C routes remain disabled; "
+                f"compare={os.environ.get('HS_ANCHOR_DELTA_COMPARE')}; "
+                f"compare_kernel={os.environ.get('HS_ANCHOR_DELTA_COMPARE_KERNEL')}; "
+                f"compare_model={os.environ.get('HS_ANCHOR_DELTA_COMPARE_MODEL')}; "
+                f"score_backend={os.environ.get('HS_ANCHOR_DELTA_SCORE_BACKEND')}; "
+                f"value_backend={os.environ.get('HS_ANCHOR_DELTA_VALUE_BACKEND')}; "
+                f"value_compare={os.environ.get('HS_ANCHOR_DELTA_VALUE_COMPARE')}; "
+                f"use_value_v1={os.environ.get('HS_ANCHOR_DELTA_USE_VALUE_V1')}; "
+                f"strict={os.environ.get('HS_ANCHOR_DELTA_STRICT')}; "
+                f"value_strict={os.environ.get('HS_ANCHOR_DELTA_VALUE_STRICT')}; "
+                f"rope_compare={os.environ.get('HS_ANCHOR_DELTA_ROPE_COMPARE')}; "
+                f"value_fused={os.environ.get('HS_ANCHOR_DELTA_VALUE_FUSED')}).",
+                flush=True,
+            )
+            return
+        if path in {"compressed-score", "int4-wk-score"}:
+            raise ValueError(
+                "anchor_delta_int4 currently supports --hs-decode-path rebuild or fused-kernel; "
+                f"got {path!r}."
+            )
 
     if path == "rebuild":
         pass
@@ -599,12 +839,31 @@ def configure_hs_decode_path(args, model_type=None):
         os.environ["HS_M5C_DS_INT4_WV_PROJ"] = "1"
         os.environ["HS_M3C_NO_FALLBACK"] = "1"
         os.environ["HS_BLOCK_W4A2_FUSED_ATTN"] = "1"
+        if model_type_name == "llama":
+            os.environ["HS_BLOCK_W4A2_ROPE_ATTN"] = "1"
+            if os.environ.get("HS_BLOCK_W4A2_ROPE_TRANSIENT", "0") == "1":
+                print(
+                    "[HSOffload] LLaMA BlockW4A2 RoPE transient path is explicitly active; "
+                    "this is correctness-first and NOT the formal proposed-method fused path.",
+                    flush=True,
+                )
+            else:
+                os.environ.setdefault("HS_BLOCK_W4A2_ROPE_SCORE_BACKEND", "kvhead-tile")
+                os.environ["HS_BLOCK_W4A2_ROPE_VALIDATE"] = os.environ.get("HS_BLOCK_W4A2_ROPE_VALIDATE", "0")
+                print(
+                    "[HSOffload] True LLaMA BlockW4A2 RoPE fused-kernel path is active "
+                    "(GQA-aware kvhead-tile compressed-domain encoded-prefix score; no encoded hidden/KV materialization; "
+                    f"backend={os.environ.get('HS_BLOCK_W4A2_ROPE_SCORE_BACKEND')}; "
+                    f"validate={os.environ.get('HS_BLOCK_W4A2_ROPE_VALIDATE')}).",
+                    flush=True,
+                )
 
         # Best-known BlockW4A2 fused-kernel defaults.
         # Keep these as setdefault so external env can override them.
         os.environ.setdefault("HS_CPU_Q_ASYNC_WORKERS", "1")
-        os.environ.setdefault("HS_BLOCK_W4A2_COLD_SCORE_BACKEND", "coeff-int2-native-tile")
-        os.environ.setdefault("HS_BLOCK_W4A2_HOT_SCORE_BACKEND", "native-tile")
+        os.environ.setdefault("HS_BLOCK_W4A2_COLD_SCORE_BACKEND", "coeff-int2-head-tile")
+        os.environ.setdefault("HS_BLOCK_W4A2_HOT_SCORE_BACKEND", "head-tile")
+        os.environ.setdefault("HS_BLOCK_W4A2_SCORE_HEADS_PER_CTA", "4")
 
         os.environ.setdefault("HS_BLOCK_W4A2_VALUE_WV_BACKEND", "parallel")
         os.environ.setdefault("HS_BLOCK_W4A2_VALUE_WEIGHTED_BACKEND", "block-optimized")
@@ -630,6 +889,7 @@ def configure_hs_decode_path(args, model_type=None):
         "[HSOffload] BlockW4A2 fused defaults: "
         f"cold_score={os.environ.get('HS_BLOCK_W4A2_COLD_SCORE_BACKEND')}, "
         f"hot_score={os.environ.get('HS_BLOCK_W4A2_HOT_SCORE_BACKEND')}, "
+        f"score_heads_per_cta={os.environ.get('HS_BLOCK_W4A2_SCORE_HEADS_PER_CTA')}, "
         f"value_wv={os.environ.get('HS_BLOCK_W4A2_VALUE_WV_BACKEND')}, "
         f"weighted={os.environ.get('HS_BLOCK_W4A2_VALUE_WEIGHTED_BACKEND')}, "
         f"head_group={os.environ.get('HS_BLOCK_W4A2_VALUE_WEIGHTED_HEAD_GROUP')}, "
@@ -638,7 +898,10 @@ def configure_hs_decode_path(args, model_type=None):
         f"metadata_cache={os.environ.get('HS_BLOCK_W4A2_METADATA_CACHE')}, "
         f"hot_backend={os.environ.get('HS_BLOCK_W4A2_HOT_BACKEND')}, "
         f"cold_nosync={os.environ.get('HS_BLOCK_W4A2_COLD_NOSYNC')}, "
-        f"hot_no_atomic={os.environ.get('HS_BLOCK_W4A2_HOT_NO_ATOMIC')}",
+        f"hot_no_atomic={os.environ.get('HS_BLOCK_W4A2_HOT_NO_ATOMIC')}, "
+        f"rope_attn={os.environ.get('HS_BLOCK_W4A2_ROPE_ATTN')}, "
+        f"rope_transient={os.environ.get('HS_BLOCK_W4A2_ROPE_TRANSIENT')}, "
+        f"rope_score_backend={os.environ.get('HS_BLOCK_W4A2_ROPE_SCORE_BACKEND')}",
         flush=True,
     )
 
@@ -2694,6 +2957,25 @@ def run_generation(
     hs_max_gen_len=None,
     hs_outlier_k=None,
     hs_codec_name="fp16",
+    hs_ash_prefix_layers=4,
+    hs_ash_base_group_size=4,
+    hs_ash_split_group_size=2,
+    hs_ash_split_topk=2,
+    hs_ash_quant_group_size=64,
+    hs_qbi_exact_layers=None,
+    hs_qbi_rel_l2_threshold=None,
+    hs_qbi_stride=4,
+    hs_qbi_quant_group_size=64,
+    hs_qbc_group_size=8,
+    hs_qbc_scheme="single",
+    hs_qbc_split=0,
+    hs_qbc_quant_group_size=64,
+    hs_qbc_prefix_layers=0,
+    hs_qbc_int4_backend="deepspeed_group_asym",
+    hs_qbclerp_stride=3,
+    hs_qbclerp_prefix_layers=4,
+    hs_qbclerp_quant_group_size=32,
+    hs_qbclerp_block_tokens=64,
     hs_hidden_prefetch_overlap=True,
     hs_async_hidden_offload=True,
     hs_async_hidden_compression=False,
@@ -2844,6 +3126,26 @@ def run_generation(
             outlier_k=hs_outlier_k,
             quant_group_size=int(quant_group_size),
             codec_name=hs_codec_name,
+            ash_prefix_layers=int(hs_ash_prefix_layers),
+            ash_base_group_size=int(hs_ash_base_group_size),
+            ash_split_group_size=int(hs_ash_split_group_size),
+            ash_split_topk=int(hs_ash_split_topk),
+            qbi_exact_layers=hs_qbi_exact_layers,
+            qbi_rel_l2_threshold=hs_qbi_rel_l2_threshold,
+            qbi_stride=int(hs_qbi_stride),
+            hs_qbi_stride=int(hs_qbi_stride),
+            qbi_quant_group_size=int(hs_qbi_quant_group_size),
+            qbc_group_size=int(hs_qbc_group_size),
+            qbc_scheme=str(hs_qbc_scheme),
+            qbc_split=int(hs_qbc_split),
+            qbc_quant_group_size=int(hs_qbc_quant_group_size),
+            qbc_prefix_layers=int(hs_qbc_prefix_layers),
+            qbc_int4_backend=str(hs_qbc_int4_backend),
+            hs_qbclerp_stride=int(hs_qbclerp_stride),
+            hs_qbclerp_prefix_layers=int(hs_qbclerp_prefix_layers),
+            hs_qbclerp_quant_group_size=int(hs_qbclerp_quant_group_size),
+            hs_qbclerp_block_tokens=int(hs_qbclerp_block_tokens),
+            ash_quant_group_size=int(hs_ash_quant_group_size),
             async_store=bool(hs_async_hidden_offload),
             async_compression=bool(hs_async_hidden_compression),
             decode_hidden_prefetch_overlap=bool(hs_hidden_prefetch_overlap),
@@ -2968,6 +3270,122 @@ def run_generation(
                 output_scores=output_scores,
             )
 
+    calibration_info = {"enabled": False}
+
+    def _restore_env_value(name: str, value):
+        if value is None:
+            os.environ.pop(name, None)
+        else:
+            os.environ[name] = value
+
+    def _slice_batch_encoding(batch, sample_len: int):
+        sliced = {}
+        for key, value in batch.items():
+            if torch.is_tensor(value) and value.dim() >= 2:
+                sliced[key] = value[:, :sample_len].contiguous()
+            else:
+                sliced[key] = value
+        return sliced
+
+    def run_qbclerp_sample_calibration():
+        nonlocal calibration_info
+        sample_tokens = int(os.environ.get("HS_QBCLERP_CALIBRATION_SAMPLE_TOKENS", "0") or "0")
+        if sample_tokens <= 0:
+            return
+        if not hs_offload or str(hs_codec_name).lower() != "qbclerp" or runtime is None:
+            raise ValueError(
+                "HS_QBCLERP_CALIBRATION_SAMPLE_TOKENS requires hs_offload with hs_codec_name=qbclerp."
+            )
+
+        sample_len = min(int(sample_tokens), int(padded_prompt_len))
+        if sample_len <= 0:
+            raise ValueError(
+                f"HS_QBCLERP_CALIBRATION_SAMPLE_TOKENS={sample_tokens} produced empty sample for "
+                f"padded_prompt_len={padded_prompt_len}."
+            )
+
+        env_names = (
+            "HS_QBCLERP_CUSTOM_ANCHORS",
+            "HS_QBCLERP_RUNTIME_REL_L2",
+            "HS_QBCLERP_RUNTIME_CURVATURE",
+            "HS_QBCLERP_RUNTIME_SAMPLE_TOKENS",
+        )
+        saved_env = {name: os.environ.get(name) for name in env_names}
+        calibration_input_tokens = _slice_batch_encoding(input_tokens, sample_len)
+        start_time = time.perf_counter()
+        try:
+            os.environ.pop("HS_QBCLERP_CUSTOM_ANCHORS", None)
+            os.environ["HS_QBCLERP_RUNTIME_REL_L2"] = "1"
+            os.environ["HS_QBCLERP_RUNTIME_CURVATURE"] = "1"
+            os.environ["HS_QBCLERP_RUNTIME_SAMPLE_TOKENS"] = str(sample_len)
+
+            set_model_stage(model, "prefill")
+            with torch.no_grad():
+                _ = model(
+                    **calibration_input_tokens,
+                    use_cache=True,
+                    return_dict=True,
+                )
+            if torch.cuda.is_available():
+                get_accelerator().synchronize()
+
+            cache = getattr(runtime.store, "qbclerp_cache", None)
+            if cache is None:
+                raise RuntimeError("[QBCLERPCalibration] Calibration did not create a QBCLERP cache.")
+            anchors = [int(x) for x in getattr(cache, "anchor_layer_ids", [])]
+            if not anchors:
+                raise RuntimeError("[QBCLERPCalibration] Calibration produced an empty anchor schedule.")
+            anchor_text = ",".join(str(x) for x in anchors)
+            try:
+                from deepspeed.runtime.hs_offload.qbclerp import qbclerp_segment_specs
+
+                segment_specs = qbclerp_segment_specs(getattr(cache, "segments", []))
+            except Exception:
+                segment_specs = None
+
+            elapsed_ms = (time.perf_counter() - start_time) * 1000.0
+            calibration_info = {
+                "enabled": True,
+                "requested_sample_tokens": int(sample_tokens),
+                "effective_sample_tokens": int(sample_len),
+                "runtime_n": float(os.environ.get("HS_QBCLERP_RUNTIME_N", "5")),
+                "runtime_budget_pct": float(os.environ.get("HS_QBCLERP_RUNTIME_BUDGET_PCT", "70")),
+                "runtime_outlier_pct": float(os.environ.get("HS_QBCLERP_RUNTIME_OUTLIER_PCT", "99")),
+                "runtime_force_prefix": int(os.environ.get("HS_QBCLERP_RUNTIME_FORCE_PREFIX", "0")),
+                "anchor_count": int(len(anchors)),
+                "anchor_layer_ids": anchor_text,
+                "segment_specs": segment_specs,
+                "applied_custom_anchors": True,
+                "runtime_rel_l2_disabled_for_benchmark": True,
+                "elapsed_ms": float(elapsed_ms),
+            }
+            if is_rank0:
+                print(
+                    "[QBCLERPCalibration] "
+                    f"sample_tokens={sample_len}, anchors={anchor_text}, elapsed_ms={elapsed_ms:.3f}",
+                    flush=True,
+                )
+
+            runtime.reset()
+            if torch.cuda.is_available():
+                get_accelerator().empty_cache()
+                get_accelerator().synchronize()
+
+            for name, value in saved_env.items():
+                _restore_env_value(name, value)
+            os.environ["HS_QBCLERP_RUNTIME_REL_L2"] = "0"
+            os.environ["HS_QBCLERP_RUNTIME_CURVATURE"] = "0"
+            os.environ["HS_QBCLERP_CUSTOM_ANCHORS"] = anchor_text
+        except Exception:
+            try:
+                runtime.reset()
+            finally:
+                for name, value in saved_env.items():
+                    _restore_env_value(name, value)
+            raise
+
+    run_qbclerp_sample_calibration()
+
     # Run
     print(f"benchmark, prompt_len = {padded_prompt_len}, execute_gen_len = {gen_len}, input_ids.shape = {input_tokens.input_ids.shape}", flush=True)
 
@@ -3063,6 +3481,9 @@ def run_generation(
     generated_token_ids = output_ids[:, padded_prompt_len:].detach().cpu().tolist()
     full_texts = tokenizer.batch_decode(output_ids, skip_special_tokens=True)
     generated_texts = tokenizer.batch_decode(output_ids[:, padded_prompt_len:], skip_special_tokens=True)
+    if os.environ.get("HS_DEBUG_PRINT_TOKEN_IDS", "0") == "1":
+        print(f"[DebugTokenIDs] generated_token_ids={generated_token_ids}", flush=True)
+        print(f"[DebugTokenIDs] generated_texts={generated_texts!r}", flush=True)
 
     if verbose >= 2:
         show_str = "Outputs:\n" + 70 * "-" + "\n"
@@ -3170,6 +3591,18 @@ def run_generation(
             "adapter.hs_codec_name": hs_codec_name,
             "adapter.hs_outlier_k": hs_outlier_k,
             "adapter.quant_bits": int(quant_bits),
+            "adapter.hs_qbi_stride": int(hs_qbi_stride),
+            "adapter.hs_qbi_quant_group_size": int(hs_qbi_quant_group_size),
+            "adapter.hs_qbc_group_size": int(hs_qbc_group_size),
+            "adapter.hs_qbc_scheme": str(hs_qbc_scheme),
+            "adapter.hs_qbc_split": int(hs_qbc_split),
+            "adapter.hs_qbc_quant_group_size": int(hs_qbc_quant_group_size),
+            "adapter.hs_qbc_prefix_layers": int(hs_qbc_prefix_layers),
+            "adapter.hs_qbc_int4_backend": str(hs_qbc_int4_backend),
+            "adapter.hs_qbclerp_stride": int(hs_qbclerp_stride),
+            "adapter.hs_qbclerp_prefix_layers": int(hs_qbclerp_prefix_layers),
+            "adapter.hs_qbclerp_quant_group_size": int(hs_qbclerp_quant_group_size),
+            "adapter.hs_qbclerp_block_tokens": int(hs_qbclerp_block_tokens),
             "adapter.quant_group_size": int(quant_group_size),
             "adapter.kv_offload": bool(kv_offload),
             "adapter.pin_kv_cache": bool(pin_kv_cache),
@@ -3180,6 +3613,7 @@ def run_generation(
             "hs_overlap": hs_overlap_profile,
             "zero_trace_adapter": zero_trace_adapter_profile,
             "decode_gpu_layer_stats": decode_gpu_layer_stats,
+            "qbclerp_sample_calibration": calibration_info,
             "run_model": {
                 "task": task_name,
                 "method": method_name or ("hs" if hs_offload else "kv"),
@@ -3216,6 +3650,14 @@ def run_generation(
             },
         }
     )
+    if str(hs_codec_name).lower() == "qbclerp":
+        for profile_key in list(profile_payload["values"].keys()):
+            if str(profile_key).startswith("adapter.hs_qbc_"):
+                profile_payload["values"].pop(profile_key, None)
+    else:
+        for profile_key in list(profile_payload["values"].keys()):
+            if str(profile_key).startswith("adapter.hs_qbclerp_"):
+                profile_payload["values"].pop(profile_key, None)
     hs_num_layers = None
     if profile_runtime_summary is not None:
         runtime_num_layers = profile_runtime_summary.get("num_layers")
@@ -3228,6 +3670,21 @@ def run_generation(
             "device": hs_store_device,
             "codec_name": hs_codec_name,
             "outlier_k": hs_outlier_k,
+            "qbi_stride": int(hs_qbi_stride),
+            "hs_qbi_stride": int(hs_qbi_stride),
+            "qbi_quant_group_size": int(hs_qbi_quant_group_size),
+            "qbi_exact_layers": hs_qbi_exact_layers,
+            "qbi_rel_l2_threshold": hs_qbi_rel_l2_threshold,
+            "qbc_group_size": int(hs_qbc_group_size),
+            "qbc_scheme": str(hs_qbc_scheme),
+            "qbc_split": int(hs_qbc_split),
+            "qbc_quant_group_size": int(hs_qbc_quant_group_size),
+            "qbc_prefix_layers": int(hs_qbc_prefix_layers),
+            "qbc_int4_backend": str(hs_qbc_int4_backend),
+            "hs_qbclerp_stride": int(hs_qbclerp_stride),
+            "hs_qbclerp_prefix_layers": int(hs_qbclerp_prefix_layers),
+            "hs_qbclerp_quant_group_size": int(hs_qbclerp_quant_group_size),
+            "hs_qbclerp_block_tokens": int(hs_qbclerp_block_tokens),
             "num_layers": hs_num_layers,
             "cpu_q_kernel": cpu_q_kernel,
             "cpu_q_strict_int4": bool(cpu_q_strict_int4),
@@ -3237,6 +3694,24 @@ def run_generation(
             "async_hidden_offload": bool(hs_async_hidden_offload),
             "async_hidden_compression": bool(hs_async_hidden_compression),
         }
+        if str(hs_codec_name).lower() == "qbclerp":
+            for profile_key in (
+                "qbc_group_size",
+                "qbc_scheme",
+                "qbc_split",
+                "qbc_quant_group_size",
+                "qbc_prefix_layers",
+                "qbc_int4_backend",
+            ):
+                profile_payload["values"]["hs_config"].pop(profile_key, None)
+        else:
+            for profile_key in (
+                "hs_qbclerp_stride",
+                "hs_qbclerp_prefix_layers",
+                "hs_qbclerp_quant_group_size",
+                "hs_qbclerp_block_tokens",
+            ):
+                profile_payload["values"]["hs_config"].pop(profile_key, None)
     if profile_runtime_summary is not None:
         profile_payload["values"]["hs_runtime"] = profile_runtime_summary
 
@@ -3298,6 +3773,7 @@ def run_generation(
         "hs_overlap": hs_overlap_profile,
         "zero_trace_adapter": zero_trace_adapter_profile,
         "decode_gpu_layer_stats": decode_gpu_layer_stats,
+        "qbclerp_sample_calibration": calibration_info,
         "hs_num_layers": hs_num_layers,
     }
     if profile_runtime_summary is not None:
@@ -3506,6 +3982,137 @@ if __name__ == "__main__":
         help="Hidden-state codec name for HS offload. Default keeps the stable correctness path.",
     )
     parser.add_argument(
+        "--hs-ash-prefix-layers",
+        type=int,
+        default=4,
+        help="adaptive_shared_hidden_int4 prefix layers stored as exact per-layer INT4 directions.",
+    )
+    parser.add_argument(
+        "--hs-ash-base-group-size",
+        type=int,
+        default=4,
+        help="adaptive_shared_hidden_int4 base group size for static ASH layout policy.",
+    )
+    parser.add_argument(
+        "--hs-ash-split-group-size",
+        type=int,
+        default=2,
+        help="adaptive_shared_hidden_int4 split subgroup size for selected base groups.",
+    )
+    parser.add_argument(
+        "--hs-ash-split-topk",
+        type=int,
+        default=2,
+        help="adaptive_shared_hidden_int4 number of splittable base groups selected by static top-k error.",
+    )
+    parser.add_argument(
+        "--hs-ash-quant-group-size",
+        type=int,
+        default=64,
+        help="adaptive_shared_hidden_int4 INT4 quantization group size.",
+    )
+    parser.add_argument(
+        "--hs-qbi-stride",
+        type=int,
+        default=4,
+        help="QBI shared-boundary anchor stride. Prefix layers are fixed to 0,1,2,3.",
+    )
+    parser.add_argument(
+        "--hs-qbi-group-size",
+        dest="hs_qbi_stride",
+        type=int,
+        default=argparse.SUPPRESS,
+        help=argparse.SUPPRESS,
+    )
+    parser.add_argument(
+        "--hs-qbi-quant-group-size",
+        type=int,
+        default=64,
+        help="QBI asymmetric INT4 quantization group size along hidden_dim.",
+    )
+    parser.add_argument(
+        "--hs-qbc-group-size",
+        type=int,
+        default=8,
+        help="QBC shared-boundary group size. Full blocks are compressed; incomplete tails remain fp16.",
+    )
+    parser.add_argument(
+        "--hs-qbc-scheme",
+        type=str,
+        default="single",
+        choices=("single", "two_segment", "middle_two_segment"),
+        help="QBC reconstruction scheme.",
+    )
+    parser.add_argument(
+        "--hs-qbc-split",
+        type=int,
+        default=0,
+        help="QBC split offset; 0 uses the codec default. For group=8, use 3 or 4 for split sweeps.",
+    )
+    parser.add_argument(
+        "--hs-qbc-quant-group-size",
+        type=int,
+        default=64,
+        help="QBC asymmetric INT4 quantization group size along hidden_dim.",
+    )
+    parser.add_argument(
+        "--hs-qbc-prefix-layers",
+        type=int,
+        default=0,
+        help="Number of leading QBC layers to store exactly as fp16 anchors.",
+    )
+    parser.add_argument(
+        "--hs-qbc-int4-backend",
+        type=str,
+        default="deepspeed_group_asym",
+        help=(
+            "QBC int4 storage backend: deepspeed_group_asym keeps the existing DeepSpeed "
+            "group-asymmetric path; channel_asym_int4 uses ChannelAsymINT4Codec-style "
+            "per-channel asymmetric uint4 packing across each 64-token block."
+        ),
+    )
+
+    parser.add_argument(
+        "--hs-qbclerp-stride",
+        type=int,
+        default=3,
+        help="QBCLERP anchor stride for continue-from-last-prefix-anchor scheduling.",
+    )
+    parser.add_argument(
+        "--hs-qbclerp-prefix-layers",
+        type=int,
+        default=4,
+        help="Number of leading QBCLERP layers to store as exact INT4 anchors.",
+    )
+    parser.add_argument(
+        "--hs-qbclerp-quant-group-size",
+        type=int,
+        default=32,
+        help="QBCLERP group-wise asymmetric INT4 quantization group size along hidden_dim.",
+    )
+    parser.add_argument(
+        "--hs-qbclerp-block-tokens",
+        type=int,
+        default=64,
+        help="QBCLERP temporal block size. Full blocks are INT4-compressed; tails remain fp16.",
+    )
+
+    parser.add_argument(
+        "--hs-qbi-exact-layer",
+        "--hs-qbi-exact-layers",
+        dest="hs_qbi_exact_layers",
+        type=str,
+        default=None,
+        help="qbi_adaptive exact INT4 layer or layer list, e.g. '5' or '5,6,10'.",
+    )
+    parser.add_argument(
+        "--hs-qbi-rel-l2-threshold",
+        type=float,
+        default=None,
+        help="qbi_adaptive promotes baseline-QBI layers whose prefill total rel_l2 exceeds this value.",
+    )
+
+    parser.add_argument(
         "--hs-grouped-asym-int2-cuda-decode",
         action=argparse.BooleanOptionalAction,
         default=True,
@@ -3570,13 +4177,16 @@ if __name__ == "__main__":
             "compressed-score",
             "int4-wk-score",
             "fused-kernel",
+            "rebuild_vdelayed",
         ],
         help=(
             "Formal HS decode path. "
             "rebuild = full K/V rebuild baseline; "
             "compressed-score = compressed hidden + FP16 W_K score + V rebuild; "
             "int4-wk-score = compressed hidden + DeepSpeed INT4 W_K score + V rebuild; "
-            "fused-kernel = INT4 W_K score + weighted hidden + INT4 W_V value output."
+            "fused-kernel = codec-specific fused route, e.g. BlockW4A2, anchor_delta, or ASH fused reference; "
+            "rebuild_vdelayed = qbclerp-only hybrid with rebuild: K stays on rebuild's own projection, "
+            "V-projection is deferred past the online-softmax normalize (never runs per past token)."
         ),
     )
 
@@ -3596,8 +4206,8 @@ if __name__ == "__main__":
         "--prompt-mode",
         type=str,
         default="default",
-        choices=["default", "mixed_length", "early_eos"],
-        help="Prompt harness mode. Use mixed_length / early_eos to exercise left-padded batch behavior.",
+        choices=["default", "long_default", "mixed_length", "early_eos"],
+        help="Prompt harness mode. Use long_default for unpadded long smoke prompts; mixed_length / early_eos exercise left-padded batch behavior.",
     )
     parser.add_argument("--artifacts-dir", type=str, default=None, help="Directory for structured output artifacts.")
     parser.add_argument("--task-name", type=str, default="run_model", help="Logical task label for metrics/profile output.")
@@ -3724,7 +4334,7 @@ if __name__ == "__main__":
             "--hs-grouped-asym-int2-cuda-strict requires "
             "--hs-grouped-asym-int2-cuda-decode."
         )
-    if args.prompt_mode != "default" and args.batch_size < 2:
+    if args.prompt_mode in {"mixed_length", "early_eos"} and args.batch_size < 2:
         raise ValueError(f"--prompt-mode {args.prompt_mode} requires --batch-size >= 2.")
     if args.decode_gpu_stats and not args.hs_offload:
         raise ValueError("--decode-gpu-stats currently requires --hs-offload.")
@@ -3734,6 +4344,52 @@ if __name__ == "__main__":
         raise ValueError("--decode-gpu-stats-print-tokens must be non-negative.")
     if args.hs_async_hidden_compression and not args.hs_async_hidden_offload:
         raise ValueError("--hs-async-hidden-compression requires --hs-async-hidden-offload.")
+    if args.hs_ash_prefix_layers < 0:
+        raise ValueError("--hs-ash-prefix-layers must be non-negative.")
+    if args.hs_ash_base_group_size <= 0:
+        raise ValueError("--hs-ash-base-group-size must be positive.")
+    if args.hs_ash_split_group_size <= 0:
+        raise ValueError("--hs-ash-split-group-size must be positive.")
+    if args.hs_ash_split_group_size > args.hs_ash_base_group_size:
+        raise ValueError("--hs-ash-split-group-size must be <= --hs-ash-base-group-size.")
+    if args.hs_ash_split_topk < 0:
+        raise ValueError("--hs-ash-split-topk must be non-negative.")
+    if args.hs_ash_quant_group_size <= 0:
+        raise ValueError("--hs-ash-quant-group-size must be positive.")
+    if args.hs_qbi_stride <= 0:
+        raise ValueError("--hs-qbi-stride must be positive.")
+    if args.hs_qbi_rel_l2_threshold is not None and args.hs_qbi_rel_l2_threshold < 0.0:
+        raise ValueError("--hs-qbi-rel-l2-threshold must be non-negative.")
+    if args.hs_qbi_quant_group_size <= 0:
+        raise ValueError("--hs-qbi-quant-group-size must be positive.")
+    if args.hs_qbc_group_size < 2:
+        raise ValueError("--hs-qbc-group-size must be >= 2.")
+    if args.hs_qbc_scheme in {"two_segment", "middle_two_segment"} and args.hs_qbc_group_size < 4:
+        raise ValueError("--hs-qbc-scheme two_segment/middle_two_segment require --hs-qbc-group-size >= 4.")
+    if args.hs_qbc_split < 0:
+        raise ValueError("--hs-qbc-split must be non-negative.")
+    if args.hs_qbc_quant_group_size <= 0:
+        raise ValueError("--hs-qbc-quant-group-size must be positive.")
+    if args.hs_qbc_prefix_layers < 0:
+        raise ValueError("--hs-qbc-prefix-layers must be non-negative.")
+    try:
+        from deepspeed.runtime.hs_offload.qbc import normalize_qbc_int4_backend
+
+        args.hs_qbc_int4_backend = normalize_qbc_int4_backend(args.hs_qbc_int4_backend)
+    except ValueError as exc:
+        raise ValueError(f"--hs-qbc-int4-backend is invalid: {exc}") from exc
+    if str(args.hs_codec_name).lower() == "qbc_int4" and args.hs_qbc_quant_group_size <= 0:
+        raise ValueError("qbc_int4 requires --hs-qbc-quant-group-size > 0.")
+    if args.hs_qbclerp_stride < 1:
+        raise ValueError("--hs-qbclerp-stride must be >= 1.")
+    if args.hs_qbclerp_prefix_layers < 0:
+        raise ValueError("--hs-qbclerp-prefix-layers must be non-negative.")
+    if args.hs_qbclerp_quant_group_size <= 0:
+        raise ValueError("--hs-qbclerp-quant-group-size must be positive.")
+    if args.hs_qbclerp_block_tokens <= 0:
+        raise ValueError("--hs-qbclerp-block-tokens must be positive.")
+    if str(args.hs_codec_name).lower() == "qbclerp" and str(args.hs_decode_path).lower() not in {"rebuild", "fused-kernel", "rebuild_vdelayed"}:
+        raise ValueError("qbclerp requires --hs-decode-path rebuild, fused-kernel, or rebuild_vdelayed.")
     if args.hs_store_device == "cuda" and not torch.cuda.is_available():
         raise RuntimeError("--hs-store-device cuda requires CUDA.")
     if args.gpu_reserve_gb < 0.0:
@@ -3775,6 +4431,25 @@ if __name__ == "__main__":
         args.hs_max_gen_len,
         args.hs_outlier_k,
         args.hs_codec_name,
+        args.hs_ash_prefix_layers,
+        args.hs_ash_base_group_size,
+        args.hs_ash_split_group_size,
+        args.hs_ash_split_topk,
+        args.hs_ash_quant_group_size,
+        args.hs_qbi_exact_layers,
+        args.hs_qbi_rel_l2_threshold,
+        args.hs_qbi_stride,
+        args.hs_qbi_quant_group_size,
+        args.hs_qbc_group_size,
+        args.hs_qbc_scheme,
+        args.hs_qbc_split,
+        args.hs_qbc_quant_group_size,
+        args.hs_qbc_prefix_layers,
+        args.hs_qbc_int4_backend,
+        args.hs_qbclerp_stride,
+        args.hs_qbclerp_prefix_layers,
+        args.hs_qbclerp_quant_group_size,
+        args.hs_qbclerp_block_tokens,
         args.hs_hidden_prefetch_overlap,
         args.hs_async_hidden_offload,
         args.hs_async_hidden_compression,

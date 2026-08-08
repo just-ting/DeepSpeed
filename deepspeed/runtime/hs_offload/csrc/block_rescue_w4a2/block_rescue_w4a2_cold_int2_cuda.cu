@@ -120,6 +120,24 @@ void validate_hidden_coeffs_args(
     );
 }
 
+void validate_hidden_coeffs_batch_args(
+    const torch::Tensor& hidden_coeffs,
+    const torch::Tensor& payload_arena,
+    int64_t batch_size,
+    int64_t hidden_dim
+) {
+    BRW4A2_CHECK_CUDA(hidden_coeffs);
+    BRW4A2_CHECK_CONTIGUOUS(hidden_coeffs);
+    BRW4A2_CHECK_DTYPE(hidden_coeffs, torch::kFloat32);
+    TORCH_CHECK(hidden_coeffs.dim() == 3, "hidden_coeffs must be [batch_size, num_heads, hidden_dim]");
+    TORCH_CHECK(hidden_coeffs.size(0) == batch_size, "hidden_coeffs batch_size mismatch");
+    TORCH_CHECK(hidden_coeffs.size(2) == hidden_dim, "hidden_coeffs hidden_dim mismatch");
+    TORCH_CHECK(
+        hidden_coeffs.get_device() == payload_arena.get_device(),
+        "hidden_coeffs and payload_arena must be on the same CUDA device"
+    );
+}
+
 void validate_native_cold_staging_args(
     const torch::Tensor& cold_q2,
     const torch::Tensor& cold_scale,
@@ -420,6 +438,102 @@ __global__ void scores_rescue_from_hidden_coeffs_kernel(
             int2_payload_offsets,
             int4_block_ordinals,
             int2_block_ordinals,
+            token_idx,
+            rescue_dim,
+            num_token_blocks,
+            num_dim_blocks
+        );
+        acc += coeff_row[rescue_dim] * (rescue_val - base_val);
+    }
+
+    scores[linear] = acc;
+}
+
+template <typename OffsetT>
+__global__ void scores_rescue_from_hidden_coeffs_batch_kernel(
+    const uint8_t* __restrict__ payload_arena,
+    const OffsetT* __restrict__ payload_offsets,
+    const int32_t* __restrict__ token_chunk_indices,
+    const int32_t* __restrict__ token_local_indices,
+    const int32_t* __restrict__ rescue_indices_offsets,
+    const int32_t* __restrict__ rescue_values_offsets,
+    const int32_t* __restrict__ int4_scale_offsets,
+    const int32_t* __restrict__ int4_min_offsets,
+    const int32_t* __restrict__ int4_payload_offsets,
+    const int32_t* __restrict__ int2_scale_offsets,
+    const int32_t* __restrict__ int2_min_offsets,
+    const int32_t* __restrict__ int2_payload_offsets,
+    const int32_t* __restrict__ int4_block_ordinals,
+    const int32_t* __restrict__ int2_block_ordinals,
+    const float* __restrict__ hidden_coeffs,
+    float* __restrict__ scores,
+    int batch_size,
+    int num_heads,
+    int encoded_len,
+    int hidden_dim,
+    int num_chunks,
+    int num_token_blocks,
+    int num_dim_blocks,
+    int rescue_k
+) {
+    const int64_t linear = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const int64_t total = static_cast<int64_t>(batch_size) * num_heads * encoded_len;
+    if (linear >= total) {
+        return;
+    }
+
+    const int64_t heads_tokens = static_cast<int64_t>(num_heads) * encoded_len;
+    const int batch_idx = static_cast<int>(linear / heads_tokens);
+    const int64_t rem = linear - static_cast<int64_t>(batch_idx) * heads_tokens;
+    const int head_idx = static_cast<int>(rem / encoded_len);
+    const int token_idx = static_cast<int>(rem - static_cast<int64_t>(head_idx) * encoded_len);
+
+    const OffsetT* payload_offsets_b = payload_offsets + static_cast<int64_t>(batch_idx) * num_chunks;
+    const int32_t* token_chunk_indices_b = token_chunk_indices + static_cast<int64_t>(batch_idx) * encoded_len;
+    const int32_t* token_local_indices_b = token_local_indices + static_cast<int64_t>(batch_idx) * encoded_len;
+    const int32_t* rescue_indices_offsets_b = rescue_indices_offsets + static_cast<int64_t>(batch_idx) * num_chunks;
+    const int32_t* rescue_values_offsets_b = rescue_values_offsets + static_cast<int64_t>(batch_idx) * num_chunks;
+    const int32_t* int4_scale_offsets_b = int4_scale_offsets + static_cast<int64_t>(batch_idx) * num_chunks;
+    const int32_t* int4_min_offsets_b = int4_min_offsets + static_cast<int64_t>(batch_idx) * num_chunks;
+    const int32_t* int4_payload_offsets_b = int4_payload_offsets + static_cast<int64_t>(batch_idx) * num_chunks;
+    const int32_t* int2_scale_offsets_b = int2_scale_offsets + static_cast<int64_t>(batch_idx) * num_chunks;
+    const int32_t* int2_min_offsets_b = int2_min_offsets + static_cast<int64_t>(batch_idx) * num_chunks;
+    const int32_t* int2_payload_offsets_b = int2_payload_offsets + static_cast<int64_t>(batch_idx) * num_chunks;
+    const int32_t* int4_block_ordinals_b = int4_block_ordinals
+        + static_cast<int64_t>(batch_idx) * num_chunks * num_token_blocks * num_dim_blocks;
+    const int32_t* int2_block_ordinals_b = int2_block_ordinals
+        + static_cast<int64_t>(batch_idx) * num_chunks * num_token_blocks * num_dim_blocks;
+    const int chunk_idx = token_chunk_indices_b[token_idx];
+    if (chunk_idx < 0) {
+        scores[linear] = 0.0f;
+        return;
+    }
+
+    const int local_token = token_local_indices_b[token_idx];
+    const uint8_t* payload = payload_arena + static_cast<uintptr_t>(payload_offsets_b[chunk_idx]);
+    const uint8_t* rescue_indices = payload + rescue_indices_offsets_b[chunk_idx];
+    const uint8_t* rescue_values = payload + rescue_values_offsets_b[chunk_idx];
+    const float* coeff_row = hidden_coeffs
+        + (static_cast<int64_t>(batch_idx) * num_heads + head_idx) * hidden_dim;
+
+    float acc = 0.0f;
+    const int rescue_base = local_token * rescue_k;
+    const int rescue_dim = static_cast<int>(load_int16_from_bytes(rescue_indices, rescue_base));
+    if (rescue_dim >= 0 && rescue_dim < hidden_dim) {
+        const float rescue_val = load_fp16_from_bytes(rescue_values, rescue_base);
+        const float base_val = load_block_rescue_base_hidden_value(
+            payload_arena,
+            payload_offsets_b,
+            token_chunk_indices_b,
+            token_local_indices_b,
+            int4_scale_offsets_b,
+            int4_min_offsets_b,
+            int4_payload_offsets_b,
+            int2_scale_offsets_b,
+            int2_min_offsets_b,
+            int2_payload_offsets_b,
+            int4_block_ordinals_b,
+            int2_block_ordinals_b,
             token_idx,
             rescue_dim,
             num_token_blocks,
@@ -805,6 +919,192 @@ __global__ void scores_cold_from_compact_native_tile_hidden_coeffs_int2_kernel(
     }
 }
 
+template <int HeadGroup, typename OffsetT>
+__global__ void scores_cold_from_compact_head_tile_hidden_coeffs_int2_kernel(
+    const uint8_t* __restrict__ payload_arena,
+    const OffsetT* __restrict__ payload_offsets,
+    const int32_t* __restrict__ token_chunk_indices,
+    const int32_t* __restrict__ token_local_indices,
+    const int32_t* __restrict__ int2_scale_offsets,
+    const int32_t* __restrict__ int2_min_offsets,
+    const int32_t* __restrict__ int2_payload_offsets,
+    const int32_t* __restrict__ int2_block_ordinals,
+    const float* __restrict__ hidden_coeffs,
+    float* __restrict__ scores,
+    int encoded_len,
+    int hidden_dim,
+    int num_heads,
+    int num_token_blocks,
+    int num_dim_blocks
+) {
+    const int head_group_idx = static_cast<int>(blockIdx.x);
+    const int head_base = head_group_idx * HeadGroup;
+    const int token_tile = static_cast<int>(blockIdx.y);
+    const int tid = static_cast<int>(threadIdx.x);
+    const int token_lane = tid / kColdActPackedBytes;
+    const int dim_byte = tid % kColdActPackedBytes;
+    const int token_idx = token_tile * kNativeColdScoreTokenTile + token_lane;
+
+    float acc[HeadGroup];
+#pragma unroll
+    for (int local_head = 0; local_head < HeadGroup; ++local_head) {
+        acc[local_head] = 0.0f;
+    }
+
+    if (token_idx < encoded_len) {
+        const int chunk_idx = token_chunk_indices[token_idx];
+        if (chunk_idx >= 0) {
+            const int local_token = token_local_indices[token_idx];
+            const int token_block = local_token / kBlockSize;
+            const int token_in_block = local_token % kBlockSize;
+            const uint8_t* payload = payload_arena + static_cast<uintptr_t>(payload_offsets[chunk_idx]);
+            const uint8_t* cold_scale = payload + int2_scale_offsets[chunk_idx];
+            const uint8_t* cold_min = payload + int2_min_offsets[chunk_idx];
+            const uint8_t* cold_payload = payload + int2_payload_offsets[chunk_idx];
+            for (int dim_block = 0; dim_block < num_dim_blocks; ++dim_block) {
+                const int ordinal_index = (chunk_idx * num_token_blocks + token_block) * num_dim_blocks + dim_block;
+                const int cold_ordinal = int2_block_ordinals[ordinal_index];
+                if (cold_ordinal < 0) {
+                    continue;
+                }
+                const int dim_base = dim_block * kBlockSize + dim_byte * 4;
+                const uint8_t* block_payload = cold_payload + static_cast<int64_t>(cold_ordinal) * (kBlockSize * kBlockSize / 4);
+                const uint8_t qbyte = reorder_q2_byte_to_low_bits(
+                    block_payload[token_in_block * kColdActPackedBytes + dim_byte]
+                );
+                const float scale = load_fp16_from_bytes(cold_scale, cold_ordinal * kBlockSize + token_in_block);
+                const float min_val = load_fp16_from_bytes(cold_min, cold_ordinal * kBlockSize + token_in_block);
+                const float q0 = static_cast<float>(qbyte & 0x03);
+                const float q1 = static_cast<float>((qbyte >> 2) & 0x03);
+                const float q2 = static_cast<float>((qbyte >> 4) & 0x03);
+                const float q3 = static_cast<float>((qbyte >> 6) & 0x03);
+#pragma unroll
+                for (int local_head = 0; local_head < HeadGroup; ++local_head) {
+                    const int head_idx = head_base + local_head;
+                    if (head_idx >= num_heads) {
+                        continue;
+                    }
+                    const float* coeff_row = hidden_coeffs + static_cast<int64_t>(head_idx) * hidden_dim;
+                    const float c0 = coeff_row[dim_base + 0];
+                    const float c1 = coeff_row[dim_base + 1];
+                    const float c2 = coeff_row[dim_base + 2];
+                    const float c3 = coeff_row[dim_base + 3];
+                    acc[local_head] += scale * (c0 * q0 + c1 * q1 + c2 * q2 + c3 * q3)
+                        + min_val * (c0 + c1 + c2 + c3);
+                }
+            }
+        }
+    }
+
+    const unsigned mask = __activemask();
+#pragma unroll
+    for (int local_head = 0; local_head < HeadGroup; ++local_head) {
+        float acc_value = acc[local_head];
+        acc_value += __shfl_xor_sync(mask, acc_value, 8, kColdActPackedBytes);
+        acc_value += __shfl_xor_sync(mask, acc_value, 4, kColdActPackedBytes);
+        acc_value += __shfl_xor_sync(mask, acc_value, 2, kColdActPackedBytes);
+        acc_value += __shfl_xor_sync(mask, acc_value, 1, kColdActPackedBytes);
+        acc[local_head] = acc_value;
+    }
+
+    if (dim_byte == 0 && token_idx < encoded_len) {
+#pragma unroll
+        for (int local_head = 0; local_head < HeadGroup; ++local_head) {
+            const int head_idx = head_base + local_head;
+            if (head_idx < num_heads) {
+                scores[static_cast<int64_t>(head_idx) * encoded_len + token_idx] = acc[local_head];
+            }
+        }
+    }
+}
+
+template <typename OffsetT>
+__global__ void scores_cold_from_compact_native_tile_hidden_coeffs_int2_batch_kernel(
+    const uint8_t* __restrict__ payload_arena,
+    const OffsetT* __restrict__ payload_offsets,
+    const int32_t* __restrict__ token_chunk_indices,
+    const int32_t* __restrict__ token_local_indices,
+    const int32_t* __restrict__ int2_scale_offsets,
+    const int32_t* __restrict__ int2_min_offsets,
+    const int32_t* __restrict__ int2_payload_offsets,
+    const int32_t* __restrict__ int2_block_ordinals,
+    const float* __restrict__ hidden_coeffs,
+    float* __restrict__ scores,
+    int encoded_len,
+    int hidden_dim,
+    int num_heads,
+    int num_chunks,
+    int num_token_blocks,
+    int num_dim_blocks
+) {
+    const int head_idx = static_cast<int>(blockIdx.x);
+    const int token_tile = static_cast<int>(blockIdx.y);
+    const int batch_idx = static_cast<int>(blockIdx.z);
+    const int tid = static_cast<int>(threadIdx.x);
+    const int token_lane = tid / kColdActPackedBytes;
+    const int dim_byte = tid % kColdActPackedBytes;
+    const int token_idx = token_tile * kNativeColdScoreTokenTile + token_lane;
+
+    const OffsetT* payload_offsets_b = payload_offsets + static_cast<int64_t>(batch_idx) * num_chunks;
+    const int32_t* token_chunk_indices_b = token_chunk_indices + static_cast<int64_t>(batch_idx) * encoded_len;
+    const int32_t* token_local_indices_b = token_local_indices + static_cast<int64_t>(batch_idx) * encoded_len;
+    const int32_t* int2_scale_offsets_b = int2_scale_offsets + static_cast<int64_t>(batch_idx) * num_chunks;
+    const int32_t* int2_min_offsets_b = int2_min_offsets + static_cast<int64_t>(batch_idx) * num_chunks;
+    const int32_t* int2_payload_offsets_b = int2_payload_offsets + static_cast<int64_t>(batch_idx) * num_chunks;
+    const int32_t* int2_block_ordinals_b = int2_block_ordinals
+        + static_cast<int64_t>(batch_idx) * num_chunks * num_token_blocks * num_dim_blocks;
+    const float* coeff_row = hidden_coeffs
+        + (static_cast<int64_t>(batch_idx) * num_heads + head_idx) * hidden_dim;
+
+    float acc = 0.0f;
+    if (head_idx < num_heads && token_idx < encoded_len) {
+        const int chunk_idx = token_chunk_indices_b[token_idx];
+        if (chunk_idx >= 0) {
+            const int local_token = token_local_indices_b[token_idx];
+            const int token_block = local_token / kBlockSize;
+            const int token_in_block = local_token % kBlockSize;
+            const uint8_t* payload = payload_arena + static_cast<uintptr_t>(payload_offsets_b[chunk_idx]);
+            const uint8_t* cold_scale = payload + int2_scale_offsets_b[chunk_idx];
+            const uint8_t* cold_min = payload + int2_min_offsets_b[chunk_idx];
+            const uint8_t* cold_payload = payload + int2_payload_offsets_b[chunk_idx];
+            for (int dim_block = 0; dim_block < num_dim_blocks; ++dim_block) {
+                const int ordinal_index = (chunk_idx * num_token_blocks + token_block) * num_dim_blocks + dim_block;
+                const int cold_ordinal = int2_block_ordinals_b[ordinal_index];
+                if (cold_ordinal < 0) {
+                    continue;
+                }
+                const int dim_base = dim_block * kBlockSize + dim_byte * 4;
+                const uint8_t* block_payload = cold_payload + static_cast<int64_t>(cold_ordinal) * (kBlockSize * kBlockSize / 4);
+                const uint8_t qbyte = reorder_q2_byte_to_low_bits(
+                    block_payload[token_in_block * kColdActPackedBytes + dim_byte]
+                );
+                const float scale = load_fp16_from_bytes(cold_scale, cold_ordinal * kBlockSize + token_in_block);
+                const float min_val = load_fp16_from_bytes(cold_min, cold_ordinal * kBlockSize + token_in_block);
+                const float c0 = coeff_row[dim_base + 0];
+                const float c1 = coeff_row[dim_base + 1];
+                const float c2 = coeff_row[dim_base + 2];
+                const float c3 = coeff_row[dim_base + 3];
+                const float q0 = static_cast<float>(qbyte & 0x03);
+                const float q1 = static_cast<float>((qbyte >> 2) & 0x03);
+                const float q2 = static_cast<float>((qbyte >> 4) & 0x03);
+                const float q3 = static_cast<float>((qbyte >> 6) & 0x03);
+                acc += scale * (c0 * q0 + c1 * q1 + c2 * q2 + c3 * q3)
+                    + min_val * (c0 + c1 + c2 + c3);
+            }
+        }
+    }
+
+    const unsigned mask = __activemask();
+    acc += __shfl_xor_sync(mask, acc, 8, kColdActPackedBytes);
+    acc += __shfl_xor_sync(mask, acc, 4, kColdActPackedBytes);
+    acc += __shfl_xor_sync(mask, acc, 2, kColdActPackedBytes);
+    acc += __shfl_xor_sync(mask, acc, 1, kColdActPackedBytes);
+
+    if (dim_byte == 0 && head_idx < num_heads && token_idx < encoded_len) {
+        scores[(static_cast<int64_t>(batch_idx) * num_heads + head_idx) * encoded_len + token_idx] = acc;
+    }
+}
+
 template <typename OffsetT>
 __global__ void scores_hot_from_compact_native_tile_hidden_coeffs_int4_kernel(
     const uint8_t* __restrict__ payload_arena,
@@ -873,6 +1173,184 @@ __global__ void scores_hot_from_compact_native_tile_hidden_coeffs_int4_kernel(
 
     if (dim_byte == 0 && head_idx < num_heads && token_idx < encoded_len) {
         scores[static_cast<int64_t>(head_idx) * encoded_len + token_idx] = acc;
+    }
+}
+
+template <int HeadGroup, typename OffsetT>
+__global__ void scores_hot_from_compact_head_tile_hidden_coeffs_int4_kernel(
+    const uint8_t* __restrict__ payload_arena,
+    const OffsetT* __restrict__ payload_offsets,
+    const int32_t* __restrict__ token_chunk_indices,
+    const int32_t* __restrict__ token_local_indices,
+    const int32_t* __restrict__ int4_scale_offsets,
+    const int32_t* __restrict__ int4_min_offsets,
+    const int32_t* __restrict__ int4_payload_offsets,
+    const int32_t* __restrict__ int4_block_ordinals,
+    const float* __restrict__ hidden_coeffs,
+    float* __restrict__ scores,
+    int encoded_len,
+    int hidden_dim,
+    int num_heads,
+    int num_token_blocks,
+    int num_dim_blocks
+) {
+    const int head_group_idx = static_cast<int>(blockIdx.x);
+    const int head_base = head_group_idx * HeadGroup;
+    const int token_tile = static_cast<int>(blockIdx.y);
+    const int tid = static_cast<int>(threadIdx.x);
+    const int token_lane = tid / kNativeHotScoreDimBytes;
+    const int dim_byte = tid % kNativeHotScoreDimBytes;
+    const int token_idx = token_tile * kNativeHotScoreTokenTile + token_lane;
+
+    float acc[HeadGroup];
+#pragma unroll
+    for (int local_head = 0; local_head < HeadGroup; ++local_head) {
+        acc[local_head] = 0.0f;
+    }
+
+    if (token_idx < encoded_len) {
+        const int chunk_idx = token_chunk_indices[token_idx];
+        if (chunk_idx >= 0) {
+            const int local_token = token_local_indices[token_idx];
+            const int token_block = local_token / kBlockSize;
+            const int token_in_block = local_token % kBlockSize;
+            const uint8_t* payload = payload_arena + static_cast<uintptr_t>(payload_offsets[chunk_idx]);
+            const uint8_t* hot_scale = payload + int4_scale_offsets[chunk_idx];
+            const uint8_t* hot_min = payload + int4_min_offsets[chunk_idx];
+            const uint8_t* hot_payload = payload + int4_payload_offsets[chunk_idx];
+            for (int dim_block = 0; dim_block < num_dim_blocks; ++dim_block) {
+                const int ordinal_index = (chunk_idx * num_token_blocks + token_block) * num_dim_blocks + dim_block;
+                const int hot_ordinal = int4_block_ordinals[ordinal_index];
+                if (hot_ordinal < 0) {
+                    continue;
+                }
+                const int dim_base = dim_block * kBlockSize + dim_byte * 2;
+                const uint8_t* block_payload = hot_payload + static_cast<int64_t>(hot_ordinal) * (kBlockSize * kBlockSize / 2);
+                const uint8_t qbyte = swap_q4_nibbles(
+                    block_payload[token_in_block * kNativeHotScoreDimBytes + dim_byte]
+                );
+                const float scale = load_fp16_from_bytes(hot_scale, hot_ordinal * kBlockSize + token_in_block);
+                const float min_val = load_fp16_from_bytes(hot_min, hot_ordinal * kBlockSize + token_in_block);
+                const float q0 = static_cast<float>(qbyte & 0x0F);
+                const float q1 = static_cast<float>((qbyte >> 4) & 0x0F);
+#pragma unroll
+                for (int local_head = 0; local_head < HeadGroup; ++local_head) {
+                    const int head_idx = head_base + local_head;
+                    if (head_idx >= num_heads) {
+                        continue;
+                    }
+                    const float* coeff_row = hidden_coeffs + static_cast<int64_t>(head_idx) * hidden_dim;
+                    const float c0 = coeff_row[dim_base + 0];
+                    const float c1 = coeff_row[dim_base + 1];
+                    acc[local_head] += (c0 * q0 + c1 * q1) / scale + min_val * (c0 + c1);
+                }
+            }
+        }
+    }
+
+    const unsigned mask = __activemask();
+#pragma unroll
+    for (int local_head = 0; local_head < HeadGroup; ++local_head) {
+        float acc_value = acc[local_head];
+        acc_value += __shfl_xor_sync(mask, acc_value, 16, 32);
+        acc_value += __shfl_xor_sync(mask, acc_value, 8, 32);
+        acc_value += __shfl_xor_sync(mask, acc_value, 4, 32);
+        acc_value += __shfl_xor_sync(mask, acc_value, 2, 32);
+        acc_value += __shfl_xor_sync(mask, acc_value, 1, 32);
+        acc[local_head] = acc_value;
+    }
+
+    if (dim_byte == 0 && token_idx < encoded_len) {
+#pragma unroll
+        for (int local_head = 0; local_head < HeadGroup; ++local_head) {
+            const int head_idx = head_base + local_head;
+            if (head_idx < num_heads) {
+                scores[static_cast<int64_t>(head_idx) * encoded_len + token_idx] = acc[local_head];
+            }
+        }
+    }
+}
+
+template <typename OffsetT>
+__global__ void scores_hot_from_compact_native_tile_hidden_coeffs_int4_batch_kernel(
+    const uint8_t* __restrict__ payload_arena,
+    const OffsetT* __restrict__ payload_offsets,
+    const int32_t* __restrict__ token_chunk_indices,
+    const int32_t* __restrict__ token_local_indices,
+    const int32_t* __restrict__ int4_scale_offsets,
+    const int32_t* __restrict__ int4_min_offsets,
+    const int32_t* __restrict__ int4_payload_offsets,
+    const int32_t* __restrict__ int4_block_ordinals,
+    const float* __restrict__ hidden_coeffs,
+    float* __restrict__ scores,
+    int encoded_len,
+    int hidden_dim,
+    int num_heads,
+    int num_chunks,
+    int num_token_blocks,
+    int num_dim_blocks
+) {
+    const int head_idx = static_cast<int>(blockIdx.x);
+    const int token_tile = static_cast<int>(blockIdx.y);
+    const int batch_idx = static_cast<int>(blockIdx.z);
+    const int tid = static_cast<int>(threadIdx.x);
+    const int token_lane = tid / kNativeHotScoreDimBytes;
+    const int dim_byte = tid % kNativeHotScoreDimBytes;
+    const int token_idx = token_tile * kNativeHotScoreTokenTile + token_lane;
+
+    const OffsetT* payload_offsets_b = payload_offsets + static_cast<int64_t>(batch_idx) * num_chunks;
+    const int32_t* token_chunk_indices_b = token_chunk_indices + static_cast<int64_t>(batch_idx) * encoded_len;
+    const int32_t* token_local_indices_b = token_local_indices + static_cast<int64_t>(batch_idx) * encoded_len;
+    const int32_t* int4_scale_offsets_b = int4_scale_offsets + static_cast<int64_t>(batch_idx) * num_chunks;
+    const int32_t* int4_min_offsets_b = int4_min_offsets + static_cast<int64_t>(batch_idx) * num_chunks;
+    const int32_t* int4_payload_offsets_b = int4_payload_offsets + static_cast<int64_t>(batch_idx) * num_chunks;
+    const int32_t* int4_block_ordinals_b = int4_block_ordinals
+        + static_cast<int64_t>(batch_idx) * num_chunks * num_token_blocks * num_dim_blocks;
+    const float* coeff_row = hidden_coeffs
+        + (static_cast<int64_t>(batch_idx) * num_heads + head_idx) * hidden_dim;
+
+    float acc = 0.0f;
+    if (head_idx < num_heads && token_idx < encoded_len) {
+        const int chunk_idx = token_chunk_indices_b[token_idx];
+        if (chunk_idx >= 0) {
+            const int local_token = token_local_indices_b[token_idx];
+            const int token_block = local_token / kBlockSize;
+            const int token_in_block = local_token % kBlockSize;
+            const uint8_t* payload = payload_arena + static_cast<uintptr_t>(payload_offsets_b[chunk_idx]);
+            const uint8_t* hot_scale = payload + int4_scale_offsets_b[chunk_idx];
+            const uint8_t* hot_min = payload + int4_min_offsets_b[chunk_idx];
+            const uint8_t* hot_payload = payload + int4_payload_offsets_b[chunk_idx];
+            for (int dim_block = 0; dim_block < num_dim_blocks; ++dim_block) {
+                const int ordinal_index = (chunk_idx * num_token_blocks + token_block) * num_dim_blocks + dim_block;
+                const int hot_ordinal = int4_block_ordinals_b[ordinal_index];
+                if (hot_ordinal < 0) {
+                    continue;
+                }
+                const int dim_base = dim_block * kBlockSize + dim_byte * 2;
+                const uint8_t* block_payload = hot_payload + static_cast<int64_t>(hot_ordinal) * (kBlockSize * kBlockSize / 2);
+                const uint8_t qbyte = swap_q4_nibbles(
+                    block_payload[token_in_block * kNativeHotScoreDimBytes + dim_byte]
+                );
+                const float scale = load_fp16_from_bytes(hot_scale, hot_ordinal * kBlockSize + token_in_block);
+                const float min_val = load_fp16_from_bytes(hot_min, hot_ordinal * kBlockSize + token_in_block);
+                const float c0 = coeff_row[dim_base + 0];
+                const float c1 = coeff_row[dim_base + 1];
+                const float q0 = static_cast<float>(qbyte & 0x0F);
+                const float q1 = static_cast<float>((qbyte >> 4) & 0x0F);
+                acc += (c0 * q0 + c1 * q1) / scale + min_val * (c0 + c1);
+            }
+        }
+    }
+
+    const unsigned mask = __activemask();
+    acc += __shfl_xor_sync(mask, acc, 16, 32);
+    acc += __shfl_xor_sync(mask, acc, 8, 32);
+    acc += __shfl_xor_sync(mask, acc, 4, 32);
+    acc += __shfl_xor_sync(mask, acc, 2, 32);
+    acc += __shfl_xor_sync(mask, acc, 1, 32);
+
+    if (dim_byte == 0 && head_idx < num_heads && token_idx < encoded_len) {
+        scores[(static_cast<int64_t>(batch_idx) * num_heads + head_idx) * encoded_len + token_idx] = acc;
     }
 }
 
@@ -1818,6 +2296,94 @@ torch::Tensor block_rescue_w4a2_scores_rescue_from_hidden_coeffs_cuda(
     return scores;
 }
 
+torch::Tensor block_rescue_w4a2_scores_rescue_from_hidden_coeffs_batch_cuda(
+    torch::Tensor payload_arena,
+    torch::Tensor payload_offsets,
+    torch::Tensor payload_lengths,
+    torch::Tensor token_chunk_indices,
+    torch::Tensor token_local_indices,
+    torch::Tensor rescue_indices_offsets,
+    torch::Tensor rescue_values_offsets,
+    torch::Tensor int4_scale_offsets,
+    torch::Tensor int4_min_offsets,
+    torch::Tensor int4_payload_offsets,
+    torch::Tensor int2_scale_offsets,
+    torch::Tensor int2_min_offsets,
+    torch::Tensor int2_payload_offsets,
+    torch::Tensor int4_block_ordinals,
+    torch::Tensor int2_block_ordinals,
+    torch::Tensor hidden_coeffs,
+    int64_t hidden_dim,
+    int64_t chunk_tokens,
+    int64_t outlier_k,
+    int64_t encoded_len
+) {
+    const auto meta = validate_block_rescue_metadata_batch_args(
+        payload_arena,
+        payload_offsets,
+        payload_lengths,
+        token_chunk_indices,
+        token_local_indices,
+        rescue_indices_offsets,
+        rescue_values_offsets,
+        int4_scale_offsets,
+        int4_min_offsets,
+        int4_payload_offsets,
+        int2_scale_offsets,
+        int2_min_offsets,
+        int2_payload_offsets,
+        int4_block_ordinals,
+        int2_block_ordinals,
+        hidden_dim,
+        chunk_tokens,
+        encoded_len
+    );
+    (void)outlier_k;
+    validate_hidden_coeffs_batch_args(hidden_coeffs, payload_arena, meta.batch_size, hidden_dim);
+
+    const int64_t num_heads = hidden_coeffs.size(1);
+    auto scores = torch::zeros(
+        {meta.batch_size, num_heads, encoded_len},
+        torch::TensorOptions().device(payload_arena.device()).dtype(torch::kFloat32)
+    );
+
+    const int64_t total = static_cast<int64_t>(meta.batch_size) * num_heads * encoded_len;
+    const dim3 grid(static_cast<unsigned int>((total + kThreads - 1) / kThreads));
+    const c10::cuda::CUDAGuard device_guard(payload_arena.device());
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream(payload_arena.get_device());
+
+    BRW4A2_DISPATCH_PAYLOAD_OFFSETS(payload_offsets, OffsetT, [&]() {
+        scores_rescue_from_hidden_coeffs_batch_kernel<OffsetT><<<grid, kThreads, 0, stream>>>(
+            payload_arena.data_ptr<uint8_t>(),
+            payload_offsets.data_ptr<OffsetT>(),
+            token_chunk_indices.data_ptr<int32_t>(),
+            token_local_indices.data_ptr<int32_t>(),
+            rescue_indices_offsets.data_ptr<int32_t>(),
+            rescue_values_offsets.data_ptr<int32_t>(),
+            int4_scale_offsets.data_ptr<int32_t>(),
+            int4_min_offsets.data_ptr<int32_t>(),
+            int4_payload_offsets.data_ptr<int32_t>(),
+            int2_scale_offsets.data_ptr<int32_t>(),
+            int2_min_offsets.data_ptr<int32_t>(),
+            int2_payload_offsets.data_ptr<int32_t>(),
+            int4_block_ordinals.data_ptr<int32_t>(),
+            int2_block_ordinals.data_ptr<int32_t>(),
+            hidden_coeffs.data_ptr<float>(),
+            scores.data_ptr<float>(),
+            meta.batch_size,
+            static_cast<int>(num_heads),
+            static_cast<int>(encoded_len),
+            static_cast<int>(hidden_dim),
+            meta.num_chunks,
+            meta.num_token_blocks,
+            meta.num_dim_blocks,
+            kRescueK
+        );
+    });
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    return scores;
+}
+
 torch::Tensor block_rescue_w4a2_scores_cold_from_hidden_coeffs_int2_cuda(
     torch::Tensor payload_arena,
     torch::Tensor payload_offsets,
@@ -2076,6 +2642,239 @@ torch::Tensor block_rescue_w4a2_scores_cold_from_compact_native_tile_hidden_coef
     return scores;
 }
 
+torch::Tensor block_rescue_w4a2_scores_cold_from_compact_head_tile_hidden_coeffs_int2_cuda(
+    torch::Tensor payload_arena,
+    torch::Tensor payload_offsets,
+    torch::Tensor payload_lengths,
+    torch::Tensor token_chunk_indices,
+    torch::Tensor token_local_indices,
+    torch::Tensor rescue_indices_offsets,
+    torch::Tensor rescue_values_offsets,
+    torch::Tensor int4_scale_offsets,
+    torch::Tensor int4_min_offsets,
+    torch::Tensor int4_payload_offsets,
+    torch::Tensor int2_scale_offsets,
+    torch::Tensor int2_min_offsets,
+    torch::Tensor int2_payload_offsets,
+    torch::Tensor int4_block_ordinals,
+    torch::Tensor int2_block_ordinals,
+    torch::Tensor hidden_coeffs,
+    int64_t hidden_dim,
+    int64_t chunk_tokens,
+    int64_t outlier_k,
+    int64_t encoded_len,
+    int64_t heads_per_cta
+) {
+    const auto meta = validate_block_rescue_metadata_args(
+        payload_arena,
+        payload_offsets,
+        payload_lengths,
+        token_chunk_indices,
+        token_local_indices,
+        rescue_indices_offsets,
+        rescue_values_offsets,
+        int4_scale_offsets,
+        int4_min_offsets,
+        int4_payload_offsets,
+        int2_scale_offsets,
+        int2_min_offsets,
+        int2_payload_offsets,
+        int4_block_ordinals,
+        int2_block_ordinals,
+        hidden_dim,
+        chunk_tokens,
+        encoded_len
+    );
+    (void)outlier_k;
+    validate_hidden_coeffs_args(hidden_coeffs, payload_arena, hidden_dim);
+    TORCH_CHECK(
+        heads_per_cta == 1 || heads_per_cta == 2 || heads_per_cta == 4 || heads_per_cta == 8,
+        "scores_cold_from_compact_head_tile_hidden_coeffs_int2 expects heads_per_cta in {1,2,4,8}, got ",
+        heads_per_cta
+    );
+
+    const int64_t num_heads = hidden_coeffs.size(0);
+    auto scores = torch::zeros(
+        {num_heads, encoded_len},
+        torch::TensorOptions().device(payload_arena.device()).dtype(torch::kFloat32)
+    );
+
+    const c10::cuda::CUDAGuard device_guard(payload_arena.device());
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream(payload_arena.get_device());
+    const dim3 grid(
+        static_cast<unsigned int>((num_heads + heads_per_cta - 1) / heads_per_cta),
+        static_cast<unsigned int>((encoded_len + kNativeColdScoreTokenTile - 1) / kNativeColdScoreTokenTile)
+    );
+
+    BRW4A2_DISPATCH_PAYLOAD_OFFSETS(payload_offsets, OffsetT, [&]() {
+        switch (heads_per_cta) {
+            case 1:
+                scores_cold_from_compact_head_tile_hidden_coeffs_int2_kernel<1, OffsetT><<<grid, kNativeColdScoreThreads, 0, stream>>>(
+                    payload_arena.data_ptr<uint8_t>(),
+                    payload_offsets.data_ptr<OffsetT>(),
+                    token_chunk_indices.data_ptr<int32_t>(),
+                    token_local_indices.data_ptr<int32_t>(),
+                    int2_scale_offsets.data_ptr<int32_t>(),
+                    int2_min_offsets.data_ptr<int32_t>(),
+                    int2_payload_offsets.data_ptr<int32_t>(),
+                    int2_block_ordinals.data_ptr<int32_t>(),
+                    hidden_coeffs.data_ptr<float>(),
+                    scores.data_ptr<float>(),
+                    static_cast<int>(encoded_len),
+                    static_cast<int>(hidden_dim),
+                    static_cast<int>(num_heads),
+                    meta.num_token_blocks,
+                    meta.num_dim_blocks
+                );
+                break;
+            case 2:
+                scores_cold_from_compact_head_tile_hidden_coeffs_int2_kernel<2, OffsetT><<<grid, kNativeColdScoreThreads, 0, stream>>>(
+                    payload_arena.data_ptr<uint8_t>(),
+                    payload_offsets.data_ptr<OffsetT>(),
+                    token_chunk_indices.data_ptr<int32_t>(),
+                    token_local_indices.data_ptr<int32_t>(),
+                    int2_scale_offsets.data_ptr<int32_t>(),
+                    int2_min_offsets.data_ptr<int32_t>(),
+                    int2_payload_offsets.data_ptr<int32_t>(),
+                    int2_block_ordinals.data_ptr<int32_t>(),
+                    hidden_coeffs.data_ptr<float>(),
+                    scores.data_ptr<float>(),
+                    static_cast<int>(encoded_len),
+                    static_cast<int>(hidden_dim),
+                    static_cast<int>(num_heads),
+                    meta.num_token_blocks,
+                    meta.num_dim_blocks
+                );
+                break;
+            case 4:
+                scores_cold_from_compact_head_tile_hidden_coeffs_int2_kernel<4, OffsetT><<<grid, kNativeColdScoreThreads, 0, stream>>>(
+                    payload_arena.data_ptr<uint8_t>(),
+                    payload_offsets.data_ptr<OffsetT>(),
+                    token_chunk_indices.data_ptr<int32_t>(),
+                    token_local_indices.data_ptr<int32_t>(),
+                    int2_scale_offsets.data_ptr<int32_t>(),
+                    int2_min_offsets.data_ptr<int32_t>(),
+                    int2_payload_offsets.data_ptr<int32_t>(),
+                    int2_block_ordinals.data_ptr<int32_t>(),
+                    hidden_coeffs.data_ptr<float>(),
+                    scores.data_ptr<float>(),
+                    static_cast<int>(encoded_len),
+                    static_cast<int>(hidden_dim),
+                    static_cast<int>(num_heads),
+                    meta.num_token_blocks,
+                    meta.num_dim_blocks
+                );
+                break;
+            case 8:
+                scores_cold_from_compact_head_tile_hidden_coeffs_int2_kernel<8, OffsetT><<<grid, kNativeColdScoreThreads, 0, stream>>>(
+                    payload_arena.data_ptr<uint8_t>(),
+                    payload_offsets.data_ptr<OffsetT>(),
+                    token_chunk_indices.data_ptr<int32_t>(),
+                    token_local_indices.data_ptr<int32_t>(),
+                    int2_scale_offsets.data_ptr<int32_t>(),
+                    int2_min_offsets.data_ptr<int32_t>(),
+                    int2_payload_offsets.data_ptr<int32_t>(),
+                    int2_block_ordinals.data_ptr<int32_t>(),
+                    hidden_coeffs.data_ptr<float>(),
+                    scores.data_ptr<float>(),
+                    static_cast<int>(encoded_len),
+                    static_cast<int>(hidden_dim),
+                    static_cast<int>(num_heads),
+                    meta.num_token_blocks,
+                    meta.num_dim_blocks
+                );
+                break;
+            default:
+                TORCH_CHECK(false, "unsupported heads_per_cta for cold head-tile kernel: ", heads_per_cta);
+        }
+    });
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    return scores;
+}
+
+torch::Tensor block_rescue_w4a2_scores_cold_from_compact_native_tile_hidden_coeffs_int2_batch_cuda(
+    torch::Tensor payload_arena,
+    torch::Tensor payload_offsets,
+    torch::Tensor payload_lengths,
+    torch::Tensor token_chunk_indices,
+    torch::Tensor token_local_indices,
+    torch::Tensor rescue_indices_offsets,
+    torch::Tensor rescue_values_offsets,
+    torch::Tensor int4_scale_offsets,
+    torch::Tensor int4_min_offsets,
+    torch::Tensor int4_payload_offsets,
+    torch::Tensor int2_scale_offsets,
+    torch::Tensor int2_min_offsets,
+    torch::Tensor int2_payload_offsets,
+    torch::Tensor int4_block_ordinals,
+    torch::Tensor int2_block_ordinals,
+    torch::Tensor hidden_coeffs,
+    int64_t hidden_dim,
+    int64_t chunk_tokens,
+    int64_t outlier_k,
+    int64_t encoded_len
+) {
+    const auto meta = validate_block_rescue_metadata_batch_args(
+        payload_arena,
+        payload_offsets,
+        payload_lengths,
+        token_chunk_indices,
+        token_local_indices,
+        rescue_indices_offsets,
+        rescue_values_offsets,
+        int4_scale_offsets,
+        int4_min_offsets,
+        int4_payload_offsets,
+        int2_scale_offsets,
+        int2_min_offsets,
+        int2_payload_offsets,
+        int4_block_ordinals,
+        int2_block_ordinals,
+        hidden_dim,
+        chunk_tokens,
+        encoded_len
+    );
+    (void)outlier_k;
+    validate_hidden_coeffs_batch_args(hidden_coeffs, payload_arena, meta.batch_size, hidden_dim);
+
+    const int64_t num_heads = hidden_coeffs.size(1);
+    auto scores = torch::zeros(
+        {meta.batch_size, num_heads, encoded_len},
+        torch::TensorOptions().device(payload_arena.device()).dtype(torch::kFloat32)
+    );
+
+    const c10::cuda::CUDAGuard device_guard(payload_arena.device());
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream(payload_arena.get_device());
+    const dim3 grid(
+        static_cast<unsigned int>(num_heads),
+        static_cast<unsigned int>((encoded_len + kNativeColdScoreTokenTile - 1) / kNativeColdScoreTokenTile),
+        static_cast<unsigned int>(meta.batch_size)
+    );
+
+    BRW4A2_DISPATCH_PAYLOAD_OFFSETS(payload_offsets, OffsetT, [&]() {
+        scores_cold_from_compact_native_tile_hidden_coeffs_int2_batch_kernel<OffsetT><<<grid, kNativeColdScoreThreads, 0, stream>>>(
+            payload_arena.data_ptr<uint8_t>(),
+            payload_offsets.data_ptr<OffsetT>(),
+            token_chunk_indices.data_ptr<int32_t>(),
+            token_local_indices.data_ptr<int32_t>(),
+            int2_scale_offsets.data_ptr<int32_t>(),
+            int2_min_offsets.data_ptr<int32_t>(),
+            int2_payload_offsets.data_ptr<int32_t>(),
+            int2_block_ordinals.data_ptr<int32_t>(),
+            hidden_coeffs.data_ptr<float>(),
+            scores.data_ptr<float>(),
+            static_cast<int>(encoded_len),
+            static_cast<int>(hidden_dim),
+            static_cast<int>(num_heads),
+            meta.num_chunks,
+            meta.num_token_blocks,
+            meta.num_dim_blocks
+        );
+    });
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    return scores;
+}
+
 torch::Tensor block_rescue_w4a2_scores_hot_from_compact_native_tile_hidden_coeffs_int4_cuda(
     torch::Tensor payload_arena,
     torch::Tensor payload_offsets,
@@ -2149,6 +2948,239 @@ torch::Tensor block_rescue_w4a2_scores_hot_from_compact_native_tile_hidden_coeff
             static_cast<int>(encoded_len),
             static_cast<int>(hidden_dim),
             static_cast<int>(num_heads),
+            meta.num_token_blocks,
+            meta.num_dim_blocks
+        );
+    });
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    return scores;
+}
+
+torch::Tensor block_rescue_w4a2_scores_hot_from_compact_head_tile_hidden_coeffs_int4_cuda(
+    torch::Tensor payload_arena,
+    torch::Tensor payload_offsets,
+    torch::Tensor payload_lengths,
+    torch::Tensor token_chunk_indices,
+    torch::Tensor token_local_indices,
+    torch::Tensor rescue_indices_offsets,
+    torch::Tensor rescue_values_offsets,
+    torch::Tensor int4_scale_offsets,
+    torch::Tensor int4_min_offsets,
+    torch::Tensor int4_payload_offsets,
+    torch::Tensor int2_scale_offsets,
+    torch::Tensor int2_min_offsets,
+    torch::Tensor int2_payload_offsets,
+    torch::Tensor int4_block_ordinals,
+    torch::Tensor int2_block_ordinals,
+    torch::Tensor hidden_coeffs,
+    int64_t hidden_dim,
+    int64_t chunk_tokens,
+    int64_t outlier_k,
+    int64_t encoded_len,
+    int64_t heads_per_cta
+) {
+    const auto meta = validate_block_rescue_metadata_args(
+        payload_arena,
+        payload_offsets,
+        payload_lengths,
+        token_chunk_indices,
+        token_local_indices,
+        rescue_indices_offsets,
+        rescue_values_offsets,
+        int4_scale_offsets,
+        int4_min_offsets,
+        int4_payload_offsets,
+        int2_scale_offsets,
+        int2_min_offsets,
+        int2_payload_offsets,
+        int4_block_ordinals,
+        int2_block_ordinals,
+        hidden_dim,
+        chunk_tokens,
+        encoded_len
+    );
+    (void)outlier_k;
+    validate_hidden_coeffs_args(hidden_coeffs, payload_arena, hidden_dim);
+    TORCH_CHECK(
+        heads_per_cta == 1 || heads_per_cta == 2 || heads_per_cta == 4 || heads_per_cta == 8,
+        "scores_hot_from_compact_head_tile_hidden_coeffs_int4 expects heads_per_cta in {1,2,4,8}, got ",
+        heads_per_cta
+    );
+
+    const int64_t num_heads = hidden_coeffs.size(0);
+    auto scores = torch::zeros(
+        {num_heads, encoded_len},
+        torch::TensorOptions().device(payload_arena.device()).dtype(torch::kFloat32)
+    );
+
+    const c10::cuda::CUDAGuard device_guard(payload_arena.device());
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream(payload_arena.get_device());
+    const dim3 grid(
+        static_cast<unsigned int>((num_heads + heads_per_cta - 1) / heads_per_cta),
+        static_cast<unsigned int>((encoded_len + kNativeHotScoreTokenTile - 1) / kNativeHotScoreTokenTile)
+    );
+
+    BRW4A2_DISPATCH_PAYLOAD_OFFSETS(payload_offsets, OffsetT, [&]() {
+        switch (heads_per_cta) {
+            case 1:
+                scores_hot_from_compact_head_tile_hidden_coeffs_int4_kernel<1, OffsetT><<<grid, kNativeHotScoreThreads, 0, stream>>>(
+                    payload_arena.data_ptr<uint8_t>(),
+                    payload_offsets.data_ptr<OffsetT>(),
+                    token_chunk_indices.data_ptr<int32_t>(),
+                    token_local_indices.data_ptr<int32_t>(),
+                    int4_scale_offsets.data_ptr<int32_t>(),
+                    int4_min_offsets.data_ptr<int32_t>(),
+                    int4_payload_offsets.data_ptr<int32_t>(),
+                    int4_block_ordinals.data_ptr<int32_t>(),
+                    hidden_coeffs.data_ptr<float>(),
+                    scores.data_ptr<float>(),
+                    static_cast<int>(encoded_len),
+                    static_cast<int>(hidden_dim),
+                    static_cast<int>(num_heads),
+                    meta.num_token_blocks,
+                    meta.num_dim_blocks
+                );
+                break;
+            case 2:
+                scores_hot_from_compact_head_tile_hidden_coeffs_int4_kernel<2, OffsetT><<<grid, kNativeHotScoreThreads, 0, stream>>>(
+                    payload_arena.data_ptr<uint8_t>(),
+                    payload_offsets.data_ptr<OffsetT>(),
+                    token_chunk_indices.data_ptr<int32_t>(),
+                    token_local_indices.data_ptr<int32_t>(),
+                    int4_scale_offsets.data_ptr<int32_t>(),
+                    int4_min_offsets.data_ptr<int32_t>(),
+                    int4_payload_offsets.data_ptr<int32_t>(),
+                    int4_block_ordinals.data_ptr<int32_t>(),
+                    hidden_coeffs.data_ptr<float>(),
+                    scores.data_ptr<float>(),
+                    static_cast<int>(encoded_len),
+                    static_cast<int>(hidden_dim),
+                    static_cast<int>(num_heads),
+                    meta.num_token_blocks,
+                    meta.num_dim_blocks
+                );
+                break;
+            case 4:
+                scores_hot_from_compact_head_tile_hidden_coeffs_int4_kernel<4, OffsetT><<<grid, kNativeHotScoreThreads, 0, stream>>>(
+                    payload_arena.data_ptr<uint8_t>(),
+                    payload_offsets.data_ptr<OffsetT>(),
+                    token_chunk_indices.data_ptr<int32_t>(),
+                    token_local_indices.data_ptr<int32_t>(),
+                    int4_scale_offsets.data_ptr<int32_t>(),
+                    int4_min_offsets.data_ptr<int32_t>(),
+                    int4_payload_offsets.data_ptr<int32_t>(),
+                    int4_block_ordinals.data_ptr<int32_t>(),
+                    hidden_coeffs.data_ptr<float>(),
+                    scores.data_ptr<float>(),
+                    static_cast<int>(encoded_len),
+                    static_cast<int>(hidden_dim),
+                    static_cast<int>(num_heads),
+                    meta.num_token_blocks,
+                    meta.num_dim_blocks
+                );
+                break;
+            case 8:
+                scores_hot_from_compact_head_tile_hidden_coeffs_int4_kernel<8, OffsetT><<<grid, kNativeHotScoreThreads, 0, stream>>>(
+                    payload_arena.data_ptr<uint8_t>(),
+                    payload_offsets.data_ptr<OffsetT>(),
+                    token_chunk_indices.data_ptr<int32_t>(),
+                    token_local_indices.data_ptr<int32_t>(),
+                    int4_scale_offsets.data_ptr<int32_t>(),
+                    int4_min_offsets.data_ptr<int32_t>(),
+                    int4_payload_offsets.data_ptr<int32_t>(),
+                    int4_block_ordinals.data_ptr<int32_t>(),
+                    hidden_coeffs.data_ptr<float>(),
+                    scores.data_ptr<float>(),
+                    static_cast<int>(encoded_len),
+                    static_cast<int>(hidden_dim),
+                    static_cast<int>(num_heads),
+                    meta.num_token_blocks,
+                    meta.num_dim_blocks
+                );
+                break;
+            default:
+                TORCH_CHECK(false, "unsupported heads_per_cta for hot head-tile kernel: ", heads_per_cta);
+        }
+    });
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    return scores;
+}
+
+torch::Tensor block_rescue_w4a2_scores_hot_from_compact_native_tile_hidden_coeffs_int4_batch_cuda(
+    torch::Tensor payload_arena,
+    torch::Tensor payload_offsets,
+    torch::Tensor payload_lengths,
+    torch::Tensor token_chunk_indices,
+    torch::Tensor token_local_indices,
+    torch::Tensor rescue_indices_offsets,
+    torch::Tensor rescue_values_offsets,
+    torch::Tensor int4_scale_offsets,
+    torch::Tensor int4_min_offsets,
+    torch::Tensor int4_payload_offsets,
+    torch::Tensor int2_scale_offsets,
+    torch::Tensor int2_min_offsets,
+    torch::Tensor int2_payload_offsets,
+    torch::Tensor int4_block_ordinals,
+    torch::Tensor int2_block_ordinals,
+    torch::Tensor hidden_coeffs,
+    int64_t hidden_dim,
+    int64_t chunk_tokens,
+    int64_t outlier_k,
+    int64_t encoded_len
+) {
+    const auto meta = validate_block_rescue_metadata_batch_args(
+        payload_arena,
+        payload_offsets,
+        payload_lengths,
+        token_chunk_indices,
+        token_local_indices,
+        rescue_indices_offsets,
+        rescue_values_offsets,
+        int4_scale_offsets,
+        int4_min_offsets,
+        int4_payload_offsets,
+        int2_scale_offsets,
+        int2_min_offsets,
+        int2_payload_offsets,
+        int4_block_ordinals,
+        int2_block_ordinals,
+        hidden_dim,
+        chunk_tokens,
+        encoded_len
+    );
+    (void)outlier_k;
+    validate_hidden_coeffs_batch_args(hidden_coeffs, payload_arena, meta.batch_size, hidden_dim);
+
+    const int64_t num_heads = hidden_coeffs.size(1);
+    auto scores = torch::zeros(
+        {meta.batch_size, num_heads, encoded_len},
+        torch::TensorOptions().device(payload_arena.device()).dtype(torch::kFloat32)
+    );
+
+    const c10::cuda::CUDAGuard device_guard(payload_arena.device());
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream(payload_arena.get_device());
+    const dim3 grid(
+        static_cast<unsigned int>(num_heads),
+        static_cast<unsigned int>((encoded_len + kNativeHotScoreTokenTile - 1) / kNativeHotScoreTokenTile),
+        static_cast<unsigned int>(meta.batch_size)
+    );
+
+    BRW4A2_DISPATCH_PAYLOAD_OFFSETS(payload_offsets, OffsetT, [&]() {
+        scores_hot_from_compact_native_tile_hidden_coeffs_int4_batch_kernel<OffsetT><<<grid, kNativeHotScoreThreads, 0, stream>>>(
+            payload_arena.data_ptr<uint8_t>(),
+            payload_offsets.data_ptr<OffsetT>(),
+            token_chunk_indices.data_ptr<int32_t>(),
+            token_local_indices.data_ptr<int32_t>(),
+            int4_scale_offsets.data_ptr<int32_t>(),
+            int4_min_offsets.data_ptr<int32_t>(),
+            int4_payload_offsets.data_ptr<int32_t>(),
+            int4_block_ordinals.data_ptr<int32_t>(),
+            hidden_coeffs.data_ptr<float>(),
+            scores.data_ptr<float>(),
+            static_cast<int>(encoded_len),
+            static_cast<int>(hidden_dim),
+            static_cast<int>(num_heads),
+            meta.num_chunks,
             meta.num_token_blocks,
             meta.num_dim_blocks
         );

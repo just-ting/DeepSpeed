@@ -53,6 +53,16 @@ def build_smoke_prompts(prompt_mode, batch_size):
     if prompt_mode == "default":
         return ["Paris is the capital city of"] * batch_size, [None] * batch_size
 
+    if prompt_mode == "long_default":
+        prompt = (
+            "Paris is the capital city of France, and visitors often describe the city as a center "
+            "for art, history, architecture, food, museums, river walks, public gardens, bookshops, "
+            "cafes, music, fashion, and careful urban design. "
+            "A practical travel note is to plan each day around one neighborhood, leave time for walking, "
+            "and choose a museum visit early in the morning before the busiest afternoon hours. "
+        ) * 3
+        return [prompt] * batch_size, [None] * batch_size
+
     if prompt_mode == "mixed_length":
         prompt_bank = [
             "Paris?",
@@ -79,7 +89,7 @@ def build_smoke_prompts(prompt_mode, batch_size):
 
 
 def validate_smoke_prompt_lengths(prompt_mode, effective_prompt_lens):
-    if prompt_mode == "default":
+    if prompt_mode in {"default", "long_default"}:
         return
 
     unique_prompt_lens = torch.unique(effective_prompt_lens.cpu())

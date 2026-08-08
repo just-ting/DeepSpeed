@@ -52,6 +52,54 @@ __global__ void project_query_wk_hidden_kernel(
     out[linear] = acc;
 }
 
+__global__ void project_query_wk_hidden_batch_kernel(
+    const float* __restrict__ q_batch,
+    const uint8_t* __restrict__ wk_q_packed,
+    const __half* __restrict__ wk_scale,
+    const __half* __restrict__ wk_min,
+    float* __restrict__ out,
+    int batch_size,
+    int num_heads,
+    int num_key_value_heads,
+    int head_dim,
+    int hidden_dim,
+    int wk_group_size,
+    int num_groups,
+    int num_key_value_groups
+) {
+    const int64_t linear = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const int64_t total = static_cast<int64_t>(batch_size) * num_heads * hidden_dim;
+    if (linear >= total) {
+        return;
+    }
+
+    const int64_t heads_hidden = static_cast<int64_t>(num_heads) * hidden_dim;
+    const int batch_idx = static_cast<int>(linear / heads_hidden);
+    const int64_t rem = linear - static_cast<int64_t>(batch_idx) * heads_hidden;
+    const int head_idx = static_cast<int>(rem / hidden_dim);
+    const int hidden_idx = static_cast<int>(rem - static_cast<int64_t>(head_idx) * hidden_dim);
+    const int kv_head_idx = head_idx / num_key_value_groups;
+    const int row_base = kv_head_idx * head_dim;
+    const float* q_row = q_batch + (static_cast<int64_t>(batch_idx) * num_heads + head_idx) * head_dim;
+
+    float acc = 0.0f;
+    for (int d = 0; d < head_dim; ++d) {
+        const int weight_row = row_base + d;
+        const float w = dequant_ds_int4_weight(
+            wk_q_packed,
+            wk_scale,
+            wk_min,
+            weight_row,
+            hidden_idx,
+            hidden_dim,
+            wk_group_size,
+            num_groups
+        );
+        acc += q_row[d] * w;
+    }
+    out[linear] = acc;
+}
+
 __global__ void project_hidden_to_output_ds_int4_kernel(
     const float* __restrict__ hidden,
     const uint8_t* __restrict__ q_packed,
@@ -264,6 +312,72 @@ torch::Tensor block_rescue_w4a2_project_query_wk_hidden_cuda(
         scale_ptr,
         min_ptr,
         out_ptr,
+        static_cast<int>(num_heads),
+        static_cast<int>(num_key_value_heads),
+        static_cast<int>(head_dim),
+        static_cast<int>(hidden_dim),
+        static_cast<int>(wk_group_size),
+        num_groups,
+        num_key_value_groups
+    );
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    return out;
+}
+
+torch::Tensor block_rescue_w4a2_project_query_wk_hidden_batch_cuda(
+    torch::Tensor q_batch,
+    torch::Tensor wk_q_packed,
+    torch::Tensor wk_scale,
+    torch::Tensor wk_min,
+    int64_t hidden_dim,
+    int64_t num_heads,
+    int64_t num_key_value_heads,
+    int64_t head_dim,
+    int64_t wk_group_size
+) {
+    validate_ds_int4_projection_args(
+        wk_q_packed,
+        wk_scale,
+        wk_min,
+        hidden_dim,
+        num_key_value_heads * head_dim,
+        wk_group_size
+    );
+    BRW4A2_CHECK_CUDA(q_batch);
+    BRW4A2_CHECK_CONTIGUOUS(q_batch);
+    TORCH_CHECK(q_batch.dtype() == torch::kFloat16 || q_batch.dtype() == torch::kFloat32, "q_batch must be fp16 or fp32");
+    TORCH_CHECK(q_batch.dim() == 3, "q_batch must be [batch_size, num_heads, head_dim]");
+    TORCH_CHECK(q_batch.size(1) == num_heads, "q_batch num_heads mismatch");
+    TORCH_CHECK(q_batch.size(2) == head_dim, "q_batch head_dim mismatch");
+    TORCH_CHECK(num_heads % num_key_value_heads == 0, "num_heads must be divisible by num_key_value_heads");
+
+    const int64_t batch_size = q_batch.size(0);
+    auto q_f32 = q_batch.to(torch::kFloat32).contiguous();
+    auto out = torch::zeros(
+        {batch_size, num_heads, hidden_dim},
+        torch::TensorOptions().device(q_batch.device()).dtype(torch::kFloat32)
+    );
+
+    const int num_groups = static_cast<int>(hidden_dim / wk_group_size);
+    const int num_key_value_groups = static_cast<int>(num_heads / num_key_value_heads);
+    const int64_t total = batch_size * num_heads * hidden_dim;
+    const dim3 grid(static_cast<unsigned int>((total + kThreads - 1) / kThreads));
+
+    const c10::cuda::CUDAGuard device_guard(q_batch.device());
+    auto* q_ptr = q_f32.data_ptr<float>();
+    auto* q_packed_ptr = wk_q_packed.data_ptr<uint8_t>();
+    auto* scale_ptr = reinterpret_cast<const __half*>(wk_scale.data_ptr<at::Half>());
+    auto* min_ptr = reinterpret_cast<const __half*>(wk_min.data_ptr<at::Half>());
+    auto* out_ptr = out.data_ptr<float>();
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream(q_batch.get_device());
+
+    project_query_wk_hidden_batch_kernel<<<grid, kThreads, 0, stream>>>(
+        q_ptr,
+        q_packed_ptr,
+        scale_ptr,
+        min_ptr,
+        out_ptr,
+        static_cast<int>(batch_size),
         static_cast<int>(num_heads),
         static_cast<int>(num_key_value_heads),
         static_cast<int>(head_dim),

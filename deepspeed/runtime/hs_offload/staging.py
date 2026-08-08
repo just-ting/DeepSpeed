@@ -1,8 +1,9 @@
 import torch
 from dataclasses import dataclass
-from typing import Dict, List, Optional, Set, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 from deepspeed.accelerator import get_accelerator
 from .hidden_store import LayerPastHiddens
+from .anchor_delta import ANCHOR_DELTA_INT4_CODEC_NAME
 from .profiler import enabled as hs_profile_enabled
 from .profiler import nvtx_range
 
@@ -12,6 +13,7 @@ class StageSlot:
     buffer: torch.Tensor
     ready_event: torch.cuda.Event
     active_tail_buffer: Optional[torch.Tensor] = None
+    consumer_event: Optional[torch.cuda.Event] = None
 
     def numel(self) -> int:
         total = self.buffer.numel()
@@ -37,6 +39,25 @@ class StagedCompressedChunk:
     payload_arena: Optional[torch.Tensor] = None
     payload_offset: int = 0
     payload_owner_key: Optional[object] = None
+    codec_metadata: Optional[Dict[str, Any]] = None
+    anchor_payload: Optional[torch.Tensor] = None
+    anchor_actual_bytes: int = 0
+    anchor_layer_idx: int = -1
+    anchor_global_block_id: int = 0
+    anchor_codec_metadata: Optional[Dict[str, Any]] = None
+
+@dataclass
+class AnchorDeltaPastView:
+    layer_idx: int
+    anchor_layer_idx: int
+    chunks_by_batch: List[List[StagedCompressedChunk]]
+    active_tail_gpu: Optional[torch.Tensor]
+    active_tail_lens: Optional[torch.Tensor]
+    past_lens: torch.Tensor
+    total_flushed_tokens: int
+    total_pending_tokens: int
+    block_size: int
+    hidden_dim: int
 
 @dataclass
 class CompressedPastView:
@@ -54,6 +75,7 @@ class CompressedPastView:
     token_starts_by_batch: Optional[List[torch.Tensor]] = None
     token_lens_by_batch: Optional[List[torch.Tensor]] = None
     encoded_lens_by_batch: Optional[List[int]] = None
+    anchor_delta: Optional[AnchorDeltaPastView] = None
 
     @property
     def max_past_len(self) -> int:
@@ -63,13 +85,36 @@ class CompressedPastView:
     def encoded_chunk_count(self) -> int:
         return sum(len(chunks) for chunks in self.chunks_by_batch)
 
+
+@dataclass
+class QBCLERPPastView:
+    """compressed_past payload for qbclerp's compressed-only restore (decode_hidden=False).
+
+    Unlike CompressedPastView (chunk-based, anchor_delta-shaped), qbclerp's
+    cache is a single arena shared across all layers (``qbclerp_cache``,
+    analogous to ASH's ``ash_static_layout``) plus a per-layer uncompressed
+    tail (``active_blocks_gpu``/``active_block_lens``, §1.2 of
+    QBCLERP_FUSE_PLAN.md) -- there is no chunk list to carry, so this is its
+    own small view rather than a CompressedPastView variant.
+    """
+    layer_idx: int
+    qbclerp_cache: Any
+    active_blocks_gpu: Optional[torch.Tensor]
+    active_block_lens: Optional[torch.Tensor]
+    past_lens: torch.Tensor
+
+    @property
+    def max_past_len(self) -> int:
+        return int(self.past_lens.max().item()) if self.past_lens.numel() > 0 else 0
+
+
 @dataclass
 class StagedRestore:
     layer_idx: int
     slot_idx: int
     restored_hidden: Optional[torch.Tensor]
     past_lens: torch.Tensor
-    compressed_past: Optional[CompressedPastView] = None
+    compressed_past: Optional[Any] = None  # CompressedPastView, QBCLERPPastView, or codec-specific
 
     @property
     def max_past_len(self) -> int:
@@ -277,6 +322,7 @@ class GPUStageManager:
                 payload_arena=getattr(chunk, "payload_arena", None),
                 payload_offset=int(getattr(chunk, "payload_offset", 0) or 0),
                 payload_owner_key=getattr(chunk, "payload_owner_key", None),
+                codec_metadata=getattr(chunk, "codec_metadata", None),
             )
             self._compressed_view_chunk_count += 1
             self._compressed_view_payload_bytes += int(payload_gpu.numel() * payload_gpu.element_size())
@@ -285,6 +331,105 @@ class GPUStageManager:
 
         return decoded, compressed_chunk
     
+    @staticmethod
+    def _is_anchor_delta_codec(codec) -> bool:
+        return str(getattr(codec, "codec_name", type(codec).__name__)) == ANCHOR_DELTA_INT4_CODEC_NAME
+
+    @staticmethod
+    def _anchor_delta_metadata_dict(meta) -> Dict[str, Any]:
+        if hasattr(meta, "to_dict"):
+            return meta.to_dict()
+        if isinstance(meta, dict):
+            return dict(meta)
+        return {}
+
+    def _restore_anchor_delta_encoded_chunk_with_compressed_view(
+        self,
+        chunk,
+        fallback_layer_idx: int,
+        batch_idx: int,
+        token_start: int,
+        local_block_id: int,
+        logical_chunks_by_layer: Optional[Dict[int, List[List]]],
+        codec,
+        decode_hidden: bool = True,
+    ) -> Tuple[Optional[torch.Tensor], Optional[StagedCompressedChunk]]:
+        payload_gpu, _ = self._stage_encoded_payload_to_gpu(chunk, fallback_layer_idx)
+        meta = codec.payload_metadata(payload_gpu)
+        meta_dict = self._anchor_delta_metadata_dict(meta)
+        token_len = int(meta.token_count)
+        decoded = None
+        anchor_payload_gpu = None
+        anchor_actual_bytes = 0
+        anchor_layer_idx = int(meta.ref_layer_idx)
+        anchor_global_block_id = 0
+        anchor_codec_metadata = None
+        anchor_hidden = None
+
+        if bool(meta.is_anchor):
+            anchor_layer_idx = int(meta.layer_idx)
+            if decode_hidden:
+                decoded = codec.decode(payload_gpu, None, int(meta.layer_idx), int(chunk.global_block_id))
+                token_len = int(decoded.size(0))
+        else:
+            ref_chunk = self._logical_chunk_for(
+                logical_chunks_by_layer,
+                int(meta.ref_layer_idx),
+                batch_idx,
+                local_block_id,
+            )
+            if ref_chunk is None:
+                raise RuntimeError(
+                    "[AnchorDeltaInt4] Staging could not find anchor chunk for delta decode: "
+                    f"layer={fallback_layer_idx}, ref_layer={meta.ref_layer_idx}, "
+                    f"batch={batch_idx}, block={local_block_id}."
+                )
+            if self._chunk_kind(ref_chunk) != "encoded":
+                raise RuntimeError(
+                    "[AnchorDeltaInt4] Anchor reference chunk must be encoded, got "
+                    f"kind={self._chunk_kind(ref_chunk)!r}, ref_layer={meta.ref_layer_idx}, "
+                    f"batch={batch_idx}, block={local_block_id}."
+                )
+            anchor_payload_gpu, _ = self._stage_encoded_payload_to_gpu(ref_chunk, int(meta.ref_layer_idx))
+            anchor_actual_bytes = int(getattr(ref_chunk, "actual_bytes", anchor_payload_gpu.numel()))
+            anchor_layer_idx = int(meta.ref_layer_idx)
+            anchor_global_block_id = int(ref_chunk.global_block_id)
+            anchor_codec_metadata = getattr(ref_chunk, "codec_metadata", None)
+            if decode_hidden:
+                anchor_hidden = codec.decode(anchor_payload_gpu, None, int(meta.ref_layer_idx), int(ref_chunk.global_block_id))
+                decoded = codec.decode(payload_gpu, anchor_hidden, int(meta.layer_idx), int(chunk.global_block_id))
+                token_len = int(decoded.size(0))
+
+        compressed_chunk = None
+        if self.compressed_staging:
+            compressed_chunk = StagedCompressedChunk(
+                batch_idx=int(batch_idx),
+                token_start=int(token_start),
+                token_len=int(token_len),
+                payload=payload_gpu,
+                actual_bytes=int(getattr(chunk, "actual_bytes", payload_gpu.numel())),
+                anchor=anchor_hidden,
+                requested_layer_idx=int(fallback_layer_idx),
+                source_layer_idx=int(getattr(chunk, "source_layer_idx", fallback_layer_idx)),
+                global_block_id=int(chunk.global_block_id),
+                chunk_kind=self._chunk_kind(chunk),
+                payload_arena=getattr(chunk, "payload_arena", None),
+                payload_offset=int(getattr(chunk, "payload_offset", 0) or 0),
+                payload_owner_key=getattr(chunk, "payload_owner_key", None),
+                codec_metadata=meta_dict,
+                anchor_payload=anchor_payload_gpu,
+                anchor_actual_bytes=int(anchor_actual_bytes),
+                anchor_layer_idx=int(anchor_layer_idx),
+                anchor_global_block_id=int(anchor_global_block_id),
+                anchor_codec_metadata=anchor_codec_metadata,
+            )
+            self._compressed_view_chunk_count += 1
+            self._compressed_view_payload_bytes += int(payload_gpu.numel() * payload_gpu.element_size())
+            if anchor_payload_gpu is not None:
+                self._compressed_view_payload_bytes += int(anchor_payload_gpu.numel() * anchor_payload_gpu.element_size())
+
+        return decoded, compressed_chunk
+
     def _stage_encoded_payload_to_gpu(self, chunk, fallback_layer_idx: int):
         chunk_id = getattr(chunk, "global_block_id", "na")
 
@@ -413,6 +558,17 @@ class GPUStageManager:
             chunk_kind = self._chunk_kind(chunk)
 
             if chunk_kind == "encoded":
+                if self._is_anchor_delta_codec(codec):
+                    return self._restore_anchor_delta_encoded_chunk_with_compressed_view(
+                        chunk=chunk,
+                        fallback_layer_idx=layer_idx,
+                        batch_idx=batch_idx,
+                        token_start=token_start,
+                        local_block_id=local_block_id,
+                        logical_chunks_by_layer=logical_chunks_by_layer,
+                        codec=codec,
+                        decode_hidden=decode_hidden,
+                    )
                 return self._restore_encoded_chunk_with_compressed_view(
                     chunk=chunk,
                     fallback_layer_idx=layer_idx,
@@ -480,6 +636,9 @@ class GPUStageManager:
         slot_idx = self.current_slot_idx % len(self.slots)
         self.current_slot_idx += 1
         slot = self.slots[slot_idx]
+        if slot.consumer_event is not None:
+            self.restore_stream.wait_event(slot.consumer_event)
+            slot.consumer_event = None
         out_buffer = slot.buffer
         layer_idx = int(past_hiddens.layer_idx)
         max_past_len = past_hiddens.max_past_len
@@ -500,6 +659,301 @@ class GPUStageManager:
             self._full_hidden_restore_count += 1
         else:
             self._compressed_only_restore_count += 1
+
+        if getattr(past_hiddens, "qbclerp_cache", None) is not None:
+            if not decode_hidden:
+                # Fused-kernel / compressed-only path (§6 of QBCLERP_FUSE_PLAN.md):
+                # skip the dequant+LERP decode entirely and hand back the cache/arena
+                # handle + this layer's uncompressed tail; the fused kernel does its
+                # own dequant+LERP+projection, so materializing full hidden here would
+                # be pure waste.
+                with nvtx_range(f"HS_RESTORE_QBCLERP_COMPRESSED_ONLY_L{layer_idx}_S{int(slot_idx)}"):
+                    self._record_start(restore_events, self.restore_stream)
+                    slot.ready_event.record(self.restore_stream)
+                    self._record_end(restore_events, self.restore_stream, self._restore_event_pairs)
+                return StagedRestore(
+                    layer_idx=past_hiddens.layer_idx,
+                    slot_idx=slot_idx,
+                    restored_hidden=None,
+                    past_lens=past_hiddens.past_lens.clone(),
+                    compressed_past=QBCLERPPastView(
+                        layer_idx=past_hiddens.layer_idx,
+                        qbclerp_cache=past_hiddens.qbclerp_cache,
+                        active_blocks_gpu=past_hiddens.active_blocks_gpu,
+                        active_block_lens=past_hiddens.active_block_lens,
+                        past_lens=past_hiddens.past_lens.clone(),
+                    ),
+                )
+            from .qbclerp import qbclerp_decode_layer
+
+            encoded_len = int(past_hiddens.qbclerp_cache.seq_len)
+            with torch.cuda.stream(self.restore_stream), nvtx_range(f"HS_RESTORE_QBCLERP_L{layer_idx}_S{int(slot_idx)}"):
+                self._record_start(restore_events, self.restore_stream)
+                decode_events = self._timing_pair()
+                self._record_start(decode_events, self.restore_stream)
+                decoded = qbclerp_decode_layer(
+                    past_hiddens.qbclerp_cache,
+                    layer_idx,
+                    output_dtype=self.config.store_dtype,
+                )
+                self._record_end(decode_events, self.restore_stream, self._decode_event_pairs)
+                if tuple(decoded.shape) != (batch_size, encoded_len, self.hidden_dim):
+                    raise RuntimeError(
+                        "[QBCLERP] Decoded prefix shape does not match cache metadata: "
+                        f"decoded={tuple(decoded.shape)}, expected={(batch_size, encoded_len, self.hidden_dim)}."
+                    )
+                if hasattr(codec, "record_qbclerp_decode_layer"):
+                    codec.record_qbclerp_decode_layer()
+                self._decoded_block_count += 1
+                self._full_hidden_decode_block_count += 1
+
+                if encoded_len > 0:
+                    slot_copy_events = self._timing_pair()
+                    self._record_start(slot_copy_events, self.restore_stream)
+                    out_buffer[:, :encoded_len].copy_(decoded, non_blocking=True)
+                    self._record_end(slot_copy_events, self.restore_stream, self._slot_copy_event_pairs)
+
+                active_lens = past_hiddens.active_block_lens
+                if active_lens is not None and active_lens.numel() != batch_size:
+                    raise RuntimeError(
+                        "[QBCLERP] Active-tail batch layout does not match restore batch size: "
+                        f"{active_lens.numel()} != {batch_size}."
+                    )
+                has_active_tail = active_lens is not None and bool(torch.any(active_lens > 0).item())
+                active_copy_events = self._timing_pair() if has_active_tail else None
+                if active_copy_events is not None:
+                    self._record_start(active_copy_events, self.restore_stream)
+                for batch_idx in range(batch_size):
+                    active_len = int(active_lens[batch_idx].item()) if active_lens is not None else 0
+                    copied_len = encoded_len
+                    if active_len > 0:
+                        if past_hiddens.active_blocks_gpu is None:
+                            raise RuntimeError(f"[QBCLERP] Active FP16 tail is missing for batch {batch_idx}.")
+                        active_tail_src = past_hiddens.active_blocks_gpu[batch_idx, :active_len]
+                        out_buffer[batch_idx, encoded_len:encoded_len + active_len].copy_(
+                            active_tail_src,
+                            non_blocking=True,
+                        )
+                        self._active_tail_copy_bytes += self._tensor_nbytes(active_tail_src)
+                        copied_len += active_len
+                    expected_len = int(past_hiddens.past_lens[batch_idx].item())
+                    if copied_len != expected_len:
+                        raise RuntimeError(
+                            "[QBCLERP] Restored prefix plus active tail does not match past_lens: "
+                            f"batch={batch_idx}, copied={copied_len}, expected={expected_len}, "
+                            f"encoded={encoded_len}, active={active_len}."
+                        )
+                if active_copy_events is not None:
+                    self._record_end(
+                        active_copy_events,
+                        self.restore_stream,
+                        self._active_tail_copy_event_pairs,
+                    )
+                slot.ready_event.record(self.restore_stream)
+                self._record_end(restore_events, self.restore_stream, self._restore_event_pairs)
+
+            return StagedRestore(
+                layer_idx=past_hiddens.layer_idx,
+                slot_idx=slot_idx,
+                restored_hidden=out_buffer[:, :max_past_len],
+                past_lens=past_hiddens.past_lens.clone(),
+                compressed_past=None,
+            )
+
+        if getattr(past_hiddens, "qbc_cache", None) is not None:
+            if not decode_hidden:
+                raise RuntimeError("[QBC] compressed-only restore is not supported; use rebuild decode.")
+            from .qbc import qbc_decode_layer
+
+            encoded_len = int(past_hiddens.qbc_cache.seq_len)
+            with torch.cuda.stream(self.restore_stream), nvtx_range(f"HS_RESTORE_QBC_L{layer_idx}_S{int(slot_idx)}"):
+                self._record_start(restore_events, self.restore_stream)
+                decode_events = self._timing_pair()
+                self._record_start(decode_events, self.restore_stream)
+                decoded = qbc_decode_layer(
+                    past_hiddens.qbc_cache,
+                    layer_idx,
+                    output_dtype=self.config.store_dtype,
+                )
+                self._record_end(decode_events, self.restore_stream, self._decode_event_pairs)
+                if tuple(decoded.shape) != (batch_size, encoded_len, self.hidden_dim):
+                    raise RuntimeError(
+                        "[QBC] Decoded prefix shape does not match cache metadata: "
+                        f"decoded={tuple(decoded.shape)}, expected={(batch_size, encoded_len, self.hidden_dim)}."
+                    )
+                if hasattr(codec, "record_qbc_decode_layer"):
+                    codec.record_qbc_decode_layer()
+                self._decoded_block_count += 1
+                self._full_hidden_decode_block_count += 1
+
+                if encoded_len > 0:
+                    slot_copy_events = self._timing_pair()
+                    self._record_start(slot_copy_events, self.restore_stream)
+                    out_buffer[:, :encoded_len].copy_(decoded, non_blocking=True)
+                    self._record_end(slot_copy_events, self.restore_stream, self._slot_copy_event_pairs)
+
+                active_lens = past_hiddens.active_block_lens
+                if active_lens is not None and active_lens.numel() != batch_size:
+                    raise RuntimeError(
+                        "[QBC] Active-tail batch layout does not match restore batch size: "
+                        f"{active_lens.numel()} != {batch_size}."
+                    )
+                has_active_tail = active_lens is not None and bool(torch.any(active_lens > 0).item())
+                active_copy_events = self._timing_pair() if has_active_tail else None
+                if active_copy_events is not None:
+                    self._record_start(active_copy_events, self.restore_stream)
+                for batch_idx in range(batch_size):
+                    active_len = int(active_lens[batch_idx].item()) if active_lens is not None else 0
+                    copied_len = encoded_len
+                    if active_len > 0:
+                        if past_hiddens.active_blocks_gpu is None:
+                            raise RuntimeError(f"[QBC] Active FP16 tail is missing for batch {batch_idx}.")
+                        active_tail_src = past_hiddens.active_blocks_gpu[batch_idx, :active_len]
+                        out_buffer[batch_idx, encoded_len:encoded_len + active_len].copy_(
+                            active_tail_src,
+                            non_blocking=True,
+                        )
+                        self._active_tail_copy_bytes += self._tensor_nbytes(active_tail_src)
+                        copied_len += active_len
+                    expected_len = int(past_hiddens.past_lens[batch_idx].item())
+                    if copied_len != expected_len:
+                        raise RuntimeError(
+                            "[QBC] Restored prefix plus active tail does not match past_lens: "
+                            f"batch={batch_idx}, copied={copied_len}, expected={expected_len}, "
+                            f"encoded={encoded_len}, active={active_len}."
+                        )
+                if active_copy_events is not None:
+                    self._record_end(
+                        active_copy_events,
+                        self.restore_stream,
+                        self._active_tail_copy_event_pairs,
+                    )
+                slot.ready_event.record(self.restore_stream)
+                self._record_end(restore_events, self.restore_stream, self._restore_event_pairs)
+
+            return StagedRestore(
+                layer_idx=past_hiddens.layer_idx,
+                slot_idx=slot_idx,
+                restored_hidden=out_buffer[:, :max_past_len],
+                past_lens=past_hiddens.past_lens.clone(),
+                compressed_past=None,
+            )
+
+        if past_hiddens.qbi_cache is not None:
+            if not decode_hidden:
+                raise RuntimeError("[QBI] compressed-only restore is not supported; use rebuild decode.")
+            from .qbi import qbi_decode_layer
+
+            encoded_len = int(past_hiddens.qbi_cache.seq_len)
+            with torch.cuda.stream(self.restore_stream), nvtx_range(f"HS_RESTORE_QBI_L{layer_idx}_S{int(slot_idx)}"):
+                self._record_start(restore_events, self.restore_stream)
+                decode_events = self._timing_pair()
+                self._record_start(decode_events, self.restore_stream)
+                decoded = qbi_decode_layer(
+                    past_hiddens.qbi_cache,
+                    layer_idx,
+                    output_dtype=self.config.store_dtype,
+                )
+                self._record_end(decode_events, self.restore_stream, self._decode_event_pairs)
+                if tuple(decoded.shape) != (batch_size, encoded_len, self.hidden_dim):
+                    raise RuntimeError(
+                        "[QBI] Decoded prefix shape does not match cache metadata: "
+                        f"decoded={tuple(decoded.shape)}, expected={(batch_size, encoded_len, self.hidden_dim)}."
+                    )
+                if hasattr(codec, "record_qbi_decode_layer"):
+                    codec.record_qbi_decode_layer()
+                self._decoded_block_count += 1
+                self._full_hidden_decode_block_count += 1
+
+                if encoded_len > 0:
+                    slot_copy_events = self._timing_pair()
+                    self._record_start(slot_copy_events, self.restore_stream)
+                    out_buffer[:, :encoded_len].copy_(decoded, non_blocking=True)
+                    self._record_end(slot_copy_events, self.restore_stream, self._slot_copy_event_pairs)
+
+                active_lens = past_hiddens.active_block_lens
+                if active_lens is not None and active_lens.numel() != batch_size:
+                    raise RuntimeError(
+                        "[QBI] Active-tail batch layout does not match restore batch size: "
+                        f"{active_lens.numel()} != {batch_size}."
+                    )
+                has_active_tail = active_lens is not None and bool(torch.any(active_lens > 0).item())
+                active_copy_events = self._timing_pair() if has_active_tail else None
+                if active_copy_events is not None:
+                    self._record_start(active_copy_events, self.restore_stream)
+                for batch_idx in range(batch_size):
+                    active_len = int(active_lens[batch_idx].item()) if active_lens is not None else 0
+                    copied_len = encoded_len
+                    if active_len > 0:
+                        if past_hiddens.active_blocks_gpu is None:
+                            raise RuntimeError(
+                                f"[QBI] Active FP16 tail is missing for batch {batch_idx}."
+                            )
+                        active_tail_src = past_hiddens.active_blocks_gpu[batch_idx, :active_len]
+                        out_buffer[batch_idx, encoded_len:encoded_len + active_len].copy_(
+                            active_tail_src,
+                            non_blocking=True,
+                        )
+                        self._active_tail_copy_bytes += self._tensor_nbytes(active_tail_src)
+                        copied_len += active_len
+                    expected_len = int(past_hiddens.past_lens[batch_idx].item())
+                    if copied_len != expected_len:
+                        raise RuntimeError(
+                            "[QBI] Restored prefix plus active tail does not match past_lens: "
+                            f"batch={batch_idx}, copied={copied_len}, expected={expected_len}, "
+                            f"encoded={encoded_len}, active={active_len}."
+                        )
+                if active_copy_events is not None:
+                    self._record_end(
+                        active_copy_events,
+                        self.restore_stream,
+                        self._active_tail_copy_event_pairs,
+                    )
+                slot.ready_event.record(self.restore_stream)
+                self._record_end(restore_events, self.restore_stream, self._restore_event_pairs)
+
+            return StagedRestore(
+                layer_idx=past_hiddens.layer_idx,
+                slot_idx=slot_idx,
+                restored_hidden=out_buffer[:, :max_past_len],
+                past_lens=past_hiddens.past_lens.clone(),
+                compressed_past=None,
+            )
+
+        if past_hiddens.ash_static_layout is not None:
+            if not decode_hidden:
+                raise RuntimeError("[ASHStaticLayout] compressed-only restore is not supported for adaptive_shared_hidden_int4 static layout.")
+            from .ash_static import ash_static_decode_layer
+
+            with torch.cuda.stream(self.restore_stream), nvtx_range(f"HS_RESTORE_ASH_STATIC_L{layer_idx}_S{int(slot_idx)}"):
+                self._record_start(restore_events, self.restore_stream)
+                decode_events = self._timing_pair()
+                self._record_start(decode_events, self.restore_stream)
+                decoded = ash_static_decode_layer(
+                    past_hiddens.ash_static_layout,
+                    layer_idx,
+                    use_cuda=True,
+                    output_dtype=self.config.store_dtype,
+                )
+                self._record_end(decode_events, self.restore_stream, self._decode_event_pairs)
+                if hasattr(codec, "record_ash_static_decode_layer"):
+                    codec.record_ash_static_decode_layer()
+                self._decoded_block_count += 1
+                self._full_hidden_decode_block_count += 1
+                slot_copy_events = self._timing_pair()
+                self._record_start(slot_copy_events, self.restore_stream)
+                out_buffer[:, :max_past_len].copy_(decoded[:, :max_past_len], non_blocking=True)
+                self._record_end(slot_copy_events, self.restore_stream, self._slot_copy_event_pairs)
+                slot.ready_event.record(self.restore_stream)
+                self._record_end(restore_events, self.restore_stream, self._restore_event_pairs)
+
+            return StagedRestore(
+                layer_idx=past_hiddens.layer_idx,
+                slot_idx=slot_idx,
+                restored_hidden=out_buffer[:, :max_past_len],
+                past_lens=past_hiddens.past_lens.clone(),
+                compressed_past=None,
+            )
 
         with torch.cuda.stream(self.restore_stream), nvtx_range(f"HS_RESTORE_TOTAL_L{layer_idx}_S{int(slot_idx)}"):
             self._record_start(restore_events, self.restore_stream)
@@ -615,6 +1069,38 @@ class GPUStageManager:
                         token_lens_by_batch.append(batch_token_lens)
                         encoded_lens_by_batch.append(int(batch_encoded_len))
 
+                anchor_delta_view = None
+                if str(codec_name) == ANCHOR_DELTA_INT4_CODEC_NAME:
+                    current_layer_idx = int(past_hiddens.layer_idx)
+                    if hasattr(codec, "is_anchor_layer") and codec.is_anchor_layer(current_layer_idx):
+                        anchor_layer_idx = current_layer_idx
+                    elif hasattr(codec, "ref_layer_idx"):
+                        anchor_layer_idx = int(codec.ref_layer_idx(current_layer_idx))
+                    else:
+                        anchor_layer_idx = -1
+                    total_flushed_tokens = sum(
+                        int(chunk.token_len)
+                        for batch_chunks in compressed_chunks_by_batch
+                        for chunk in batch_chunks
+                    )
+                    total_pending_tokens = (
+                        int(active_tail_lens.sum().item())
+                        if active_tail_lens is not None and active_tail_lens.numel() > 0
+                        else 0
+                    )
+                    anchor_delta_view = AnchorDeltaPastView(
+                        layer_idx=current_layer_idx,
+                        anchor_layer_idx=int(anchor_layer_idx),
+                        chunks_by_batch=compressed_chunks_by_batch,
+                        active_tail_gpu=slot.active_tail_buffer,
+                        active_tail_lens=active_tail_lens,
+                        past_lens=past_hiddens.past_lens.clone(),
+                        total_flushed_tokens=int(total_flushed_tokens),
+                        total_pending_tokens=int(total_pending_tokens),
+                        block_size=int(getattr(self.config, "block_size", getattr(codec, "chunk_tokens", 0))),
+                        hidden_dim=int(self.hidden_dim),
+                    )
+
                 compressed_past = CompressedPastView(
                     layer_idx=int(past_hiddens.layer_idx),
                     chunks_by_batch=compressed_chunks_by_batch,
@@ -638,6 +1124,7 @@ class GPUStageManager:
                     token_starts_by_batch=token_starts_by_batch,
                     token_lens_by_batch=token_lens_by_batch,
                     encoded_lens_by_batch=encoded_lens_by_batch,
+                    anchor_delta=anchor_delta_view,
                 )
                 self._compressed_view_count += 1
 
@@ -651,6 +1138,13 @@ class GPUStageManager:
             past_lens=past_hiddens.past_lens.clone(),
             compressed_past=compressed_past,
         )
+
+    def mark_slot_consumer_event(self, slot_idx: int, event: Optional[torch.cuda.Event]) -> None:
+        if event is None:
+            return
+        if slot_idx < 0 or slot_idx >= len(self.slots):
+            raise ValueError(f"[HSOffload] Invalid staging slot index: {slot_idx}.")
+        self.slots[int(slot_idx)].consumer_event = event
     
     def sync_compute_stream(self, slot_idx: int):
         """
@@ -666,6 +1160,8 @@ class GPUStageManager:
 
     def reset(self):
         self.restore_stream.synchronize()
+        for slot in self.slots:
+            slot.consumer_event = None
         self.current_slot_idx = 0
 
     def decompression_time_seconds(self) -> float:

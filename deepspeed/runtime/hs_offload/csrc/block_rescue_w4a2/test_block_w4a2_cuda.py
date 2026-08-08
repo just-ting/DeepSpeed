@@ -1,4 +1,5 @@
 import argparse
+import math
 from collections import OrderedDict
 import os
 import subprocess
@@ -54,6 +55,21 @@ REQUIRED_VALUE_BREAKDOWN_KEYS = (
     "value_wv_projection_ms",
     "value_output_format_ms",
     "value_other_ms",
+)
+
+REQUIRED_ROPE_SCORE_BREAKDOWN_KEYS = (
+    "score_total_ms",
+    "score_validate_ms",
+    "block_w4a2_rope_score_reference_qhead_ms",
+    "block_w4a2_rope_score_kvhead_tile_ms",
+    "block_w4a2_rope_score_rope_packed_coeff_head_tile_ms",
+    "block_w4a2_rope_score_rope_packed_coeff_head_tile_v2_ms",
+    "block_w4a2_rope_score_rope_packed_coeff_head_tile_v2b_ms",
+    "block_w4a2_rope_score_backend",
+    "q_rope_prepare_ms",
+    "wk_dequant_or_tile_ms",
+    "hidden_tile_decode_ms",
+    "rescue_correction_ms",
 )
 
 
@@ -112,6 +128,37 @@ def _metrics(new: torch.Tensor, ref: torch.Tensor):
         "cosine": cosine,
         "relative_error": rel_error,
     }
+
+
+def _benchmark_cuda_call_ms(fn, *, warmup: int = 8, iters: int = 25) -> float:
+    for _ in range(max(0, int(warmup))):
+        fn()
+    torch.cuda.synchronize()
+    start = torch.cuda.Event(enable_timing=True)
+    end = torch.cuda.Event(enable_timing=True)
+    start.record()
+    for _ in range(max(1, int(iters))):
+        fn()
+    end.record()
+    end.synchronize()
+    return float(start.elapsed_time(end) / max(1, int(iters)))
+
+
+def _llama_rotate_half(x: torch.Tensor) -> torch.Tensor:
+    half = x.shape[-1] // 2
+    return torch.cat((-x[..., half:], x[..., :half]), dim=-1)
+
+
+def _apply_llama_rope_positions(
+    states: torch.Tensor,
+    cos: torch.Tensor,
+    sin: torch.Tensor,
+    position_ids: torch.Tensor,
+) -> torch.Tensor:
+    pos = position_ids.to(device=states.device, dtype=torch.long)
+    cos_pos = cos.to(device=states.device, dtype=states.dtype)[pos].unsqueeze(1)
+    sin_pos = sin.to(device=states.device, dtype=states.dtype)[pos].unsqueeze(1)
+    return states * cos_pos + _llama_rotate_half(states) * sin_pos
 
 
 def _make_runtime_for_metadata_cache(max_entries: int = 8) -> HSOffloadRuntime:
@@ -223,8 +270,22 @@ def main() -> None:
     ext = load_block_w4a2_cuda_module()
     if not hasattr(ext, "score_wk_int4_no_rope_profiled"):
         raise AssertionError("Expected score_wk_int4_no_rope_profiled in block_w4a2 CUDA extension")
-    if not hasattr(ext, "value_wv_int4_no_rope_profiled"):
-        raise AssertionError("Expected value_wv_int4_no_rope_profiled in block_w4a2 CUDA extension")
+    if not hasattr(ext, "score_wk_int4_rope"):
+        raise AssertionError("Expected score_wk_int4_rope in block_w4a2 CUDA extension")
+    if not hasattr(ext, "score_wk_int4_rope_profiled"):
+        raise AssertionError("Expected score_wk_int4_rope_profiled in block_w4a2 CUDA extension")
+    if not hasattr(ext, "score_wk_int4_rope_batch"):
+        raise AssertionError("Expected score_wk_int4_rope_batch in block_w4a2 CUDA extension")
+    if not hasattr(ext, "score_wk_int4_rope_batch_profiled"):
+        raise AssertionError("Expected score_wk_int4_rope_batch_profiled in block_w4a2 CUDA extension")
+    if not hasattr(ext, "score_wk_int4_rope_batch_multi_arena"):
+        raise AssertionError("Expected score_wk_int4_rope_batch_multi_arena in block_w4a2 CUDA extension")
+    if not hasattr(ext, "score_wk_int4_rope_batch_multi_arena_profiled"):
+        raise AssertionError("Expected score_wk_int4_rope_batch_multi_arena_profiled in block_w4a2 CUDA extension")
+    if not hasattr(ext, "debug_rope_packed_dot_compare"):
+        raise AssertionError("Expected debug_rope_packed_dot_compare in block_w4a2 CUDA extension")
+    if not hasattr(ext, "encoded_value_wv_int4_profiled"):
+        raise AssertionError("Expected encoded_value_wv_int4_profiled in block_w4a2 CUDA extension")
     if not hasattr(ext, "project_hidden_to_kv_output_ds_int4"):
         raise AssertionError("Expected project_hidden_to_kv_output_ds_int4 in block_w4a2 CUDA extension")
     if not hasattr(ext, "weighted_hidden_sum"):
@@ -251,6 +312,16 @@ def main() -> None:
         raise AssertionError("Expected reset_debug_counters in block_w4a2 CUDA extension")
 
     backend_codes = {"reference": 0, "dp4a": 1, "coeff-int2": 2, "coeff-int2-native-tile": 3}
+    rope_backend_codes = {
+        "reference-qhead": 0,
+        "kvhead-tile": 1,
+        "rope-coeff-reference": 2,
+        "rope-coeff-head-tile": 3,
+        "rope-packed-coeff-head-tile": 4,
+        "rope-packed-coeff-head-tile-v2": 5,
+        "rope-packed-dp4a-warp-tile": 5,
+        "rope-packed-coeff-head-tile-v2b": 6,
+    }
     hot_score_backend_codes = {"compact": 0, "native-tile": 1}
     value_wv_backend_codes = {"reference": 0, "parallel": 1}
     value_weighted_backend_codes = {"reference": 0, "block": 1, "block-optimized": 2}
@@ -272,6 +343,62 @@ def main() -> None:
 
     torch.manual_seed(int(args.seed))
     device = torch.device("cuda")
+
+    def _run_rope_packed_dot_dp4a_debug_tests() -> None:
+        head_dim_cases = []
+        for value in (1, 3, 32, 64, int(args.head_dim), max(int(args.head_dim) + 17, 96), 128):
+            if value > 0 and value not in head_dim_cases:
+                head_dim_cases.append(value)
+        num_cases = 257
+        generator = torch.Generator(device=device)
+        generator.manual_seed(int(args.seed) + 1729)
+        checked = 0
+        for mode, mode_name in ((1, "hot_int4"), (2, "cold_int2")):
+            for head_dim_case in head_dim_cases:
+                hidden_rows = torch.randint(
+                    0,
+                    256,
+                    (num_cases, 32),
+                    device=device,
+                    dtype=torch.uint8,
+                    generator=generator,
+                ).contiguous()
+                wk_group_bases = torch.randint(
+                    0,
+                    256,
+                    (num_cases, 32, head_dim_case),
+                    device=device,
+                    dtype=torch.uint8,
+                    generator=generator,
+                ).contiguous()
+                out_dims = torch.randint(
+                    0,
+                    head_dim_case,
+                    (num_cases,),
+                    device=device,
+                    dtype=torch.int32,
+                    generator=generator,
+                ).contiguous()
+                out_dims[0] = 0
+                out_dims[1] = head_dim_case - 1
+                if head_dim_case > 2:
+                    out_dims[2] = head_dim_case // 2
+                dots = ext.debug_rope_packed_dot_compare(hidden_rows, wk_group_bases, out_dims, mode)
+                mismatch = torch.nonzero(dots[:, 0] != dots[:, 1], as_tuple=False)
+                if mismatch.numel() > 0:
+                    case_idx = int(mismatch[0, 0].item())
+                    scalar_dot = int(dots[case_idx, 0].item())
+                    dp4a_dot = int(dots[case_idx, 1].item())
+                    out_dim = int(out_dims[case_idx].item())
+                    raise AssertionError(
+                        f"rope packed dot helper mismatch for {mode_name}: "
+                        f"head_dim={head_dim_case}, case={case_idx}, out_dim={out_dim}, "
+                        f"scalar={scalar_dot}, dp4a={dp4a_dot}"
+                    )
+                checked += int(num_cases)
+        print(f"rope_packed_dot_dp4a_helper scalar_vs_dp4a cases={checked} passed")
+
+    _run_rope_packed_dot_dp4a_debug_tests()
 
     hidden = torch.randn(
         args.chunk_tokens,
@@ -991,7 +1118,7 @@ def main() -> None:
         hot_backend_code=None,
         use_legacy_native_staging: bool = True,
     ):
-        return ext.value_wv_int4_no_rope(
+        return ext.encoded_value_wv_int4(
             meta.payload_view.arena,
             meta.payload_offsets,
             meta.payload_lengths,
@@ -1045,7 +1172,7 @@ def main() -> None:
         hot_backend_code=None,
         use_legacy_native_staging: bool = True,
     ):
-        return ext.value_wv_int4_no_rope_profiled(
+        return ext.encoded_value_wv_int4_profiled(
             meta.payload_view.arena,
             meta.payload_offsets,
             meta.payload_lengths,
@@ -1491,6 +1618,1000 @@ def main() -> None:
         q.float(),
         k_ref.permute(1, 0, 2).index_select(1, head_to_kv).contiguous(),
     )
+
+    rope_seq_len = int(metadata.encoded_len) + 8
+    inv_freq = 1.0 / (
+        10000.0 ** (torch.arange(0, args.head_dim, 2, device=device, dtype=torch.float32) / float(args.head_dim))
+    )
+    rope_positions = torch.arange(rope_seq_len, device=device, dtype=torch.float32)
+    rope_freqs = torch.einsum("i,j->ij", rope_positions, inv_freq)
+    rope_emb = torch.cat((rope_freqs, rope_freqs), dim=-1)
+    rope_cos = rope_emb.cos().to(torch.float16).contiguous()
+    rope_sin = rope_emb.sin().to(torch.float16).contiguous()
+    token_positions = torch.arange(int(metadata.encoded_len), device=device, dtype=torch.long).contiguous()
+    current_position = torch.tensor([int(metadata.encoded_len) + 3], device=device, dtype=torch.long)
+
+    rope_validate_prev = os.environ.get("HS_BLOCK_W4A2_ROPE_VALIDATE")
+    os.environ["HS_BLOCK_W4A2_ROPE_VALIDATE"] = "1"
+    rope_benchmark_cases = []
+
+    def _rope_score_args(
+        q_case: torch.Tensor,
+        num_heads_case: int,
+        backend_name: str,
+        *,
+        token_positions_case: torch.Tensor = token_positions,
+        current_position_case: torch.Tensor = current_position,
+        encoded_len_case: int = int(metadata.encoded_len),
+    ):
+        return (
+            metadata.payload_view.arena,
+            metadata.payload_offsets,
+            metadata.payload_lengths,
+            metadata.token_chunk_indices,
+            metadata.token_local_indices,
+            metadata.rescue_indices_offsets,
+            metadata.rescue_values_offsets,
+            metadata.int4_scale_offsets,
+            metadata.int4_min_offsets,
+            metadata.int4_payload_offsets,
+            metadata.int2_scale_offsets,
+            metadata.int2_min_offsets,
+            metadata.int2_payload_offsets,
+            metadata.int4_block_ordinals,
+            metadata.int2_block_ordinals,
+            q_case.contiguous(),
+            wk_q_packed,
+            wk_scale,
+            wk_min,
+            token_positions_case.contiguous(),
+            current_position_case.contiguous(),
+            rope_cos,
+            rope_sin,
+            args.hidden_dim,
+            args.chunk_tokens,
+            int(metadata.rescue_k),
+            int(encoded_len_case),
+            int(num_heads_case),
+            args.num_kv_heads,
+            args.head_dim,
+            64,
+            1.0 / math.sqrt(float(args.head_dim)),
+            wk_q_packed_reordered,
+            wk_scale_reordered,
+            wk_min_reordered,
+            wk_qsum_reordered,
+            rope_backend_codes[backend_name],
+        )
+
+    def _run_rope_backend(
+        q_case: torch.Tensor,
+        num_heads_case: int,
+        backend_name: str,
+        *,
+        profiled: bool = False,
+        token_positions_case: torch.Tensor = token_positions,
+        current_position_case: torch.Tensor = current_position,
+        encoded_len_case: int = int(metadata.encoded_len),
+    ):
+        rope_args = _rope_score_args(
+            q_case,
+            num_heads_case,
+            backend_name,
+            token_positions_case=token_positions_case,
+            current_position_case=current_position_case,
+            encoded_len_case=encoded_len_case,
+        )
+        if profiled:
+            return ext.score_wk_int4_rope_profiled(*rope_args)
+        return ext.score_wk_int4_rope(*rope_args)
+
+    def _stack_rope_batch_metadata_field(name: str, batch_size: int) -> torch.Tensor:
+        value = getattr(metadata, name)
+        repeat_dims = (batch_size,) + (1,) * value.dim()
+        return value.unsqueeze(0).repeat(*repeat_dims).contiguous()
+
+    def _rope_batch_score_args(
+        q_batch: torch.Tensor,
+        num_heads_case: int,
+        token_positions_batch: torch.Tensor,
+        current_positions_batch: torch.Tensor,
+        backend_name: str = "rope-packed-coeff-head-tile",
+    ):
+        batch_size = int(q_batch.size(0))
+        return (
+            metadata.payload_view.arena,
+            _stack_rope_batch_metadata_field("payload_offsets", batch_size),
+            _stack_rope_batch_metadata_field("payload_lengths", batch_size),
+            _stack_rope_batch_metadata_field("token_chunk_indices", batch_size),
+            _stack_rope_batch_metadata_field("token_local_indices", batch_size),
+            _stack_rope_batch_metadata_field("rescue_indices_offsets", batch_size),
+            _stack_rope_batch_metadata_field("rescue_values_offsets", batch_size),
+            _stack_rope_batch_metadata_field("int4_scale_offsets", batch_size),
+            _stack_rope_batch_metadata_field("int4_min_offsets", batch_size),
+            _stack_rope_batch_metadata_field("int4_payload_offsets", batch_size),
+            _stack_rope_batch_metadata_field("int2_scale_offsets", batch_size),
+            _stack_rope_batch_metadata_field("int2_min_offsets", batch_size),
+            _stack_rope_batch_metadata_field("int2_payload_offsets", batch_size),
+            _stack_rope_batch_metadata_field("int4_block_ordinals", batch_size),
+            _stack_rope_batch_metadata_field("int2_block_ordinals", batch_size),
+            q_batch.contiguous(),
+            wk_q_packed,
+            wk_scale,
+            wk_min,
+            token_positions_batch.contiguous(),
+            current_positions_batch.contiguous(),
+            rope_cos,
+            rope_sin,
+            args.hidden_dim,
+            args.chunk_tokens,
+            int(metadata.rescue_k),
+            int(metadata.encoded_len),
+            int(num_heads_case),
+            args.num_kv_heads,
+            args.head_dim,
+            64,
+            1.0 / math.sqrt(float(args.head_dim)),
+            wk_q_packed_reordered,
+            wk_scale_reordered,
+            wk_min_reordered,
+            wk_qsum_reordered,
+            rope_backend_codes[backend_name],
+        )
+
+    def _run_rope_batch_backend(
+        q_batch: torch.Tensor,
+        num_heads_case: int,
+        token_positions_batch: torch.Tensor,
+        current_positions_batch: torch.Tensor,
+        *,
+        backend_name: str = "rope-packed-coeff-head-tile",
+        profiled: bool = False,
+    ):
+        rope_batch_args = _rope_batch_score_args(
+            q_batch,
+            num_heads_case,
+            token_positions_batch,
+            current_positions_batch,
+            backend_name=backend_name,
+        )
+        if profiled:
+            return ext.score_wk_int4_rope_batch_profiled(*rope_batch_args)
+        return ext.score_wk_int4_rope_batch(*rope_batch_args)
+
+    def _run_rope_batch_multi_arena_backend(
+        q_batch: torch.Tensor,
+        num_heads_case: int,
+        token_positions_batch: torch.Tensor,
+        current_positions_batch: torch.Tensor,
+        *,
+        backend_name: str = "rope-packed-coeff-head-tile",
+        profiled: bool = False,
+    ):
+        batch_size = int(q_batch.size(0))
+        payload_arenas = [metadata.payload_view.arena.clone().contiguous() for _ in range(batch_size)]
+        payload_arena_ptrs = torch.tensor(
+            [int(arena.data_ptr()) for arena in payload_arenas],
+            device=device,
+            dtype=torch.long,
+        )
+        rope_batch_args = list(
+            _rope_batch_score_args(
+                q_batch,
+                num_heads_case,
+                token_positions_batch,
+                current_positions_batch,
+                backend_name=backend_name,
+            )
+        )
+        rope_batch_args[0] = payload_arena_ptrs
+        if profiled:
+            result = ext.score_wk_int4_rope_batch_multi_arena_profiled(*tuple(rope_batch_args))
+        else:
+            result = ext.score_wk_int4_rope_batch_multi_arena(*tuple(rope_batch_args))
+        torch.cuda.synchronize()
+        return result
+
+    def _check_rope_timing_dict(label: str, backend_name: str, timing_dict) -> None:
+        timing_dict = dict(timing_dict)
+        missing_keys = [key for key in REQUIRED_ROPE_SCORE_BREAKDOWN_KEYS if key not in timing_dict]
+        if missing_keys:
+            raise AssertionError(
+                f"RoPE profiled timing_dict is missing keys for {label}, backend={backend_name}: {missing_keys}"
+            )
+        if str(timing_dict["block_w4a2_rope_score_backend"]) != backend_name:
+            raise AssertionError(
+                f"RoPE profiled backend label mismatch for {label}: "
+                f"expected {backend_name}, got {timing_dict['block_w4a2_rope_score_backend']}"
+            )
+        for key in REQUIRED_ROPE_SCORE_BREAKDOWN_KEYS:
+            if key == "block_w4a2_rope_score_backend":
+                continue
+            value = float(timing_dict[key])
+            if value < 0.0:
+                raise AssertionError(
+                    f"RoPE profiled timing must be non-negative for {label}, backend={backend_name}: {key}={value}"
+                )
+
+    def _run_rope_score_case(label: str, q_case: torch.Tensor, num_heads_case: int) -> None:
+        head_group_case = max(1, int(num_heads_case) // int(args.num_kv_heads))
+        head_to_kv_case = torch.arange(num_heads_case, device=device, dtype=torch.long) // head_group_case
+        q_rope_case = _apply_llama_rope_positions(
+            q_case.float().view(1, num_heads_case, 1, args.head_dim),
+            rope_cos.float(),
+            rope_sin.float(),
+            current_position.view(1, 1),
+        )[0, :, 0, :]
+        k_raw_case = k_ref.permute(1, 0, 2).index_select(1, head_to_kv_case).contiguous()
+        k_rope_case = _apply_llama_rope_positions(
+            k_raw_case.permute(1, 0, 2).unsqueeze(0).float(),
+            rope_cos.float(),
+            rope_sin.float(),
+            token_positions.view(1, -1),
+        )[0].permute(1, 0, 2).contiguous()
+        score_ref_rope = torch.einsum("hd,thd->ht", q_rope_case.float(), k_rope_case.float()) / math.sqrt(float(args.head_dim))
+
+        score_kernel_rope = _run_rope_backend(q_case, num_heads_case, "reference-qhead")
+        score_kernel_rope_profiled, rope_timing_reference = _run_rope_backend(
+            q_case,
+            num_heads_case,
+            "reference-qhead",
+            profiled=True,
+        )
+        score_kvhead_rope = _run_rope_backend(q_case, num_heads_case, "kvhead-tile")
+        score_kvhead_rope_profiled, rope_timing_kvhead = _run_rope_backend(
+            q_case,
+            num_heads_case,
+            "kvhead-tile",
+            profiled=True,
+        )
+        score_coeff_reference_rope = _run_rope_backend(q_case, num_heads_case, "rope-coeff-reference")
+        score_coeff_reference_rope_profiled, rope_timing_coeff_reference = _run_rope_backend(
+            q_case,
+            num_heads_case,
+            "rope-coeff-reference",
+            profiled=True,
+        )
+        score_packed_coeff_rope = _run_rope_backend(q_case, num_heads_case, "rope-packed-coeff-head-tile")
+        score_packed_coeff_rope_profiled, rope_timing_packed_coeff = _run_rope_backend(
+            q_case,
+            num_heads_case,
+            "rope-packed-coeff-head-tile",
+            profiled=True,
+        )
+        score_packed_coeff_v2_rope = _run_rope_backend(q_case, num_heads_case, "rope-packed-coeff-head-tile-v2")
+        score_packed_coeff_v2_rope_profiled, rope_timing_packed_coeff_v2 = _run_rope_backend(
+            q_case,
+            num_heads_case,
+            "rope-packed-coeff-head-tile-v2",
+            profiled=True,
+        )
+        score_packed_coeff_v2b_rope = _run_rope_backend(q_case, num_heads_case, "rope-packed-coeff-head-tile-v2b")
+        score_packed_coeff_v2b_rope_profiled, rope_timing_packed_coeff_v2b = _run_rope_backend(
+            q_case,
+            num_heads_case,
+            "rope-packed-coeff-head-tile-v2b",
+            profiled=True,
+        )
+
+        rope_packed_dot_env_metrics = None
+        rope_packed_v2_dot_env_metrics = None
+        rope_packed_v2b_dot_env_metrics = None
+        rope_packed_v2_vs_v1_dp4a_metrics = None
+        rope_packed_v2b_vs_v1_dp4a_metrics = None
+        if label == "mha":
+            previous_packed_dot_backend = os.environ.get("HS_BLOCK_W4A2_ROPE_PACKED_DOT_BACKEND")
+            try:
+                os.environ["HS_BLOCK_W4A2_ROPE_PACKED_DOT_BACKEND"] = "scalar"
+                score_packed_coeff_scalar = _run_rope_backend(q_case, num_heads_case, "rope-packed-coeff-head-tile")
+                score_packed_coeff_v2_scalar = _run_rope_backend(q_case, num_heads_case, "rope-packed-coeff-head-tile-v2")
+                score_packed_coeff_v2b_scalar = _run_rope_backend(q_case, num_heads_case, "rope-packed-coeff-head-tile-v2b")
+                os.environ["HS_BLOCK_W4A2_ROPE_PACKED_DOT_BACKEND"] = "dp4a"
+                score_packed_coeff_dp4a = _run_rope_backend(q_case, num_heads_case, "rope-packed-coeff-head-tile")
+                score_packed_coeff_v2_dp4a = _run_rope_backend(q_case, num_heads_case, "rope-packed-coeff-head-tile-v2")
+                score_packed_coeff_v2b_dp4a = _run_rope_backend(q_case, num_heads_case, "rope-packed-coeff-head-tile-v2b")
+            finally:
+                if previous_packed_dot_backend is None:
+                    os.environ.pop("HS_BLOCK_W4A2_ROPE_PACKED_DOT_BACKEND", None)
+                else:
+                    os.environ["HS_BLOCK_W4A2_ROPE_PACKED_DOT_BACKEND"] = previous_packed_dot_backend
+            rope_packed_dot_env_metrics = _metrics(score_packed_coeff_dp4a, score_packed_coeff_scalar)
+            rope_packed_v2_dot_env_metrics = _metrics(score_packed_coeff_v2_dp4a, score_packed_coeff_v2_scalar)
+            rope_packed_v2b_dot_env_metrics = _metrics(score_packed_coeff_v2b_dp4a, score_packed_coeff_v2b_scalar)
+            rope_packed_v2_vs_v1_dp4a_metrics = _metrics(score_packed_coeff_v2_dp4a, score_packed_coeff_dp4a)
+            rope_packed_v2b_vs_v1_dp4a_metrics = _metrics(score_packed_coeff_v2b_dp4a, score_packed_coeff_dp4a)
+
+        rope_reference_metrics = _metrics(score_kernel_rope, score_ref_rope)
+        rope_reference_profile_metrics = _metrics(score_kernel_rope_profiled, score_kernel_rope)
+        rope_kvhead_metrics = _metrics(score_kvhead_rope, score_ref_rope)
+        rope_kvhead_reference_metrics = _metrics(score_kvhead_rope, score_kernel_rope)
+        rope_kvhead_profile_metrics = _metrics(score_kvhead_rope_profiled, score_kvhead_rope)
+        rope_coeff_reference_metrics = _metrics(score_coeff_reference_rope, score_ref_rope)
+        rope_coeff_reference_profile_metrics = _metrics(score_coeff_reference_rope_profiled, score_coeff_reference_rope)
+        rope_packed_coeff_metrics = _metrics(score_packed_coeff_rope, score_ref_rope)
+        rope_packed_coeff_reference_metrics = _metrics(score_packed_coeff_rope, score_coeff_reference_rope)
+        rope_packed_coeff_profile_metrics = _metrics(score_packed_coeff_rope_profiled, score_packed_coeff_rope)
+        rope_packed_coeff_v2_metrics = _metrics(score_packed_coeff_v2_rope, score_ref_rope)
+        rope_packed_coeff_v2_reference_metrics = _metrics(score_packed_coeff_v2_rope, score_packed_coeff_rope)
+        rope_packed_coeff_v2_profile_metrics = _metrics(score_packed_coeff_v2_rope_profiled, score_packed_coeff_v2_rope)
+        rope_packed_coeff_v2b_metrics = _metrics(score_packed_coeff_v2b_rope, score_ref_rope)
+        rope_packed_coeff_v2b_reference_metrics = _metrics(score_packed_coeff_v2b_rope, score_packed_coeff_rope)
+        rope_packed_coeff_v2b_profile_metrics = _metrics(score_packed_coeff_v2b_rope_profiled, score_packed_coeff_v2b_rope)
+
+        rope_timing_reference = dict(rope_timing_reference)
+        rope_timing_kvhead = dict(rope_timing_kvhead)
+        rope_timing_coeff_reference = dict(rope_timing_coeff_reference)
+        rope_timing_packed_coeff = dict(rope_timing_packed_coeff)
+        rope_timing_packed_coeff_v2 = dict(rope_timing_packed_coeff_v2)
+        rope_timing_packed_coeff_v2b = dict(rope_timing_packed_coeff_v2b)
+        _check_rope_timing_dict(label, "reference-qhead", rope_timing_reference)
+        _check_rope_timing_dict(label, "kvhead-tile", rope_timing_kvhead)
+        _check_rope_timing_dict(label, "rope-coeff-reference", rope_timing_coeff_reference)
+        _check_rope_timing_dict(label, "rope-packed-coeff-head-tile", rope_timing_packed_coeff)
+        _check_rope_timing_dict(label, "rope-packed-coeff-head-tile-v2", rope_timing_packed_coeff_v2)
+        _check_rope_timing_dict(label, "rope-packed-coeff-head-tile-v2b", rope_timing_packed_coeff_v2b)
+
+        print(
+            f"score_wk_int4_rope_{label}_reference_qhead "
+            f"max_abs={rope_reference_metrics['max_abs']:.6e} mean_abs={rope_reference_metrics['mean_abs']:.6e} "
+            f"cosine={rope_reference_metrics['cosine']:.6f} rel={rope_reference_metrics['relative_error']:.6e} "
+            f"profile_total_ms={float(rope_timing_reference['score_total_ms']):.6f}"
+        )
+        print(
+            f"score_wk_int4_rope_{label}_kvhead_tile "
+            f"max_abs={rope_kvhead_metrics['max_abs']:.6e} mean_abs={rope_kvhead_metrics['mean_abs']:.6e} "
+            f"cosine={rope_kvhead_metrics['cosine']:.6f} rel={rope_kvhead_metrics['relative_error']:.6e} "
+            f"vs_reference_kernel_max_abs={rope_kvhead_reference_metrics['max_abs']:.6e} "
+            f"profile_total_ms={float(rope_timing_kvhead['score_total_ms']):.6f} "
+            f"wk_tile_ms={float(rope_timing_kvhead['wk_dequant_or_tile_ms']):.6f} "
+            f"rescue_ms={float(rope_timing_kvhead['rescue_correction_ms']):.6f}"
+        )
+        print(
+            f"score_wk_int4_rope_{label}_rope_coeff_reference "
+            f"max_abs={rope_coeff_reference_metrics['max_abs']:.6e} mean_abs={rope_coeff_reference_metrics['mean_abs']:.6e} "
+            f"cosine={rope_coeff_reference_metrics['cosine']:.6f} rel={rope_coeff_reference_metrics['relative_error']:.6e} "
+            f"profile_total_ms={float(rope_timing_coeff_reference['score_total_ms']):.6f}"
+        )
+        print(
+            f"score_wk_int4_rope_{label}_rope_packed_coeff_head_tile "
+            f"max_abs_vs_dense={rope_packed_coeff_metrics['max_abs']:.6e} mean_abs_vs_dense={rope_packed_coeff_metrics['mean_abs']:.6e} "
+            f"vs_coeff_reference_max_abs={rope_packed_coeff_reference_metrics['max_abs']:.6e} "
+            f"profile_total_ms={float(rope_timing_packed_coeff['score_total_ms']):.6f} "
+            f"wk_tile_ms={float(rope_timing_packed_coeff['wk_dequant_or_tile_ms']):.6f} "
+            f"rescue_ms={float(rope_timing_packed_coeff['rescue_correction_ms']):.6f}"
+        )
+        print(
+            f"score_wk_int4_rope_{label}_rope_packed_coeff_head_tile_v2 "
+            f"max_abs_vs_dense={rope_packed_coeff_v2_metrics['max_abs']:.6e} mean_abs_vs_dense={rope_packed_coeff_v2_metrics['mean_abs']:.6e} "
+            f"vs_v1_max_abs={rope_packed_coeff_v2_reference_metrics['max_abs']:.6e} "
+            f"profile_total_ms={float(rope_timing_packed_coeff_v2['score_total_ms']):.6f} "
+            f"wk_tile_ms={float(rope_timing_packed_coeff_v2['wk_dequant_or_tile_ms']):.6f} "
+            f"rescue_ms={float(rope_timing_packed_coeff_v2['rescue_correction_ms']):.6f}"
+        )
+        print(
+            f"score_wk_int4_rope_{label}_rope_packed_coeff_head_tile_v2b "
+            f"max_abs_vs_dense={rope_packed_coeff_v2b_metrics['max_abs']:.6e} mean_abs_vs_dense={rope_packed_coeff_v2b_metrics['mean_abs']:.6e} "
+            f"vs_v1_max_abs={rope_packed_coeff_v2b_reference_metrics['max_abs']:.6e} "
+            f"profile_total_ms={float(rope_timing_packed_coeff_v2b['score_total_ms']):.6f} "
+            f"wk_tile_ms={float(rope_timing_packed_coeff_v2b['wk_dequant_or_tile_ms']):.6f} "
+            f"rescue_ms={float(rope_timing_packed_coeff_v2b['rescue_correction_ms']):.6f}"
+        )
+        if rope_packed_dot_env_metrics is not None:
+            print(
+                f"score_wk_int4_rope_{label}_packed_dot_env "
+                f"scalar_vs_dp4a_max_abs={rope_packed_dot_env_metrics['max_abs']:.6e} "
+                f"scalar_vs_dp4a_rel={rope_packed_dot_env_metrics['relative_error']:.6e}"
+            )
+        if rope_packed_v2_dot_env_metrics is not None:
+            print(
+                f"score_wk_int4_rope_{label}_packed_dot_env_v2 "
+                f"scalar_vs_dp4a_max_abs={rope_packed_v2_dot_env_metrics['max_abs']:.6e} "
+                f"scalar_vs_dp4a_rel={rope_packed_v2_dot_env_metrics['relative_error']:.6e} "
+                f"v2_vs_v1_dp4a_max_abs={rope_packed_v2_vs_v1_dp4a_metrics['max_abs']:.6e}"
+            )
+        if rope_packed_v2b_dot_env_metrics is not None:
+            print(
+                f"score_wk_int4_rope_{label}_packed_dot_env_v2b "
+                f"scalar_vs_dp4a_max_abs={rope_packed_v2b_dot_env_metrics['max_abs']:.6e} "
+                f"scalar_vs_dp4a_rel={rope_packed_v2b_dot_env_metrics['relative_error']:.6e} "
+                f"v2b_vs_v1_dp4a_max_abs={rope_packed_v2b_vs_v1_dp4a_metrics['max_abs']:.6e}"
+            )
+
+        if rope_reference_metrics["max_abs"] > float(args.score_atol):
+            raise AssertionError(
+                f"score_wk_int4_rope {label} reference-qhead mismatch exceeds tolerance: "
+                f"max_abs={rope_reference_metrics['max_abs']:.6e}, score_atol={float(args.score_atol):.6e}"
+            )
+        if rope_kvhead_metrics["max_abs"] > float(args.score_atol) or rope_kvhead_reference_metrics["max_abs"] > float(args.score_atol):
+            raise AssertionError(
+                f"score_wk_int4_rope {label} kvhead-tile mismatch exceeds tolerance: "
+                f"ref_max_abs={rope_kvhead_metrics['max_abs']:.6e}, "
+                f"kernel_max_abs={rope_kvhead_reference_metrics['max_abs']:.6e}, "
+                f"score_atol={float(args.score_atol):.6e}"
+            )
+        if rope_coeff_reference_metrics["max_abs"] > float(args.score_atol):
+            raise AssertionError(
+                f"score_wk_int4_rope {label} rope-coeff-reference mismatch exceeds tolerance: "
+                f"max_abs={rope_coeff_reference_metrics['max_abs']:.6e}, score_atol={float(args.score_atol):.6e}"
+            )
+        if rope_packed_coeff_reference_metrics["max_abs"] > float(args.score_atol):
+            raise AssertionError(
+                f"score_wk_int4_rope {label} rope-packed-coeff-head-tile mismatch exceeds tolerance: "
+                f"coeff_reference_max_abs={rope_packed_coeff_reference_metrics['max_abs']:.6e}, "
+                f"score_atol={float(args.score_atol):.6e}"
+            )
+        if rope_packed_coeff_v2_reference_metrics["max_abs"] > float(args.score_atol):
+            raise AssertionError(
+                f"score_wk_int4_rope {label} rope-packed-coeff-head-tile-v2 mismatch exceeds tolerance: "
+                f"v1_max_abs={rope_packed_coeff_v2_reference_metrics['max_abs']:.6e}, "
+                f"score_atol={float(args.score_atol):.6e}"
+            )
+        if rope_packed_coeff_v2b_reference_metrics["max_abs"] > float(args.score_atol):
+            raise AssertionError(
+                f"score_wk_int4_rope {label} rope-packed-coeff-head-tile-v2b mismatch exceeds tolerance: "
+                f"v1_max_abs={rope_packed_coeff_v2b_reference_metrics['max_abs']:.6e}, "
+                f"score_atol={float(args.score_atol):.6e}"
+            )
+        if rope_packed_dot_env_metrics is not None and rope_packed_dot_env_metrics["max_abs"] > 0.0:
+            raise AssertionError(
+                f"score_wk_int4_rope {label} packed-dot scalar fallback diverged from DP4A: "
+                f"max_abs={rope_packed_dot_env_metrics['max_abs']:.6e}"
+            )
+        if rope_packed_v2_dot_env_metrics is not None and rope_packed_v2_dot_env_metrics["max_abs"] > 0.0:
+            raise AssertionError(
+                f"score_wk_int4_rope {label} packed-dot scalar fallback diverged from DP4A for v2: "
+                f"max_abs={rope_packed_v2_dot_env_metrics['max_abs']:.6e}"
+            )
+        if rope_packed_v2b_dot_env_metrics is not None and rope_packed_v2b_dot_env_metrics["max_abs"] > 0.0:
+            raise AssertionError(
+                f"score_wk_int4_rope {label} packed-dot scalar fallback diverged from DP4A for v2b: "
+                f"max_abs={rope_packed_v2b_dot_env_metrics['max_abs']:.6e}"
+            )
+        if rope_packed_v2_vs_v1_dp4a_metrics is not None and rope_packed_v2_vs_v1_dp4a_metrics["max_abs"] > float(args.score_atol):
+            raise AssertionError(
+                f"score_wk_int4_rope {label} v2 DP4A diverged from v1 DP4A: "
+                f"max_abs={rope_packed_v2_vs_v1_dp4a_metrics['max_abs']:.6e}, "
+                f"score_atol={float(args.score_atol):.6e}"
+            )
+        if rope_packed_v2b_vs_v1_dp4a_metrics is not None and rope_packed_v2b_vs_v1_dp4a_metrics["max_abs"] > float(args.score_atol):
+            raise AssertionError(
+                f"score_wk_int4_rope {label} v2b DP4A diverged from v1 DP4A: "
+                f"max_abs={rope_packed_v2b_vs_v1_dp4a_metrics['max_abs']:.6e}, "
+                f"score_atol={float(args.score_atol):.6e}"
+            )
+        if rope_reference_profile_metrics["max_abs"] > 0.0:
+            raise AssertionError(
+                f"score_wk_int4_rope_profiled {label} reference-qhead diverged from unprofiled: "
+                f"max_abs={rope_reference_profile_metrics['max_abs']:.6e}"
+            )
+        if rope_kvhead_profile_metrics["max_abs"] > 0.0:
+            raise AssertionError(
+                f"score_wk_int4_rope_profiled {label} kvhead-tile diverged from unprofiled: "
+                f"max_abs={rope_kvhead_profile_metrics['max_abs']:.6e}"
+            )
+        if rope_coeff_reference_profile_metrics["max_abs"] > 0.0:
+            raise AssertionError(
+                f"score_wk_int4_rope_profiled {label} rope-coeff-reference diverged from unprofiled: "
+                f"max_abs={rope_coeff_reference_profile_metrics['max_abs']:.6e}"
+            )
+        if rope_packed_coeff_profile_metrics["max_abs"] > 0.0:
+            raise AssertionError(
+                f"score_wk_int4_rope_profiled {label} rope-packed-coeff-head-tile diverged from unprofiled: "
+                f"max_abs={rope_packed_coeff_profile_metrics['max_abs']:.6e}"
+            )
+        if rope_packed_coeff_v2_profile_metrics["max_abs"] > 0.0:
+            raise AssertionError(
+                f"score_wk_int4_rope_profiled {label} rope-packed-coeff-head-tile-v2 diverged from unprofiled: "
+                f"max_abs={rope_packed_coeff_v2_profile_metrics['max_abs']:.6e}"
+            )
+        if rope_packed_coeff_v2b_profile_metrics["max_abs"] > 0.0:
+            raise AssertionError(
+                f"score_wk_int4_rope_profiled {label} rope-packed-coeff-head-tile-v2b diverged from unprofiled: "
+                f"max_abs={rope_packed_coeff_v2b_profile_metrics['max_abs']:.6e}"
+            )
+
+        batch_generator = torch.Generator(device=device)
+        batch_generator.manual_seed(int(args.seed) + 4049 + int(num_heads_case))
+        batch_sizes = (1, 2, 4) if label == "mha" else (2, 4)
+        for batch_size in batch_sizes:
+            q_batch_cases = []
+            token_positions_cases = []
+            current_position_cases = []
+            for batch_idx in range(batch_size):
+                if batch_idx == 0:
+                    q_batch_cases.append(q_case.contiguous())
+                else:
+                    q_batch_cases.append(
+                        torch.randn(
+                            q_case.shape,
+                            device=device,
+                            dtype=q_case.dtype,
+                            generator=batch_generator,
+                        ).contiguous()
+                    )
+                token_positions_cases.append((token_positions + batch_idx).contiguous())
+                current_position_cases.append(torch.tensor(int(current_position.item()) + batch_idx, device=device, dtype=torch.long))
+            q_batch = torch.stack(q_batch_cases, dim=0).contiguous()
+            token_positions_batch = torch.stack(token_positions_cases, dim=0).contiguous()
+            current_positions_batch = torch.stack(current_position_cases, dim=0).contiguous()
+            score_batch = _run_rope_batch_backend(
+                q_batch,
+                num_heads_case,
+                token_positions_batch,
+                current_positions_batch,
+            )
+            score_batch_profiled, rope_timing_batch = _run_rope_batch_backend(
+                q_batch,
+                num_heads_case,
+                token_positions_batch,
+                current_positions_batch,
+                profiled=True,
+            )
+            score_batch_ref = torch.stack(
+                [
+                    _run_rope_backend(
+                        q_batch[batch_idx],
+                        num_heads_case,
+                        "rope-packed-coeff-head-tile",
+                        token_positions_case=token_positions_batch[batch_idx],
+                        current_position_case=current_positions_batch[batch_idx:batch_idx + 1],
+                    )
+                    for batch_idx in range(batch_size)
+                ],
+                dim=0,
+            ).contiguous()
+            rope_batch_metrics = _metrics(score_batch, score_batch_ref)
+            rope_batch_profile_metrics = _metrics(score_batch_profiled, score_batch)
+            rope_timing_batch = dict(rope_timing_batch)
+            _check_rope_timing_dict(
+                f"{label}_batch{batch_size}",
+                "rope-packed-coeff-head-tile",
+                rope_timing_batch,
+            )
+            print(
+                f"score_wk_int4_rope_{label}_batch{batch_size}_rope_packed_coeff_head_tile "
+                f"max_abs_vs_per_batch={rope_batch_metrics['max_abs']:.6e} "
+                f"mean_abs_vs_per_batch={rope_batch_metrics['mean_abs']:.6e} "
+                f"profile_total_ms={float(rope_timing_batch['score_total_ms']):.6f} "
+                f"wk_tile_ms={float(rope_timing_batch['wk_dequant_or_tile_ms']):.6f} "
+                f"rescue_ms={float(rope_timing_batch['rescue_correction_ms']):.6f}"
+            )
+            if rope_batch_metrics["max_abs"] > float(args.score_atol):
+                raise AssertionError(
+                    f"score_wk_int4_rope_batch {label} B{batch_size} diverged from per-batch packed backend: "
+                    f"max_abs={rope_batch_metrics['max_abs']:.6e}, score_atol={float(args.score_atol):.6e}"
+                )
+            if rope_batch_profile_metrics["max_abs"] > 0.0:
+                raise AssertionError(
+                    f"score_wk_int4_rope_batch_profiled {label} B{batch_size} diverged from unprofiled: "
+                    f"max_abs={rope_batch_profile_metrics['max_abs']:.6e}"
+                )
+
+            if label == "mha":
+                score_batch_v2 = _run_rope_batch_backend(
+                    q_batch,
+                    num_heads_case,
+                    token_positions_batch,
+                    current_positions_batch,
+                    backend_name="rope-packed-coeff-head-tile-v2",
+                )
+                score_batch_v2_profiled, rope_timing_batch_v2 = _run_rope_batch_backend(
+                    q_batch,
+                    num_heads_case,
+                    token_positions_batch,
+                    current_positions_batch,
+                    backend_name="rope-packed-coeff-head-tile-v2",
+                    profiled=True,
+                )
+                rope_batch_v2_metrics = _metrics(score_batch_v2, score_batch_ref)
+                rope_batch_v2_profile_metrics = _metrics(score_batch_v2_profiled, score_batch_v2)
+                rope_timing_batch_v2 = dict(rope_timing_batch_v2)
+                _check_rope_timing_dict(
+                    f"{label}_batch{batch_size}_v2",
+                    "rope-packed-coeff-head-tile-v2",
+                    rope_timing_batch_v2,
+                )
+                print(
+                    f"score_wk_int4_rope_{label}_batch{batch_size}_rope_packed_coeff_head_tile_v2 "
+                    f"max_abs_vs_per_batch={rope_batch_v2_metrics['max_abs']:.6e} "
+                    f"mean_abs_vs_per_batch={rope_batch_v2_metrics['mean_abs']:.6e} "
+                    f"profile_total_ms={float(rope_timing_batch_v2['score_total_ms']):.6f} "
+                    f"wk_tile_ms={float(rope_timing_batch_v2['wk_dequant_or_tile_ms']):.6f} "
+                    f"rescue_ms={float(rope_timing_batch_v2['rescue_correction_ms']):.6f}"
+                )
+                if rope_batch_v2_metrics["max_abs"] > float(args.score_atol):
+                    raise AssertionError(
+                        f"score_wk_int4_rope_batch {label} B{batch_size} v2 diverged from per-batch packed backend: "
+                        f"max_abs={rope_batch_v2_metrics['max_abs']:.6e}, score_atol={float(args.score_atol):.6e}"
+                    )
+                if rope_batch_v2_profile_metrics["max_abs"] > 0.0:
+                    raise AssertionError(
+                        f"score_wk_int4_rope_batch_profiled {label} B{batch_size} v2 diverged from unprofiled: "
+                        f"max_abs={rope_batch_v2_profile_metrics['max_abs']:.6e}"
+                    )
+
+                score_batch_v2b = _run_rope_batch_backend(
+                    q_batch,
+                    num_heads_case,
+                    token_positions_batch,
+                    current_positions_batch,
+                    backend_name="rope-packed-coeff-head-tile-v2b",
+                )
+                score_batch_v2b_profiled, rope_timing_batch_v2b = _run_rope_batch_backend(
+                    q_batch,
+                    num_heads_case,
+                    token_positions_batch,
+                    current_positions_batch,
+                    backend_name="rope-packed-coeff-head-tile-v2b",
+                    profiled=True,
+                )
+                rope_batch_v2b_metrics = _metrics(score_batch_v2b, score_batch_ref)
+                rope_batch_v2b_profile_metrics = _metrics(score_batch_v2b_profiled, score_batch_v2b)
+                rope_timing_batch_v2b = dict(rope_timing_batch_v2b)
+                _check_rope_timing_dict(
+                    f"{label}_batch{batch_size}_v2b",
+                    "rope-packed-coeff-head-tile-v2b",
+                    rope_timing_batch_v2b,
+                )
+                print(
+                    f"score_wk_int4_rope_{label}_batch{batch_size}_rope_packed_coeff_head_tile_v2b "
+                    f"max_abs_vs_per_batch={rope_batch_v2b_metrics['max_abs']:.6e} "
+                    f"mean_abs_vs_per_batch={rope_batch_v2b_metrics['mean_abs']:.6e} "
+                    f"profile_total_ms={float(rope_timing_batch_v2b['score_total_ms']):.6f} "
+                    f"wk_tile_ms={float(rope_timing_batch_v2b['wk_dequant_or_tile_ms']):.6f} "
+                    f"rescue_ms={float(rope_timing_batch_v2b['rescue_correction_ms']):.6f}"
+                )
+                if rope_batch_v2b_metrics["max_abs"] > float(args.score_atol):
+                    raise AssertionError(
+                        f"score_wk_int4_rope_batch {label} B{batch_size} v2b diverged from per-batch packed backend: "
+                        f"max_abs={rope_batch_v2b_metrics['max_abs']:.6e}, score_atol={float(args.score_atol):.6e}"
+                    )
+                if rope_batch_v2b_profile_metrics["max_abs"] > 0.0:
+                    raise AssertionError(
+                        f"score_wk_int4_rope_batch_profiled {label} B{batch_size} v2b diverged from unprofiled: "
+                        f"max_abs={rope_batch_v2b_profile_metrics['max_abs']:.6e}"
+                    )
+
+            if label == "mha" and batch_size in (2, 4):
+                previous_packed_dot_backend = os.environ.get("HS_BLOCK_W4A2_ROPE_PACKED_DOT_BACKEND")
+                try:
+                    for packed_dot_backend in ("scalar", "dp4a"):
+                        os.environ["HS_BLOCK_W4A2_ROPE_PACKED_DOT_BACKEND"] = packed_dot_backend
+                        score_batch_multi = _run_rope_batch_multi_arena_backend(
+                            q_batch,
+                            num_heads_case,
+                            token_positions_batch,
+                            current_positions_batch,
+                        )
+                        score_batch_multi_profiled, rope_timing_multi = _run_rope_batch_multi_arena_backend(
+                            q_batch,
+                            num_heads_case,
+                            token_positions_batch,
+                            current_positions_batch,
+                            profiled=True,
+                        )
+                        score_batch_multi_ref = torch.stack(
+                            [
+                                _run_rope_backend(
+                                    q_batch[batch_idx],
+                                    num_heads_case,
+                                    "rope-packed-coeff-head-tile",
+                                    token_positions_case=token_positions_batch[batch_idx],
+                                    current_position_case=current_positions_batch[batch_idx:batch_idx + 1],
+                                )
+                                for batch_idx in range(batch_size)
+                            ],
+                            dim=0,
+                        ).contiguous()
+                        rope_batch_multi_metrics = _metrics(score_batch_multi, score_batch_multi_ref)
+                        rope_batch_multi_profile_metrics = _metrics(score_batch_multi_profiled, score_batch_multi)
+                        rope_timing_multi = dict(rope_timing_multi)
+                        _check_rope_timing_dict(
+                            f"{label}_multi_arena_batch{batch_size}_{packed_dot_backend}",
+                            "rope-packed-coeff-head-tile",
+                            rope_timing_multi,
+                        )
+                        print(
+                            f"score_wk_int4_rope_{label}_multi_arena_batch{batch_size}_{packed_dot_backend} "
+                            f"max_abs_vs_per_batch={rope_batch_multi_metrics['max_abs']:.6e} "
+                            f"mean_abs_vs_per_batch={rope_batch_multi_metrics['mean_abs']:.6e} "
+                            f"profile_total_ms={float(rope_timing_multi['score_total_ms']):.6f} "
+                            f"wk_tile_ms={float(rope_timing_multi['wk_dequant_or_tile_ms']):.6f} "
+                            f"rescue_ms={float(rope_timing_multi['rescue_correction_ms']):.6f}"
+                        )
+                        if rope_batch_multi_metrics["max_abs"] > float(args.score_atol):
+                            raise AssertionError(
+                                f"score_wk_int4_rope_batch_multi_arena {label} B{batch_size} {packed_dot_backend} "
+                                "diverged from per-batch packed backend: "
+                                f"max_abs={rope_batch_multi_metrics['max_abs']:.6e}, "
+                                f"score_atol={float(args.score_atol):.6e}"
+                            )
+                        if rope_batch_multi_profile_metrics["max_abs"] > 0.0:
+                            raise AssertionError(
+                                f"score_wk_int4_rope_batch_multi_arena_profiled {label} B{batch_size} "
+                                f"{packed_dot_backend} diverged from unprofiled: "
+                                f"max_abs={rope_batch_multi_profile_metrics['max_abs']:.6e}"
+                            )
+
+                        score_batch_multi_v2 = _run_rope_batch_multi_arena_backend(
+                            q_batch,
+                            num_heads_case,
+                            token_positions_batch,
+                            current_positions_batch,
+                            backend_name="rope-packed-coeff-head-tile-v2",
+                        )
+                        score_batch_multi_v2_profiled, rope_timing_multi_v2 = _run_rope_batch_multi_arena_backend(
+                            q_batch,
+                            num_heads_case,
+                            token_positions_batch,
+                            current_positions_batch,
+                            backend_name="rope-packed-coeff-head-tile-v2",
+                            profiled=True,
+                        )
+                        rope_batch_multi_v2_metrics = _metrics(score_batch_multi_v2, score_batch_multi_ref)
+                        rope_batch_multi_v2_profile_metrics = _metrics(score_batch_multi_v2_profiled, score_batch_multi_v2)
+                        rope_timing_multi_v2 = dict(rope_timing_multi_v2)
+                        _check_rope_timing_dict(
+                            f"{label}_multi_arena_batch{batch_size}_{packed_dot_backend}_v2",
+                            "rope-packed-coeff-head-tile-v2",
+                            rope_timing_multi_v2,
+                        )
+                        print(
+                            f"score_wk_int4_rope_{label}_multi_arena_batch{batch_size}_{packed_dot_backend}_v2 "
+                            f"max_abs_vs_per_batch={rope_batch_multi_v2_metrics['max_abs']:.6e} "
+                            f"mean_abs_vs_per_batch={rope_batch_multi_v2_metrics['mean_abs']:.6e} "
+                            f"profile_total_ms={float(rope_timing_multi_v2['score_total_ms']):.6f} "
+                            f"wk_tile_ms={float(rope_timing_multi_v2['wk_dequant_or_tile_ms']):.6f} "
+                            f"rescue_ms={float(rope_timing_multi_v2['rescue_correction_ms']):.6f}"
+                        )
+                        if rope_batch_multi_v2_metrics["max_abs"] > float(args.score_atol):
+                            raise AssertionError(
+                                f"score_wk_int4_rope_batch_multi_arena {label} B{batch_size} {packed_dot_backend} v2 "
+                                "diverged from per-batch packed backend: "
+                                f"max_abs={rope_batch_multi_v2_metrics['max_abs']:.6e}, "
+                                f"score_atol={float(args.score_atol):.6e}"
+                            )
+                        if rope_batch_multi_v2_profile_metrics["max_abs"] > 0.0:
+                            raise AssertionError(
+                                f"score_wk_int4_rope_batch_multi_arena_profiled {label} B{batch_size} "
+                                f"{packed_dot_backend} v2 diverged from unprofiled: "
+                                f"max_abs={rope_batch_multi_v2_profile_metrics['max_abs']:.6e}"
+                            )
+
+                        score_batch_multi_v2b = _run_rope_batch_multi_arena_backend(
+                            q_batch,
+                            num_heads_case,
+                            token_positions_batch,
+                            current_positions_batch,
+                            backend_name="rope-packed-coeff-head-tile-v2b",
+                        )
+                        score_batch_multi_v2b_profiled, rope_timing_multi_v2b = _run_rope_batch_multi_arena_backend(
+                            q_batch,
+                            num_heads_case,
+                            token_positions_batch,
+                            current_positions_batch,
+                            backend_name="rope-packed-coeff-head-tile-v2b",
+                            profiled=True,
+                        )
+                        rope_batch_multi_v2b_metrics = _metrics(score_batch_multi_v2b, score_batch_multi_ref)
+                        rope_batch_multi_v2b_profile_metrics = _metrics(score_batch_multi_v2b_profiled, score_batch_multi_v2b)
+                        rope_timing_multi_v2b = dict(rope_timing_multi_v2b)
+                        _check_rope_timing_dict(
+                            f"{label}_multi_arena_batch{batch_size}_{packed_dot_backend}_v2b",
+                            "rope-packed-coeff-head-tile-v2b",
+                            rope_timing_multi_v2b,
+                        )
+                        print(
+                            f"score_wk_int4_rope_{label}_multi_arena_batch{batch_size}_{packed_dot_backend}_v2b "
+                            f"max_abs_vs_per_batch={rope_batch_multi_v2b_metrics['max_abs']:.6e} "
+                            f"mean_abs_vs_per_batch={rope_batch_multi_v2b_metrics['mean_abs']:.6e} "
+                            f"profile_total_ms={float(rope_timing_multi_v2b['score_total_ms']):.6f} "
+                            f"wk_tile_ms={float(rope_timing_multi_v2b['wk_dequant_or_tile_ms']):.6f} "
+                            f"rescue_ms={float(rope_timing_multi_v2b['rescue_correction_ms']):.6f}"
+                        )
+                        if rope_batch_multi_v2b_metrics["max_abs"] > float(args.score_atol):
+                            raise AssertionError(
+                                f"score_wk_int4_rope_batch_multi_arena {label} B{batch_size} {packed_dot_backend} v2b "
+                                "diverged from per-batch packed backend: "
+                                f"max_abs={rope_batch_multi_v2b_metrics['max_abs']:.6e}, "
+                                f"score_atol={float(args.score_atol):.6e}"
+                            )
+                        if rope_batch_multi_v2b_profile_metrics["max_abs"] > 0.0:
+                            raise AssertionError(
+                                f"score_wk_int4_rope_batch_multi_arena_profiled {label} B{batch_size} "
+                                f"{packed_dot_backend} v2b diverged from unprofiled: "
+                                f"max_abs={rope_batch_multi_v2b_profile_metrics['max_abs']:.6e}"
+                            )
+                        if batch_size == 2:
+                            score_batch_single_arena = _run_rope_batch_backend(
+                                q_batch,
+                                num_heads_case,
+                                token_positions_batch,
+                                current_positions_batch,
+                            )
+                            rope_batch_single_vs_multi_metrics = _metrics(score_batch_multi, score_batch_single_arena)
+                            if rope_batch_single_vs_multi_metrics["max_abs"] > 0.0:
+                                raise AssertionError(
+                                    f"score_wk_int4_rope_batch_multi_arena {label} B{batch_size} {packed_dot_backend} "
+                                    "diverged from single-arena batch backend: "
+                                    f"max_abs={rope_batch_single_vs_multi_metrics['max_abs']:.6e}"
+                                )
+                            score_batch_single_arena_v2 = _run_rope_batch_backend(
+                                q_batch,
+                                num_heads_case,
+                                token_positions_batch,
+                                current_positions_batch,
+                                backend_name="rope-packed-coeff-head-tile-v2",
+                            )
+                            rope_batch_single_vs_multi_v2_metrics = _metrics(
+                                score_batch_multi_v2,
+                                score_batch_single_arena_v2,
+                            )
+                            if rope_batch_single_vs_multi_v2_metrics["max_abs"] > 0.0:
+                                raise AssertionError(
+                                    f"score_wk_int4_rope_batch_multi_arena {label} B{batch_size} {packed_dot_backend} v2 "
+                                    "diverged from single-arena batch backend: "
+                                    f"max_abs={rope_batch_single_vs_multi_v2_metrics['max_abs']:.6e}"
+                                )
+                            score_batch_single_arena_v2b = _run_rope_batch_backend(
+                                q_batch,
+                                num_heads_case,
+                                token_positions_batch,
+                                current_positions_batch,
+                                backend_name="rope-packed-coeff-head-tile-v2b",
+                            )
+                            rope_batch_single_vs_multi_v2b_metrics = _metrics(
+                                score_batch_multi_v2b,
+                                score_batch_single_arena_v2b,
+                            )
+                            if rope_batch_single_vs_multi_v2b_metrics["max_abs"] > 0.0:
+                                raise AssertionError(
+                                    f"score_wk_int4_rope_batch_multi_arena {label} B{batch_size} {packed_dot_backend} v2b "
+                                    "diverged from single-arena batch backend: "
+                                    f"max_abs={rope_batch_single_vs_multi_v2b_metrics['max_abs']:.6e}"
+                                )
+                finally:
+                    if previous_packed_dot_backend is None:
+                        os.environ.pop("HS_BLOCK_W4A2_ROPE_PACKED_DOT_BACKEND", None)
+                    else:
+                        os.environ["HS_BLOCK_W4A2_ROPE_PACKED_DOT_BACKEND"] = previous_packed_dot_backend
+
+    try:
+        for group_size in (1, 2, 4, 8):
+            num_heads_case = int(args.num_kv_heads) * group_size
+            if num_heads_case <= 0:
+                continue
+            label = "mha" if group_size == 1 else f"gqa_group{group_size}"
+            q_case = torch.randn(num_heads_case, args.head_dim, device=device, dtype=torch.float16)
+            _run_rope_score_case(label, q_case, num_heads_case)
+            rope_benchmark_cases.append((label, q_case, num_heads_case))
+
+        q_empty = torch.randn(args.num_kv_heads, args.head_dim, device=device, dtype=torch.float16)
+        empty_rope_scores = _run_rope_backend(
+            q_empty,
+            args.num_kv_heads,
+            "reference-qhead",
+            token_positions_case=token_positions[:0].contiguous(),
+            current_position_case=current_position,
+            encoded_len_case=0,
+        )
+        if empty_rope_scores.shape != (args.num_kv_heads, 0):
+            raise AssertionError(f"empty RoPE score shape mismatch: {tuple(empty_rope_scores.shape)}")
+        if empty_rope_scores.dtype != torch.float32 or empty_rope_scores.device != metadata.payload_view.arena.device:
+            raise AssertionError("empty RoPE scores must be float32 on the CUDA input device")
+
+        def _expect_rope_score_error(
+            label: str,
+            bad_token_positions: torch.Tensor,
+            bad_current_position: torch.Tensor,
+            expected_substring: str,
+        ) -> None:
+            try:
+                _run_rope_backend(
+                    q_empty,
+                    args.num_kv_heads,
+                    "reference-qhead",
+                    token_positions_case=bad_token_positions,
+                    current_position_case=bad_current_position,
+                    encoded_len_case=int(bad_token_positions.numel()),
+                )
+            except RuntimeError as exc:
+                if expected_substring not in str(exc):
+                    raise AssertionError(
+                        f"RoPE validation {label} raised an unexpected error: {exc}"
+                    ) from exc
+            else:
+                raise AssertionError(f"RoPE validation {label} did not fail")
+
+        negative_token_positions = token_positions.clone()
+        negative_token_positions[0] = -1
+        _expect_rope_score_error(
+            "negative token position",
+            negative_token_positions,
+            current_position,
+            "token_positions must be >= 0",
+        )
+        high_token_positions = token_positions.clone()
+        high_token_positions[-1] = rope_seq_len
+        _expect_rope_score_error(
+            "token position upper bound",
+            high_token_positions,
+            current_position,
+            "token_positions.max() must be < cos.size(0)",
+        )
+        _expect_rope_score_error(
+            "negative current position",
+            token_positions,
+            torch.tensor([-1], device=device, dtype=torch.long),
+            "current_position_ids[0] must be >= 0",
+        )
+        _expect_rope_score_error(
+            "current position upper bound",
+            token_positions,
+            torch.tensor([rope_seq_len], device=device, dtype=torch.long),
+            "current_position_ids[0] must be < cos.size(0)",
+        )
+
+        os.environ["HS_BLOCK_W4A2_ROPE_VALIDATE"] = "0"
+
+        def _fmt_bench_value(value) -> str:
+            return "NA" if value is None else f"{float(value):.6f}"
+
+        def _fmt_speedup(value) -> str:
+            return "NA" if value is None else f"{float(value):.3f}"
+
+        for label, q_case, num_heads_case in rope_benchmark_cases:
+            reference_qhead_ms = _benchmark_cuda_call_ms(
+                lambda q_case=q_case, num_heads_case=num_heads_case: _run_rope_backend(
+                    q_case,
+                    num_heads_case,
+                    "reference-qhead",
+                )
+            )
+            kvhead_tile_ms = _benchmark_cuda_call_ms(
+                lambda q_case=q_case, num_heads_case=num_heads_case: _run_rope_backend(
+                    q_case,
+                    num_heads_case,
+                    "kvhead-tile",
+                )
+            )
+            rope_coeff_head_tile_ms = None
+            if int(num_heads_case) == int(args.num_kv_heads):
+                rope_coeff_head_tile_ms = _benchmark_cuda_call_ms(
+                    lambda q_case=q_case, num_heads_case=num_heads_case: _run_rope_backend(
+                        q_case,
+                        num_heads_case,
+                        "rope-coeff-head-tile",
+                    )
+                )
+            rope_packed_coeff_head_tile_ms = _benchmark_cuda_call_ms(
+                lambda q_case=q_case, num_heads_case=num_heads_case: _run_rope_backend(
+                    q_case,
+                    num_heads_case,
+                    "rope-packed-coeff-head-tile",
+                )
+            )
+            packed_coeff_vs_kvhead_speedup = kvhead_tile_ms / max(rope_packed_coeff_head_tile_ms, 1e-12)
+            packed_coeff_vs_coeff_head_tile_speedup = (
+                rope_coeff_head_tile_ms / max(rope_packed_coeff_head_tile_ms, 1e-12)
+                if rope_coeff_head_tile_ms is not None
+                else None
+            )
+            print(
+                f"score_wk_int4_rope_benchmark_{label} "
+                f"reference_qhead_ms={reference_qhead_ms:.6f} "
+                f"kvhead_tile_ms={kvhead_tile_ms:.6f} "
+                f"rope_coeff_head_tile_ms={_fmt_bench_value(rope_coeff_head_tile_ms)} "
+                f"rope_packed_coeff_head_tile_ms={rope_packed_coeff_head_tile_ms:.6f} "
+                f"packed_coeff_vs_kvhead_speedup={_fmt_speedup(packed_coeff_vs_kvhead_speedup)} "
+                f"packed_coeff_vs_coeff_head_tile_speedup={_fmt_speedup(packed_coeff_vs_coeff_head_tile_speedup)}"
+            )
+    finally:
+        if rope_validate_prev is None:
+            os.environ.pop("HS_BLOCK_W4A2_ROPE_VALIDATE", None)
+        else:
+            os.environ["HS_BLOCK_W4A2_ROPE_VALIDATE"] = rope_validate_prev
+
     hidden_coeffs = _hidden_coeff_from_query(q)
     hot_rescue_old = _score_hot_rescue_from_hidden_coeffs(metadata, hidden_coeffs)
     hot_only = _score_hot_from_hidden_coeffs(metadata, hidden_coeffs)

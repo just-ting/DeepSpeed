@@ -1,8 +1,9 @@
 import importlib.util
+import os
 import sys
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 import torch
 
@@ -335,13 +336,19 @@ def _load_block_w4a2_cuda_module():
         mod = None
         if local_binary is not None:
             try:
+                local_module_name = (
+                    _BLOCK_W4A2_CUDA_FALLBACK_MODULE_NAME
+                    if local_binary.name.startswith(_BLOCK_W4A2_CUDA_FALLBACK_MODULE_NAME)
+                    else _BLOCK_W4A2_CUDA_MODULE_NAME
+                )
                 spec = importlib.util.spec_from_file_location(
-                    _BLOCK_W4A2_CUDA_MODULE_NAME,
+                    local_module_name,
                     str(local_binary),
                 )
                 if spec is None or spec.loader is None:
                     raise ImportError(f"Unable to create module spec for {local_binary}.")
                 mod = importlib.util.module_from_spec(spec)
+                sys.modules[local_module_name] = mod
                 sys.modules[_BLOCK_W4A2_CUDA_MODULE_NAME] = mod
                 sys.modules[_BLOCK_W4A2_CUDA_FALLBACK_MODULE_NAME] = mod
                 spec.loader.exec_module(mod)
@@ -531,6 +538,20 @@ def _ordinals_from_mask(mask: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor,
 
 def _align_up(value: int, alignment: int) -> int:
     return ((int(value) + int(alignment) - 1) // int(alignment)) * int(alignment)
+
+
+def _block_mask_packed_nbytes(num_blocks: int) -> int:
+    return (int(num_blocks) + 7) // 8
+
+
+def _unpack_block_mask_1bit(mask_packed: torch.Tensor, num_blocks: int) -> torch.Tensor:
+    num_blocks = int(num_blocks)
+    if num_blocks == 0:
+        return torch.empty((0,), dtype=torch.uint8, device=mask_packed.device)
+
+    bit_offsets = torch.arange(8, device=mask_packed.device, dtype=torch.int16).view(1, 8)
+    unpacked = ((mask_packed.reshape(-1).to(torch.int16).unsqueeze(1) >> bit_offsets) & 0x01).reshape(-1)
+    return unpacked[:num_blocks].to(torch.uint8).contiguous()
 
 
 def _payload_offset_dtype(total_bytes: int) -> torch.dtype:
@@ -824,7 +845,7 @@ def estimate_block_w4a2_chunk_payload_bytes(
 
     rescue_indices_bytes = chunk_tokens * rescue_k * 2
     rescue_values_bytes = chunk_tokens * rescue_k * 2
-    int4_mask_bytes = num_token_blocks * num_dim_blocks
+    int4_mask_bytes = _block_mask_packed_nbytes(num_total_blocks)
     int4_scale_bytes = num_hot_blocks * token_block_size * 2
     int4_min_bytes = num_hot_blocks * token_block_size * 2
     int4_payload_bytes = num_hot_blocks * token_block_size * dim_block_size // 2
@@ -892,7 +913,8 @@ def build_block_w4a2_chunk_descriptor(
     rescue_indices_bytes_len = chunk_tokens * rescue_k * 2
     rescue_values_bytes_len = chunk_tokens * rescue_k * 2
     base_payload_offset = rescue_indices_bytes_len + rescue_values_bytes_len
-    mask_bytes_len = num_token_blocks * num_dim_blocks
+    num_total_blocks = num_token_blocks * num_dim_blocks
+    mask_bytes_len = _block_mask_packed_nbytes(num_total_blocks)
 
     if actual_bytes < base_payload_offset + mask_bytes_len:
         raise RuntimeError(
@@ -901,9 +923,10 @@ def build_block_w4a2_chunk_descriptor(
         )
 
     int4_block_mask_offset = base_payload_offset
-    int4_block_mask = payload[
-        int4_block_mask_offset : int4_block_mask_offset + mask_bytes_len
-    ].contiguous().view(torch.uint8).reshape(num_token_blocks, num_dim_blocks).to(torch.bool)
+    int4_block_mask = _unpack_block_mask_1bit(
+        payload[int4_block_mask_offset : int4_block_mask_offset + mask_bytes_len],
+        num_total_blocks,
+    ).reshape(num_token_blocks, num_dim_blocks).to(torch.bool)
     int4_block_ordinal, int2_block_ordinal, num_int4_blocks, num_int2_blocks = _ordinals_from_mask(
         int4_block_mask
     )
@@ -1245,3 +1268,809 @@ def ensure_block_w4a2_native_staging(
         rescue_k=int(metadata.rescue_k),
     )
     return metadata.native_staging
+
+
+def hot_int4_integer_dot_debug_enabled() -> bool:
+    return os.environ.get("HS_BLOCK_W4A2_HOT_INT4_INTEGER_DOT_DEBUG", "0") == "1"
+
+
+def _hot_int4_integer_dot_debug_float_env(name: str, default: float) -> float:
+    try:
+        return float(os.environ.get(name, str(default)))
+    except (TypeError, ValueError):
+        return float(default)
+
+
+def _hot_int4_integer_dot_debug_int_env(name: str, default: int) -> int:
+    try:
+        return int(os.environ.get(name, str(default)))
+    except (TypeError, ValueError):
+        return int(default)
+
+
+def _unpack_debug_uint4_even_high_odd_low(packed: torch.Tensor) -> torch.Tensor:
+    if packed.dtype != torch.uint8:
+        raise TypeError(f"packed q4 tensors must be uint8, got {packed.dtype}.")
+    if packed.dim() != 2:
+        raise ValueError(f"packed q4 tensors must be [N, 32], got shape={tuple(packed.shape)}.")
+    q = torch.empty((packed.size(0), packed.size(1) * 2), device=packed.device, dtype=torch.uint8)
+    q[:, 0::2] = (packed >> 4) & 0x0F
+    q[:, 1::2] = packed & 0x0F
+    return q.contiguous()
+
+
+def _debug_quantile(values: torch.Tensor, q: float) -> float:
+    if values.numel() == 0:
+        return 0.0
+    return float(torch.quantile(values.float(), float(q)).item())
+
+
+def debug_hot_int4_integer_dot_compare_packed_groups(
+    *,
+    hidden_packed: torch.Tensor,
+    hidden_stored_scale: torch.Tensor,
+    hidden_min: torch.Tensor,
+    weight_packed: torch.Tensor,
+    weight_stored_scale: torch.Tensor,
+    weight_min: torch.Tensor,
+    atol: Optional[float] = None,
+    rtol: Optional[float] = None,
+    metadata: Optional[Dict[str, torch.Tensor]] = None,
+) -> Dict[str, Any]:
+    """Compare integer-dot correction against explicit dequant for K=64 q4 groups.
+
+    This is a debug-only checker. It does not call or modify production score
+    kernels and does not include cold INT2, rescue, RoPE, softmax, or value path.
+    """
+    if hidden_packed.dim() != 2 or weight_packed.dim() != 2:
+        raise ValueError("hidden_packed and weight_packed must be [N, 32].")
+    if int(hidden_packed.size(1)) != 32 or int(weight_packed.size(1)) != 32:
+        raise ValueError("Phase 3 debug checker is scoped to K=64 packed q4 groups.")
+    if int(hidden_packed.size(0)) != int(weight_packed.size(0)):
+        raise ValueError("hidden and weight packed group counts must match.")
+
+    n = int(hidden_packed.size(0))
+    if n == 0:
+        return {
+            "performed": True,
+            "passed": True,
+            "compared_count": 0,
+            "max_abs_error": 0.0,
+            "mean_abs_error": 0.0,
+            "p95_abs_error": 0.0,
+            "p99_abs_error": 0.0,
+            "max_relative_error": 0.0,
+            "mean_relative_error": 0.0,
+            "worst_index": -1,
+            "metadata": metadata or {},
+        }
+
+    atol = _hot_int4_integer_dot_debug_float_env(
+        "HS_BLOCK_W4A2_HOT_INT4_INTEGER_DOT_DEBUG_ATOL",
+        1e-3,
+    ) if atol is None else float(atol)
+    rtol = _hot_int4_integer_dot_debug_float_env(
+        "HS_BLOCK_W4A2_HOT_INT4_INTEGER_DOT_DEBUG_RTOL",
+        1e-3,
+    ) if rtol is None else float(rtol)
+
+    qh_u8 = _unpack_debug_uint4_even_high_odd_low(hidden_packed.contiguous())
+    qw_u8 = _unpack_debug_uint4_even_high_odd_low(weight_packed.contiguous())
+    qh_i32 = qh_u8.to(torch.int32)
+    qw_i32 = qw_u8.to(torch.int32)
+    int_dot = (qh_i32 * qw_i32).sum(dim=-1)
+    qh_sum = qh_i32.sum(dim=-1)
+    qw_sum = qw_i32.sum(dim=-1)
+
+    hs = hidden_stored_scale.contiguous().view(-1).to(torch.float32)
+    hm = hidden_min.contiguous().view(-1).to(torch.float32)
+    ws = weight_stored_scale.contiguous().view(-1).to(torch.float32)
+    wm = weight_min.contiguous().view(-1).to(torch.float32)
+    if any(int(t.numel()) != n for t in (hs, hm, ws, wm)):
+        raise ValueError("scale/min tensors must each have N elements.")
+
+    sh = hs.reciprocal()
+    sw = ws.reciprocal()
+    correction = (
+        sh * sw * int_dot.to(torch.float32)
+        + sh * wm * qh_sum.to(torch.float32)
+        + hm * sw * qw_sum.to(torch.float32)
+        + hm * wm * 64.0
+    )
+    explicit = (
+        (qh_u8.to(torch.float32) / hs.view(-1, 1) + hm.view(-1, 1))
+        * (qw_u8.to(torch.float32) / ws.view(-1, 1) + wm.view(-1, 1))
+    ).sum(dim=-1)
+
+    abs_err = (correction - explicit).abs()
+    rel_err = abs_err / torch.clamp(explicit.abs(), min=1e-6)
+    passed = bool(torch.allclose(correction, explicit, atol=atol, rtol=rtol))
+    worst_index = int(abs_err.argmax().item()) if int(abs_err.numel()) else -1
+    worst: Dict[str, Any] = {}
+    if worst_index >= 0:
+        worst = {
+            "index": worst_index,
+            "correction": float(correction[worst_index].item()),
+            "explicit": float(explicit[worst_index].item()),
+            "abs_error": float(abs_err[worst_index].item()),
+            "relative_error": float(rel_err[worst_index].item()),
+            "hidden_stored_scale": float(hs[worst_index].item()),
+            "hidden_min": float(hm[worst_index].item()),
+            "weight_stored_scale": float(ws[worst_index].item()),
+            "weight_min": float(wm[worst_index].item()),
+            "int_dot": int(int_dot[worst_index].item()),
+            "qh_sum": int(qh_sum[worst_index].item()),
+            "qw_sum": int(qw_sum[worst_index].item()),
+            "qh_first8": qh_u8[worst_index, :8].detach().cpu().tolist(),
+            "qw_first8": qw_u8[worst_index, :8].detach().cpu().tolist(),
+        }
+
+    return {
+        "performed": True,
+        "passed": passed,
+        "compared_count": n,
+        "max_abs_error": float(abs_err.max().item()) if int(abs_err.numel()) else 0.0,
+        "mean_abs_error": float(abs_err.mean().item()) if int(abs_err.numel()) else 0.0,
+        "p95_abs_error": _debug_quantile(abs_err, 0.95),
+        "p99_abs_error": _debug_quantile(abs_err, 0.99),
+        "max_relative_error": float(rel_err.max().item()) if int(rel_err.numel()) else 0.0,
+        "mean_relative_error": float(rel_err.mean().item()) if int(rel_err.numel()) else 0.0,
+        "worst_index": worst_index,
+        "worst": worst,
+        "metadata": metadata or {},
+        "atol": float(atol),
+        "rtol": float(rtol),
+    }
+
+
+def maybe_debug_hot_int4_integer_dot_compare_packed_groups(
+    *,
+    hidden_packed: torch.Tensor,
+    hidden_stored_scale: torch.Tensor,
+    hidden_min: torch.Tensor,
+    weight_packed: torch.Tensor,
+    weight_stored_scale: torch.Tensor,
+    weight_min: torch.Tensor,
+    atol: Optional[float] = None,
+    rtol: Optional[float] = None,
+    metadata: Optional[Dict[str, torch.Tensor]] = None,
+) -> Optional[Dict[str, Any]]:
+    if not hot_int4_integer_dot_debug_enabled():
+        return None
+    return debug_hot_int4_integer_dot_compare_packed_groups(
+        hidden_packed=hidden_packed,
+        hidden_stored_scale=hidden_stored_scale,
+        hidden_min=hidden_min,
+        weight_packed=weight_packed,
+        weight_stored_scale=weight_stored_scale,
+        weight_min=weight_min,
+        atol=atol,
+        rtol=rtol,
+        metadata=metadata,
+    )
+
+
+def _debug_gather_fp16_from_arena(arena: torch.Tensor, byte_offsets: torch.Tensor) -> torch.Tensor:
+    return arena[byte_offsets].contiguous().view(torch.float16).contiguous()
+
+
+def debug_block_w4a2_hot_int4_integer_dot_compare(
+    *,
+    metadata: BlockW4A2BatchMetadata,
+    wk_q_packed_reordered: torch.Tensor,
+    wk_scale_reordered: torch.Tensor,
+    wk_min_reordered: torch.Tensor,
+    layer_idx: int = -1,
+    sample: Optional[int] = None,
+    atol: Optional[float] = None,
+    rtol: Optional[float] = None,
+) -> Dict[str, Any]:
+    """Sample hot BlockW4A2 q4 groups and matching W_K q4 descriptor groups.
+
+    This checker is intentionally around score setup, not a replacement for the
+    fused score kernel. It compares hot INT4 group dot products only.
+    """
+    if metadata is None:
+        return {"performed": False, "reason": "metadata is None"}
+    if int(metadata.dim_block_size) != 64 or int(metadata.token_block_size) != 64:
+        return {
+            "performed": False,
+            "reason": (
+                "debug checker only supports token_block_size=dim_block_size=64, "
+                f"got token_block_size={metadata.token_block_size}, dim_block_size={metadata.dim_block_size}"
+            ),
+        }
+    if wk_q_packed_reordered.dim() != 4 or int(wk_q_packed_reordered.size(2)) != 32:
+        return {"performed": False, "reason": "wk_q_packed_reordered must be [num_kv_heads, num_groups, 32, head_dim]"}
+    if wk_scale_reordered.shape[:2] != wk_q_packed_reordered.shape[:2]:
+        return {"performed": False, "reason": "wk_scale_reordered shape does not match W_K descriptor"}
+    if wk_min_reordered.shape[:2] != wk_q_packed_reordered.shape[:2]:
+        return {"performed": False, "reason": "wk_min_reordered shape does not match W_K descriptor"}
+
+    device = metadata.payload_view.arena.device
+    hidden_dim_groups = int(metadata.hidden_dim) // 64
+    if hidden_dim_groups <= 0 or int(wk_q_packed_reordered.size(1)) != hidden_dim_groups:
+        return {
+            "performed": False,
+            "reason": (
+                f"W_K num_groups mismatch: wk={int(wk_q_packed_reordered.size(1))}, "
+                f"hidden={hidden_dim_groups}"
+            ),
+        }
+
+    hot_blocks = torch.nonzero(metadata.int4_block_ordinals >= 0, as_tuple=False)
+    if int(hot_blocks.numel()) == 0:
+        return {"performed": False, "reason": "no hot INT4 blocks in metadata"}
+
+    token_block_size = 64
+    group_bytes = 32
+    block_payload_bytes = token_block_size * 64 // 2
+    total_groups = int(hot_blocks.size(0)) * token_block_size
+    sample = _hot_int4_integer_dot_debug_int_env(
+        "HS_BLOCK_W4A2_HOT_INT4_INTEGER_DOT_DEBUG_SAMPLE",
+        1024,
+    ) if sample is None else int(sample)
+    sample = max(1, min(total_groups, int(sample)))
+
+    if sample == total_groups:
+        sample_linear = torch.arange(total_groups, device=device, dtype=torch.long)
+    else:
+        sample_linear = torch.linspace(0, total_groups - 1, steps=sample, device=device).round().to(torch.long)
+    hot_block_indices = sample_linear // token_block_size
+    token_offsets = sample_linear % token_block_size
+    sampled_hot_blocks = hot_blocks[hot_block_indices]
+    chunk_idx = sampled_hot_blocks[:, 0].to(torch.long)
+    token_block_idx = sampled_hot_blocks[:, 1].to(torch.long)
+    dim_group_idx = sampled_hot_blocks[:, 2].to(torch.long)
+    hot_ordinal = metadata.int4_block_ordinals[chunk_idx, token_block_idx, dim_group_idx].to(torch.long)
+
+    arena = metadata.payload_view.arena
+    chunk_base = metadata.payload_offsets[chunk_idx].to(torch.long)
+    int4_payload_base = chunk_base + metadata.int4_payload_offsets[chunk_idx].to(torch.long)
+    hidden_group_base = int4_payload_base + hot_ordinal * block_payload_bytes + token_offsets * group_bytes
+    byte_range = torch.arange(group_bytes, device=device, dtype=torch.long).view(1, group_bytes)
+    hidden_packed = arena[hidden_group_base.view(-1, 1) + byte_range].contiguous()
+
+    int4_scale_base = chunk_base + metadata.int4_scale_offsets[chunk_idx].to(torch.long)
+    int4_min_base = chunk_base + metadata.int4_min_offsets[chunk_idx].to(torch.long)
+    scale_byte_offsets = int4_scale_base + (hot_ordinal * token_block_size + token_offsets) * 2
+    min_byte_offsets = int4_min_base + (hot_ordinal * token_block_size + token_offsets) * 2
+    two_bytes = torch.arange(2, device=device, dtype=torch.long).view(1, 2)
+    hidden_scale = _debug_gather_fp16_from_arena(arena, scale_byte_offsets.view(-1, 1) + two_bytes).view(-1, 1)
+    hidden_min = _debug_gather_fp16_from_arena(arena, min_byte_offsets.view(-1, 1) + two_bytes).view(-1, 1)
+
+    num_kv_heads = int(wk_q_packed_reordered.size(0))
+    head_dim = int(wk_q_packed_reordered.size(3))
+    flat_w_choice = sample_linear % max(1, num_kv_heads * head_dim)
+    kv_head_idx = flat_w_choice // head_dim
+    head_offset = flat_w_choice % head_dim
+    weight_packed = wk_q_packed_reordered[kv_head_idx, dim_group_idx, :, head_offset].contiguous()
+    weight_scale = wk_scale_reordered[kv_head_idx, dim_group_idx, head_offset].contiguous().view(-1, 1)
+    weight_min = wk_min_reordered[kv_head_idx, dim_group_idx, head_offset].contiguous().view(-1, 1)
+
+    source_metadata = {
+        "layer_idx": torch.full((sample,), int(layer_idx), device=device, dtype=torch.int64),
+        "chunk_idx": chunk_idx,
+        "token_block_idx": token_block_idx,
+        "token_offset": token_offsets,
+        "dim_group_idx": dim_group_idx,
+        "hot_ordinal": hot_ordinal,
+        "kv_head_idx": kv_head_idx,
+        "head_offset": head_offset,
+        "total_hot_groups": torch.tensor([total_groups], device=device, dtype=torch.int64),
+    }
+    result = debug_hot_int4_integer_dot_compare_packed_groups(
+        hidden_packed=hidden_packed,
+        hidden_stored_scale=hidden_scale,
+        hidden_min=hidden_min,
+        weight_packed=weight_packed,
+        weight_stored_scale=weight_scale,
+        weight_min=weight_min,
+        atol=atol,
+        rtol=rtol,
+        metadata=source_metadata,
+    )
+    result["comparison_target"] = "sampled hot INT4 hidden q4 group x matching reordered W_K q4 group"
+    result["inside_production_score_kernel"] = False
+    result["score_path_debug_checker"] = True
+    return result
+
+
+def format_hot_int4_integer_dot_debug_summary(result: Dict[str, Any]) -> str:
+    if not result.get("performed", False):
+        return f"[BlockW4A2HotInt4IntegerDotDebug] skipped: {result.get('reason', 'unknown')}"
+    worst = result.get("worst", {}) or {}
+    metadata = result.get("metadata", {}) or {}
+    worst_index = int(result.get("worst_index", -1))
+
+    def _meta_value(name: str) -> int:
+        value = metadata.get(name)
+        if not isinstance(value, torch.Tensor) or worst_index < 0 or value.numel() <= worst_index:
+            return -1
+        return int(value.detach().view(-1)[worst_index].item())
+
+    return (
+        "[BlockW4A2HotInt4IntegerDotDebug] "
+        f"target={result.get('comparison_target', 'packed-group-dot')} "
+        f"inside_score_kernel={int(bool(result.get('inside_production_score_kernel', False)))} "
+        f"compared={int(result.get('compared_count', 0))} "
+        f"max_abs={float(result.get('max_abs_error', 0.0)):.10e} "
+        f"mean_abs={float(result.get('mean_abs_error', 0.0)):.10e} "
+        f"p95_abs={float(result.get('p95_abs_error', 0.0)):.10e} "
+        f"p99_abs={float(result.get('p99_abs_error', 0.0)):.10e} "
+        f"max_rel={float(result.get('max_relative_error', 0.0)):.10e} "
+        f"passed={int(bool(result.get('passed', False)))} "
+        f"worst_index={worst_index} "
+        f"layer={_meta_value('layer_idx')} "
+        f"chunk={_meta_value('chunk_idx')} "
+        f"token_offset={_meta_value('token_offset')} "
+        f"dim_group={_meta_value('dim_group_idx')} "
+        f"kv_head={_meta_value('kv_head_idx')} "
+        f"head_offset={_meta_value('head_offset')} "
+        f"worst_corr={float(worst.get('correction', 0.0)):.10e} "
+        f"worst_ref={float(worst.get('explicit', 0.0)):.10e}"
+    )
+
+
+
+
+def hot_int4_integer_dot_tensor_ab_enabled() -> bool:
+    return os.environ.get("HS_BLOCK_W4A2_HOT_INT4_INTEGER_DOT_TENSOR_AB", "0") == "1"
+
+
+def hot_int4_integer_dot_tensor_ab_backend() -> str:
+    backend = os.environ.get("HS_BLOCK_W4A2_HOT_INT4_INTEGER_DOT_TENSOR_AB_BACKEND", "torch")
+    backend = str(backend).strip().lower()
+    if backend not in ("torch", "cuda"):
+        raise ValueError(
+            "invalid HS_BLOCK_W4A2_HOT_INT4_INTEGER_DOT_TENSOR_AB_BACKEND="
+            f"{backend!r}; expected 'torch' or 'cuda'."
+        )
+    return backend
+
+
+def _debug_select_evenly_spaced_indices(length: int, limit: Optional[int], device: torch.device) -> torch.Tensor:
+    length = int(length)
+    if length <= 0:
+        return torch.empty((0,), device=device, dtype=torch.long)
+    if limit is None:
+        limit = length
+    limit = int(limit)
+    if limit <= 0 or limit >= length:
+        return torch.arange(length, device=device, dtype=torch.long)
+    return torch.linspace(0, length - 1, steps=limit, device=device).round().to(torch.long)
+
+
+def _debug_hot_group_counts_for_tokens(
+    *,
+    metadata: BlockW4A2BatchMetadata,
+    token_indices_cpu: List[int],
+    token_chunk_indices_cpu: List[int],
+    token_local_indices_cpu: List[int],
+    token_block_size: int,
+) -> List[int]:
+    counts: List[int] = []
+    for token_slot, _token_idx_value in enumerate(token_indices_cpu):
+        chunk_idx_value = int(token_chunk_indices_cpu[token_slot])
+        if chunk_idx_value < 0:
+            counts.append(0)
+            continue
+        local_token = int(token_local_indices_cpu[token_slot])
+        token_block_idx = local_token // token_block_size
+        if token_block_idx < 0 or token_block_idx >= int(metadata.int4_block_ordinals.size(1)):
+            counts.append(0)
+            continue
+        counts.append(int((metadata.int4_block_ordinals[chunk_idx_value, token_block_idx] >= 0).sum().item()))
+    return counts
+
+
+def _debug_block_w4a2_hot_int4_integer_dot_tensor_b_torch(
+    *,
+    metadata: BlockW4A2BatchMetadata,
+    q: torch.Tensor,
+    wk_q_packed_reordered: torch.Tensor,
+    wk_scale_reordered: torch.Tensor,
+    wk_min_reordered: torch.Tensor,
+    head_indices: torch.Tensor,
+    token_indices: torch.Tensor,
+    token_indices_cpu: List[int],
+    head_indices_cpu: List[int],
+    token_chunk_indices_cpu: List[int],
+    token_local_indices_cpu: List[int],
+    num_heads: int,
+    num_kv_heads: int,
+    head_dim: int,
+) -> torch.Tensor:
+    device = metadata.payload_view.arena.device
+    hot_scores_b_sample = torch.zeros(
+        (int(head_indices.numel()), int(token_indices.numel())),
+        dtype=torch.float32,
+        device=device,
+    )
+    q_f32 = q.to(device=device, dtype=torch.float32).contiguous()
+    arena = metadata.payload_view.arena
+    token_block_size = 64
+    group_bytes = 32
+    block_payload_bytes = token_block_size * 64 // 2
+    byte_range = torch.arange(group_bytes, device=device, dtype=torch.long).view(1, group_bytes)
+    fp16_byte_range = torch.arange(2, device=device, dtype=torch.long).view(1, 2)
+    num_key_value_groups = num_heads // num_kv_heads
+
+    for token_slot, _token_idx_value in enumerate(token_indices_cpu):
+        chunk_idx_value = int(token_chunk_indices_cpu[token_slot])
+        if chunk_idx_value < 0:
+            continue
+        local_token = int(token_local_indices_cpu[token_slot])
+        token_block_idx = local_token // token_block_size
+        token_offset = local_token % token_block_size
+        if token_block_idx < 0 or token_block_idx >= int(metadata.int4_block_ordinals.size(1)):
+            continue
+
+        hot_ordinals_row = metadata.int4_block_ordinals[chunk_idx_value, token_block_idx]
+        dim_group_idx = torch.nonzero(hot_ordinals_row >= 0, as_tuple=False).view(-1).to(torch.long)
+        hot_group_count = int(dim_group_idx.numel())
+        if hot_group_count == 0:
+            continue
+
+        hot_ordinal = hot_ordinals_row.index_select(0, dim_group_idx).to(torch.long)
+        chunk_base = metadata.payload_offsets[chunk_idx_value].to(torch.long)
+        int4_payload_base = chunk_base + metadata.int4_payload_offsets[chunk_idx_value].to(torch.long)
+        hidden_group_base = int4_payload_base + hot_ordinal * block_payload_bytes + token_offset * group_bytes
+        hidden_packed = arena[hidden_group_base.view(-1, 1) + byte_range].contiguous()
+
+        int4_scale_base = chunk_base + metadata.int4_scale_offsets[chunk_idx_value].to(torch.long)
+        int4_min_base = chunk_base + metadata.int4_min_offsets[chunk_idx_value].to(torch.long)
+        scale_byte_offsets = int4_scale_base + (hot_ordinal * token_block_size + token_offset) * 2
+        min_byte_offsets = int4_min_base + (hot_ordinal * token_block_size + token_offset) * 2
+        hidden_scale = _debug_gather_fp16_from_arena(arena, scale_byte_offsets.view(-1, 1) + fp16_byte_range).view(-1).to(torch.float32)
+        hidden_min = _debug_gather_fp16_from_arena(arena, min_byte_offsets.view(-1, 1) + fp16_byte_range).view(-1).to(torch.float32)
+
+        qh_i32 = _unpack_debug_uint4_even_high_odd_low(hidden_packed).to(torch.int32)
+        qh_sum = qh_i32.sum(dim=-1).to(torch.float32).view(hot_group_count, 1)
+        sh = hidden_scale.reciprocal().view(hot_group_count, 1)
+        mh = hidden_min.view(hot_group_count, 1)
+
+        for head_slot, head_idx_value in enumerate(head_indices_cpu):
+            head_idx_value = int(head_idx_value)
+            kv_head_idx = head_idx_value // num_key_value_groups
+            weight_packed = (
+                wk_q_packed_reordered[kv_head_idx, dim_group_idx, :, :]
+                .permute(0, 2, 1)
+                .contiguous()
+                .view(hot_group_count * head_dim, group_bytes)
+            )
+            qw_i32 = _unpack_debug_uint4_even_high_odd_low(weight_packed).to(torch.int32).view(
+                hot_group_count,
+                head_dim,
+                64,
+            )
+            int_dot = (qh_i32.view(hot_group_count, 1, 64) * qw_i32).sum(dim=-1).to(torch.float32)
+            qw_sum = qw_i32.sum(dim=-1).to(torch.float32)
+            weight_scale = wk_scale_reordered[kv_head_idx, dim_group_idx, :].to(torch.float32)
+            weight_min = wk_min_reordered[kv_head_idx, dim_group_idx, :].to(torch.float32)
+            sw = weight_scale.reciprocal()
+            mw = weight_min
+            group_lane_dot = (
+                sh * sw * int_dot
+                + sh * mw * qh_sum
+                + mh * sw * qw_sum
+                + mh * mw * 64.0
+            )
+            hot_scores_b_sample[head_slot, token_slot] = (
+                group_lane_dot * q_f32[head_idx_value].view(1, head_dim)
+            ).sum()
+    return hot_scores_b_sample
+
+
+def _debug_block_w4a2_hot_int4_integer_dot_tensor_b_cuda(
+    *,
+    metadata: BlockW4A2BatchMetadata,
+    q: torch.Tensor,
+    wk_q_packed_reordered: torch.Tensor,
+    wk_scale_reordered: torch.Tensor,
+    wk_min_reordered: torch.Tensor,
+    head_indices: torch.Tensor,
+    token_indices: torch.Tensor,
+    num_heads: int,
+    num_kv_heads: int,
+    head_dim: int,
+    cuda_ext: Optional[Any] = None,
+) -> torch.Tensor:
+    ext = cuda_ext if cuda_ext is not None else load_block_w4a2_cuda_module()
+    if ext is None or not hasattr(ext, "hot_int4_score_tensor_ab_cuda_debug"):
+        raise RuntimeError(
+            "BlockW4A2 extension is missing hot_int4_score_tensor_ab_cuda_debug; "
+            "rebuild the block_rescue_w4a2 CUDA extension."
+        )
+    return ext.hot_int4_score_tensor_ab_cuda_debug(
+        metadata.payload_view.arena,
+        metadata.payload_offsets,
+        metadata.token_chunk_indices,
+        metadata.token_local_indices,
+        metadata.int4_scale_offsets,
+        metadata.int4_min_offsets,
+        metadata.int4_payload_offsets,
+        metadata.int4_block_ordinals,
+        q,
+        wk_q_packed_reordered,
+        wk_scale_reordered,
+        wk_min_reordered,
+        head_indices,
+        token_indices,
+        int(metadata.hidden_dim),
+        int(metadata.chunk_tokens),
+        int(metadata.encoded_len),
+        int(num_heads),
+        int(num_kv_heads),
+        int(head_dim),
+    ).to(torch.float32)
+
+
+def debug_block_w4a2_hot_int4_integer_dot_tensor_ab_compare(
+    *,
+    metadata: BlockW4A2BatchMetadata,
+    q: torch.Tensor,
+    wk_q_packed_reordered: torch.Tensor,
+    wk_scale_reordered: torch.Tensor,
+    wk_min_reordered: torch.Tensor,
+    hot_scores_a: torch.Tensor,
+    layer_idx: int = -1,
+    batch_idx: int = -1,
+    sample_tokens: Optional[int] = None,
+    sample_heads: Optional[int] = None,
+    atol: Optional[float] = None,
+    rtol: Optional[float] = None,
+    backend: Optional[str] = None,
+    cuda_ext: Optional[Any] = None,
+    return_tensors: bool = False,
+) -> Dict[str, Any]:
+    """Compare isolated hot score tensor A against integer-dot tensor B.
+
+    A is expected to be produced by the existing no-RoPE hot score helper
+    ``scores_hot_from_hidden_coeffs``. B reconstructs the same hot INT4 score
+    contribution by aggregating K=64 hidden q4 x W_K q4 integer-dot corrections
+    over hot dim groups and query head-dim lanes. Backend ``torch`` preserves
+    the Phase 3.5 Python/PyTorch implementation; backend ``cuda`` calls the
+    Phase 4 debug-only CUDA B tensor backend. Neither backend replaces A.
+    """
+    if metadata is None:
+        return {"performed": False, "reason": "metadata is None"}
+    if int(metadata.dim_block_size) != 64 or int(metadata.token_block_size) != 64:
+        return {
+            "performed": False,
+            "reason": (
+                "tensor A/B checker only supports token_block_size=dim_block_size=64, "
+                f"got token_block_size={metadata.token_block_size}, dim_block_size={metadata.dim_block_size}"
+            ),
+        }
+    if q.dim() != 2:
+        return {"performed": False, "reason": f"q must be [num_heads, head_dim], got {tuple(q.shape)}"}
+    if hot_scores_a.dim() != 2:
+        return {"performed": False, "reason": f"hot_scores_a must be [num_heads, encoded_len], got {tuple(hot_scores_a.shape)}"}
+    if wk_q_packed_reordered.dim() != 4 or int(wk_q_packed_reordered.size(2)) != 32:
+        return {"performed": False, "reason": "wk_q_packed_reordered must be [num_kv_heads, num_groups, 32, head_dim]"}
+    if wk_scale_reordered.shape[:2] != wk_q_packed_reordered.shape[:2]:
+        return {"performed": False, "reason": "wk_scale_reordered shape does not match W_K descriptor"}
+    if wk_min_reordered.shape[:2] != wk_q_packed_reordered.shape[:2]:
+        return {"performed": False, "reason": "wk_min_reordered shape does not match W_K descriptor"}
+
+    backend = hot_int4_integer_dot_tensor_ab_backend() if backend is None else str(backend).strip().lower()
+    if backend not in ("torch", "cuda"):
+        return {"performed": False, "reason": f"unsupported tensor A/B backend={backend!r}"}
+
+    device = metadata.payload_view.arena.device
+    hidden_dim = int(metadata.hidden_dim)
+    hidden_dim_groups = hidden_dim // 64
+    num_heads = int(q.size(0))
+    head_dim = int(q.size(1))
+    encoded_len = int(metadata.encoded_len)
+    num_kv_heads = int(wk_q_packed_reordered.size(0))
+    if hidden_dim_groups <= 0 or int(wk_q_packed_reordered.size(1)) != hidden_dim_groups:
+        return {
+            "performed": False,
+            "reason": (
+                f"W_K num_groups mismatch: wk={int(wk_q_packed_reordered.size(1))}, "
+                f"hidden={hidden_dim_groups}"
+            ),
+        }
+    if int(wk_q_packed_reordered.size(3)) != head_dim:
+        return {
+            "performed": False,
+            "reason": f"W_K head_dim mismatch: wk={int(wk_q_packed_reordered.size(3))}, q={head_dim}",
+        }
+    if num_kv_heads <= 0 or num_heads % num_kv_heads != 0:
+        return {
+            "performed": False,
+            "reason": f"num_heads must be divisible by num_kv_heads, got {num_heads}/{num_kv_heads}",
+        }
+    if tuple(hot_scores_a.shape) != (num_heads, encoded_len):
+        return {
+            "performed": False,
+            "reason": f"hot_scores_a shape mismatch: got {tuple(hot_scores_a.shape)}, expected {(num_heads, encoded_len)}",
+        }
+
+    sample_tokens = _hot_int4_integer_dot_debug_int_env(
+        "HS_BLOCK_W4A2_HOT_INT4_INTEGER_DOT_TENSOR_AB_SAMPLE_TOKENS",
+        128,
+    ) if sample_tokens is None else int(sample_tokens)
+    sample_heads = _hot_int4_integer_dot_debug_int_env(
+        "HS_BLOCK_W4A2_HOT_INT4_INTEGER_DOT_TENSOR_AB_SAMPLE_HEADS",
+        8,
+    ) if sample_heads is None else int(sample_heads)
+    atol = _hot_int4_integer_dot_debug_float_env(
+        "HS_BLOCK_W4A2_HOT_INT4_INTEGER_DOT_TENSOR_AB_ATOL",
+        1e-3,
+    ) if atol is None else float(atol)
+    rtol = _hot_int4_integer_dot_debug_float_env(
+        "HS_BLOCK_W4A2_HOT_INT4_INTEGER_DOT_TENSOR_AB_RTOL",
+        1e-3,
+    ) if rtol is None else float(rtol)
+
+    head_indices = _debug_select_evenly_spaced_indices(num_heads, sample_heads, device)
+    token_indices = _debug_select_evenly_spaced_indices(encoded_len, sample_tokens, device)
+    if int(head_indices.numel()) == 0 or int(token_indices.numel()) == 0:
+        result = {
+            "performed": True,
+            "passed": True,
+            "backend": backend,
+            "compared_count": 0,
+            "tensor_shape": (int(head_indices.numel()), int(token_indices.numel())),
+            "max_abs_error": 0.0,
+            "mean_abs_error": 0.0,
+            "p95_abs_error": 0.0,
+            "p99_abs_error": 0.0,
+            "max_relative_error": 0.0,
+            "mean_relative_error": 0.0,
+            "p95_relative_error": 0.0,
+            "p99_relative_error": 0.0,
+            "comparison_target": "hot INT4 score tensor A vs integer-dot tensor B",
+            "inside_production_score_kernel": False,
+            "hot_int4_contribution_only": True,
+            "atol": float(atol),
+            "rtol": float(rtol),
+        }
+        if return_tensors:
+            result["scores_a_sample"] = torch.empty((0, 0), device=device, dtype=torch.float32)
+            result["scores_b_sample"] = torch.empty((0, 0), device=device, dtype=torch.float32)
+        return result
+
+    hot_scores_a_sample = hot_scores_a.index_select(0, head_indices).index_select(1, token_indices).to(torch.float32)
+    token_indices_cpu = token_indices.detach().cpu().tolist()
+    head_indices_cpu = head_indices.detach().cpu().tolist()
+    token_chunk_indices_cpu = metadata.token_chunk_indices.index_select(0, token_indices).detach().cpu().tolist()
+    token_local_indices_cpu = metadata.token_local_indices.index_select(0, token_indices).detach().cpu().tolist()
+    token_block_size = 64
+    hot_group_counts = _debug_hot_group_counts_for_tokens(
+        metadata=metadata,
+        token_indices_cpu=token_indices_cpu,
+        token_chunk_indices_cpu=token_chunk_indices_cpu,
+        token_local_indices_cpu=token_local_indices_cpu,
+        token_block_size=token_block_size,
+    )
+
+    if backend == "cuda":
+        hot_scores_b_sample = _debug_block_w4a2_hot_int4_integer_dot_tensor_b_cuda(
+            metadata=metadata,
+            q=q,
+            wk_q_packed_reordered=wk_q_packed_reordered,
+            wk_scale_reordered=wk_scale_reordered,
+            wk_min_reordered=wk_min_reordered,
+            head_indices=head_indices,
+            token_indices=token_indices,
+            num_heads=num_heads,
+            num_kv_heads=num_kv_heads,
+            head_dim=head_dim,
+            cuda_ext=cuda_ext,
+        )
+    else:
+        hot_scores_b_sample = _debug_block_w4a2_hot_int4_integer_dot_tensor_b_torch(
+            metadata=metadata,
+            q=q,
+            wk_q_packed_reordered=wk_q_packed_reordered,
+            wk_scale_reordered=wk_scale_reordered,
+            wk_min_reordered=wk_min_reordered,
+            head_indices=head_indices,
+            token_indices=token_indices,
+            token_indices_cpu=token_indices_cpu,
+            head_indices_cpu=head_indices_cpu,
+            token_chunk_indices_cpu=token_chunk_indices_cpu,
+            token_local_indices_cpu=token_local_indices_cpu,
+            num_heads=num_heads,
+            num_kv_heads=num_kv_heads,
+            head_dim=head_dim,
+        )
+
+    abs_err = (hot_scores_b_sample - hot_scores_a_sample).abs()
+    rel_err = abs_err / torch.clamp(hot_scores_a_sample.abs(), min=1e-6)
+    passed = bool(torch.allclose(hot_scores_b_sample, hot_scores_a_sample, atol=float(atol), rtol=float(rtol)))
+    compared_count = int(abs_err.numel())
+    worst_linear = int(abs_err.view(-1).argmax().item()) if compared_count else -1
+    worst: Dict[str, Any] = {}
+    if worst_linear >= 0:
+        token_count = int(token_indices.numel())
+        worst_head_slot = worst_linear // token_count
+        worst_token_slot = worst_linear - worst_head_slot * token_count
+        worst_head_idx = int(head_indices_cpu[worst_head_slot])
+        worst_token_idx = int(token_indices_cpu[worst_token_slot])
+        worst_chunk_idx = int(token_chunk_indices_cpu[worst_token_slot])
+        worst_local_token = int(token_local_indices_cpu[worst_token_slot]) if worst_chunk_idx >= 0 else -1
+        worst_token_block = worst_local_token // token_block_size if worst_local_token >= 0 else -1
+        worst_token_offset = worst_local_token % token_block_size if worst_local_token >= 0 else -1
+        worst = {
+            "layer_idx": int(layer_idx),
+            "batch_idx": int(batch_idx),
+            "head_idx": worst_head_idx,
+            "token_idx": worst_token_idx,
+            "chunk_idx": worst_chunk_idx,
+            "token_block_idx": worst_token_block,
+            "token_offset": worst_token_offset,
+            "hot_group_count": int(hot_group_counts[worst_token_slot]) if worst_token_slot < len(hot_group_counts) else -1,
+            "a_existing_hot": float(hot_scores_a_sample[worst_head_slot, worst_token_slot].item()),
+            "b_integer_dot": float(hot_scores_b_sample[worst_head_slot, worst_token_slot].item()),
+            "abs_error": float(abs_err[worst_head_slot, worst_token_slot].item()),
+            "relative_error": float(rel_err[worst_head_slot, worst_token_slot].item()),
+        }
+
+    result = {
+        "performed": True,
+        "passed": passed,
+        "backend": backend,
+        "comparison_target": "existing isolated hot INT4 score tensor A vs integer-dot correction tensor B",
+        "inside_production_score_kernel": False,
+        "score_path_debug_checker": True,
+        "hot_int4_contribution_only": True,
+        "compared_count": compared_count,
+        "tensor_shape": (int(head_indices.numel()), int(token_indices.numel())),
+        "sampled_heads": int(head_indices.numel()),
+        "sampled_tokens": int(token_indices.numel()),
+        "max_abs_error": float(abs_err.max().item()) if compared_count else 0.0,
+        "mean_abs_error": float(abs_err.mean().item()) if compared_count else 0.0,
+        "p95_abs_error": _debug_quantile(abs_err, 0.95),
+        "p99_abs_error": _debug_quantile(abs_err, 0.99),
+        "max_relative_error": float(rel_err.max().item()) if compared_count else 0.0,
+        "mean_relative_error": float(rel_err.mean().item()) if compared_count else 0.0,
+        "p95_relative_error": _debug_quantile(rel_err, 0.95),
+        "p99_relative_error": _debug_quantile(rel_err, 0.99),
+        "worst_index": worst_linear,
+        "worst": worst,
+        "atol": float(atol),
+        "rtol": float(rtol),
+    }
+    if return_tensors:
+        result["sampled_heads_tensor"] = head_indices.detach()
+        result["sampled_tokens_tensor"] = token_indices.detach()
+        result["scores_a_sample"] = hot_scores_a_sample.detach()
+        result["scores_b_sample"] = hot_scores_b_sample.detach()
+    return result
+
+
+def format_hot_int4_integer_dot_tensor_ab_summary(result: Dict[str, Any]) -> str:
+    if not result.get("performed", False):
+        return f"[BlockW4A2HotInt4IntegerDotTensorAB] skipped: {result.get('reason', 'unknown')}"
+    worst = result.get("worst", {}) or {}
+    return (
+        "[BlockW4A2HotInt4IntegerDotTensorAB] "
+        f"target={result.get('comparison_target', 'hot-score-tensor')} "
+        f"backend={result.get('backend', 'unknown')} "
+        f"inside_score_kernel={int(bool(result.get('inside_production_score_kernel', False)))} "
+        f"hot_only={int(bool(result.get('hot_int4_contribution_only', False)))} "
+        f"shape={tuple(result.get('tensor_shape', (0, 0)))} "
+        f"compared={int(result.get('compared_count', 0))} "
+        f"max_abs={float(result.get('max_abs_error', 0.0)):.10e} "
+        f"mean_abs={float(result.get('mean_abs_error', 0.0)):.10e} "
+        f"p95_abs={float(result.get('p95_abs_error', 0.0)):.10e} "
+        f"p99_abs={float(result.get('p99_abs_error', 0.0)):.10e} "
+        f"max_rel={float(result.get('max_relative_error', 0.0)):.10e} "
+        f"p95_rel={float(result.get('p95_relative_error', 0.0)):.10e} "
+        f"p99_rel={float(result.get('p99_relative_error', 0.0)):.10e} "
+        f"passed={int(bool(result.get('passed', False)))} "
+        f"layer={int(worst.get('layer_idx', -1))} "
+        f"batch={int(worst.get('batch_idx', -1))} "
+        f"head={int(worst.get('head_idx', -1))} "
+        f"token={int(worst.get('token_idx', -1))} "
+        f"chunk={int(worst.get('chunk_idx', -1))} "
+        f"token_offset={int(worst.get('token_offset', -1))} "
+        f"hot_groups={int(worst.get('hot_group_count', -1))} "
+        f"worst_a={float(worst.get('a_existing_hot', 0.0)):.10e} "
+        f"worst_b={float(worst.get('b_integer_dot', 0.0)):.10e}"
+    )

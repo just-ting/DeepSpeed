@@ -19,7 +19,7 @@ from deepspeed.runtime.hs_offload.block_w4a2 import (
     estimate_block_w4a2_chunk_payload_bytes,
 )
 from deepspeed.runtime.hs_offload.config import HSOffloadConfig
-from deepspeed.runtime.hs_offload.hidden_store import CPUHiddenStore
+from deepspeed.runtime.hs_offload.hidden_store import HSHiddenStore
 from deepspeed.runtime.hs_offload.staging import GPUStageManager
 
 
@@ -136,7 +136,7 @@ def _run_block_w4a2_prefill_decode_case(
     hidden_dim: int = 4096,
     quant_group_size: int = 64,
     outlier_k: int = 10,
-) -> tuple[CPUHiddenStore, dict[str, int]]:
+) -> tuple[HSHiddenStore, dict[str, int]]:
     hs_test_config = _make_block_w4a2_store_test_config(
         max_gen_len=int(prompt_len + gen_len),
         hidden_dim=hidden_dim,
@@ -144,7 +144,7 @@ def _run_block_w4a2_prefill_decode_case(
         outlier_k=outlier_k,
         num_layers=num_layers,
     )
-    store = CPUHiddenStore(hs_test_config)
+    store = HSHiddenStore(hs_test_config)
     chunk_payload_bytes = estimate_block_w4a2_chunk_payload_bytes(
         chunk_tokens=64,
         hidden_dim=hidden_dim,
@@ -175,7 +175,7 @@ def _run_block_w4a2_prefill_decode_case(
 
 
 def test_hidden_store_tracks_padded_timeline_window(hs_test_config):
-    store = CPUHiddenStore(hs_test_config)
+    store = HSHiddenStore(hs_test_config)
 
     prefill_hidden = torch.randn(2, 6, hs_test_config.hidden_dim, device="cuda", dtype=torch.float16)
     decode_hidden = torch.randn(2, 1, hs_test_config.hidden_dim, device="cuda", dtype=torch.float16)
@@ -203,7 +203,7 @@ def test_hidden_store_tracks_padded_timeline_window(hs_test_config):
 
 
 def test_hidden_store_seq_lens_are_per_sample(hs_test_config):
-    store = CPUHiddenStore(hs_test_config)
+    store = HSHiddenStore(hs_test_config)
     prefill_hidden = torch.randn(2, 5, hs_test_config.hidden_dim, device="cuda", dtype=torch.float16)
     store.append_prefill(0, prefill_hidden)
 
@@ -220,7 +220,7 @@ def test_hidden_store_uses_configured_num_layers_for_codec():
     hs_test_config = _make_store_test_config(async_store=False, async_compression=False)
     hs_test_config.num_layers = 13
 
-    store = CPUHiddenStore(hs_test_config)
+    store = HSHiddenStore(hs_test_config)
 
     assert store.num_layers == 13
     assert store.codec.num_layers == 13
@@ -228,7 +228,7 @@ def test_hidden_store_uses_configured_num_layers_for_codec():
 
 def test_hidden_store_sync_offload_flush_has_no_ready_event():
     hs_test_config = _make_store_test_config(async_store=False, async_compression=False)
-    store = CPUHiddenStore(hs_test_config)
+    store = HSHiddenStore(hs_test_config)
     prefill_hidden = torch.empty(1, 0, hs_test_config.hidden_dim, device="cuda", dtype=torch.float16)
     decode_hidden = torch.randn(1, 1, hs_test_config.hidden_dim, device="cuda", dtype=torch.float16)
 
@@ -241,7 +241,7 @@ def test_hidden_store_sync_offload_flush_has_no_ready_event():
 
 def test_hidden_store_async_offload_flush_has_ready_event():
     hs_test_config = _make_store_test_config(async_store=True, async_compression=False)
-    store = CPUHiddenStore(hs_test_config)
+    store = HSHiddenStore(hs_test_config)
     prefill_hidden = torch.empty(1, 0, hs_test_config.hidden_dim, device="cuda", dtype=torch.float16)
     decode_hidden = torch.randn(1, 1, hs_test_config.hidden_dim, device="cuda", dtype=torch.float16)
 
@@ -254,7 +254,7 @@ def test_hidden_store_async_offload_flush_has_ready_event():
 
 def test_hidden_store_async_compression_preserves_flushed_blocks_after_active_block_reuse():
     hs_test_config = _make_store_test_config(async_store=True, async_compression=True)
-    store = CPUHiddenStore(hs_test_config)
+    store = HSHiddenStore(hs_test_config)
     staging = GPUStageManager(hs_test_config)
 
     prefill_hidden = torch.empty(1, 0, hs_test_config.hidden_dim, device="cuda", dtype=torch.float16)
@@ -278,7 +278,7 @@ def test_hidden_store_async_compression_preserves_flushed_blocks_after_active_bl
 def test_staging_compressed_only_restore_skips_full_hidden_materialization():
     hs_test_config = _make_store_test_config(async_store=False, async_compression=False)
     hs_test_config.block_size = 2
-    store = CPUHiddenStore(hs_test_config)
+    store = HSHiddenStore(hs_test_config)
     staging = GPUStageManager(hs_test_config)
 
     prefill_hidden = torch.randn(1, 2, hs_test_config.hidden_dim, device="cuda", dtype=torch.float16)
@@ -314,7 +314,7 @@ def test_staging_compressed_only_restore_builds_cached_metadata_for_each_batch()
     hs_test_config = _make_store_test_config(async_store=False, async_compression=False)
     hs_test_config.block_size = 2
     hs_test_config.hidden_dim = 8
-    store = CPUHiddenStore(hs_test_config)
+    store = HSHiddenStore(hs_test_config)
     staging = GPUStageManager(hs_test_config)
 
     prefill_hidden = torch.randn(2, 2, hs_test_config.hidden_dim, device="cuda", dtype=torch.float16)
@@ -356,7 +356,7 @@ def test_hidden_store_layer_alias_reuses_previous_layer_block_storage():
     hs_test_config.layer_alias_enabled = True
     hs_test_config.layer_alias_threshold = 0.999
 
-    store = CPUHiddenStore(hs_test_config)
+    store = HSHiddenStore(hs_test_config)
     staging = GPUStageManager(hs_test_config)
 
     prefill_hidden = torch.randn(1, 4, hs_test_config.hidden_dim, device="cuda", dtype=torch.float16)
@@ -500,7 +500,7 @@ def test_block_w4a2_chunk_payload_formula_matches_actual_full_chunk_variants(
         quant_group_size=quant_group_size,
         outlier_k=outlier_k,
     )
-    store = CPUHiddenStore(hs_test_config)
+    store = HSHiddenStore(hs_test_config)
 
     chunk_hidden = torch.randn(64, hs_test_config.hidden_dim, device="cuda", dtype=torch.float16)
     encoded = store.codec.encode(chunk_hidden, 0, 0)
@@ -520,7 +520,7 @@ def test_block_w4a2_chunk_payload_formula_matches_actual_full_chunk_variants(
 
 def test_block_w4a2_chunk_payload_formula_unsupported_group_size_fails_fast():
     hs_test_config = _make_block_w4a2_store_test_config(quant_group_size=32)
-    store = CPUHiddenStore(hs_test_config)
+    store = HSHiddenStore(hs_test_config)
     chunk_hidden = torch.randn(64, hs_test_config.hidden_dim, device="cuda", dtype=torch.float16)
     encoded = store.codec.encode(chunk_hidden, 0, 0)
 
@@ -539,7 +539,7 @@ def test_block_w4a2_chunk_payload_formula_unsupported_group_size_fails_fast():
 
 def test_block_w4a2_partial_chunk_stays_in_active_tail_until_full():
     hs_test_config = _make_block_w4a2_store_test_config()
-    store = CPUHiddenStore(hs_test_config)
+    store = HSHiddenStore(hs_test_config)
 
     chunk_hidden = torch.randn(32, hs_test_config.hidden_dim, device="cuda", dtype=torch.float16)
     with pytest.raises(RuntimeError):
@@ -633,7 +633,7 @@ def test_block_w4a2_exact_allocation_prompt_tail_and_decode_flush(
 
 def test_cuda_payload_arena_block_w4a2_exact_allocation_preserves_chunk_views_and_reorder():
     hs_test_config = _make_block_w4a2_store_test_config()
-    store = CPUHiddenStore(hs_test_config)
+    store = HSHiddenStore(hs_test_config)
 
     prefill_hidden = torch.randn(2, 128, hs_test_config.hidden_dim, device="cuda", dtype=torch.float16)
     store.append_prefill(0, prefill_hidden)

@@ -1,0 +1,125 @@
+#include <torch/extension.h>
+
+
+torch::Tensor ash_static_decode_all_layers_cuda(
+    torch::Tensor prefix_q,
+    torch::Tensor prefix_scale,
+    torch::Tensor prefix_min,
+    torch::Tensor normal_q,
+    torch::Tensor normal_scale,
+    torch::Tensor normal_min,
+    torch::Tensor normal_mag,
+    torch::Tensor split_q,
+    torch::Tensor split_scale,
+    torch::Tensor split_min,
+    torch::Tensor split_mag,
+    torch::Tensor split_flags,
+    torch::Tensor normal_index,
+    torch::Tensor split_index,
+    int64_t num_layers,
+    int64_t seq_len,
+    int64_t prefix_layers,
+    int64_t base_group_size,
+    int64_t split_group_size,
+    int64_t base_num_groups,
+    int64_t num_normal_groups,
+    int64_t num_split_base_groups,
+    int64_t num_split_physical_groups,
+    int64_t block_tokens,
+    int64_t hidden_dim,
+    int64_t quant_group_size,
+    bool output_fp32);
+
+torch::Tensor ash_static_decode_layer_cuda(
+    torch::Tensor prefix_q,
+    torch::Tensor prefix_scale,
+    torch::Tensor prefix_min,
+    torch::Tensor normal_q,
+    torch::Tensor normal_scale,
+    torch::Tensor normal_min,
+    torch::Tensor normal_mag,
+    torch::Tensor split_q,
+    torch::Tensor split_scale,
+    torch::Tensor split_min,
+    torch::Tensor split_mag,
+    torch::Tensor split_flags,
+    torch::Tensor normal_index,
+    torch::Tensor split_index,
+    int64_t num_layers,
+    int64_t seq_len,
+    int64_t prefix_layers,
+    int64_t base_group_size,
+    int64_t split_group_size,
+    int64_t base_num_groups,
+    int64_t num_normal_groups,
+    int64_t num_split_base_groups,
+    int64_t num_split_physical_groups,
+    int64_t block_tokens,
+    int64_t hidden_dim,
+    int64_t quant_group_size,
+    int64_t layer_idx,
+    bool output_fp32);
+
+
+torch::Tensor ash_fused_attn_ref_cuda(
+    torch::Tensor prefix_q,
+    torch::Tensor prefix_scale,
+    torch::Tensor prefix_min,
+    torch::Tensor normal_q,
+    torch::Tensor normal_scale,
+    torch::Tensor normal_min,
+    torch::Tensor normal_mag,
+    torch::Tensor split_q,
+    torch::Tensor split_scale,
+    torch::Tensor split_min,
+    torch::Tensor split_mag,
+    torch::Tensor split_flags,
+    torch::Tensor normal_index,
+    torch::Tensor split_index,
+    torch::Tensor seq_lens,
+    torch::Tensor query_states,
+    torch::Tensor k_weight,
+    torch::Tensor v_weight,
+    torch::Tensor cos,
+    torch::Tensor sin,
+    torch::Tensor position_ids,
+    torch::Tensor token_positions,
+    torch::Tensor current_key_states,
+    torch::Tensor current_value_states,
+    torch::Tensor attention_mask,
+    int64_t num_layers,
+    int64_t seq_len,
+    int64_t prefix_layers,
+    int64_t base_group_size,
+    int64_t split_group_size,
+    int64_t base_num_groups,
+    int64_t num_normal_groups,
+    int64_t num_split_base_groups,
+    int64_t num_split_physical_groups,
+    int64_t block_tokens,
+    int64_t hidden_dim,
+    int64_t quant_group_size,
+    int64_t layer_idx,
+    int64_t num_heads,
+    int64_t num_key_value_heads,
+    int64_t head_dim,
+    double scale,
+    bool include_current);
+
+PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
+    m.def(
+        "ash_static_decode_all_layers",
+        &ash_static_decode_all_layers_cuda,
+        "Decode all layers from ASH static GPU layout (reference CUDA kernel)"
+    );
+    m.def(
+        "ash_static_decode_layer",
+        &ash_static_decode_layer_cuda,
+        "Decode one selected layer from ASH static GPU layout (reference CUDA kernel)"
+    );
+    m.def(
+        "ash_fused_attn_ref",
+        &ash_fused_attn_ref_cuda,
+        "ASH static layout fused attention reference kernel"
+    );
+}
