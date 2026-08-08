@@ -1,6 +1,0 @@
-[sample 0]
-effective_prompt_len=7
-full_text:
-Paris is the capital city of France and is known as the City of Light. It is a major cultural and commercial centre and is home to the world’s largest art museum, the Lou
-generated_text:
-France and is known as the City of Light. It is a major cultural and commercial centre and is home to the world’s largest art museum, the Lou

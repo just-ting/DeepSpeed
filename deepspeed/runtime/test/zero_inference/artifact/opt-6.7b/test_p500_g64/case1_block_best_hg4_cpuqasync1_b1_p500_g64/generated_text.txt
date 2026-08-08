@@ -1,6 +1,0 @@
-[sample 0]
-effective_prompt_len=7
-full_text:
-Paris is the capital city of France, and the most populous city in the country. It is the capital of the Île-de-France region, which is the most populous region in France. The city is located in the Île-de-France region, which is the most populous region in France. The city is located in
-generated_text:
- France, and the most populous city in the country. It is the capital of the Île-de-France region, which is the most populous region in France. The city is located in the Île-de-France region, which is the most populous region in France. The city is located in

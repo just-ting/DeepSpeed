@@ -65,3 +65,8 @@ tests/unit/saved_checkpoint/
 venv
 *.nsys-rep
 *.sqlite
+
+# AshCache experiment outputs belong in the superproject's runs/ directory.
+deepspeed/runtime/hs_offload/scripts/test/
+deepspeed/runtime/test/zero_inference/artifact/
+deepspeed/runtime/test/zero_inference/observe_baseline_overlap/
