@@ -1,6 +1,10 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=../../hs_offload/scripts/_ashcache_paths.sh
+source "${SCRIPT_DIR}/../../hs_offload/scripts/_ashcache_paths.sh"
+
 # ASH-only batch sweep/smoke runner.
 #
 # Minimal ASH fused smoke:
@@ -40,7 +44,7 @@ QUANT_BITS="${QUANT_BITS:-4}"
 QUANT_GROUP_SIZE="${QUANT_GROUP_SIZE:-64}"
 GPU_INCLUDE="${GPU_INCLUDE:-localhost:0}"
 MASTER_PORT_BASE="${MASTER_PORT_BASE:-30950}"
-PYTHONPATH_VALUE="${PYTHONPATH:-/home/jt/hs-offload-inference/third-party/DeepSpeed:/home/jt/hs-offload-inference/third-party/transformers/src:/home/jt/hs-offload-inference/research/hs_offload/cpp_extensions/ggml_q4_cpu:/home/jt/hs-offload-inference/research/hs_offload/cpp_extensions/q4_cpu}"
+PYTHONPATH_VALUE="${PYTHONPATH_VALUE:-${ASH_PYTHONPATH}}"
 SCRIPT="${SCRIPT:-third-party/DeepSpeed/deepspeed/runtime/test/zero_inference/run_hs_offload_model.py}"
 DEEPSPEED_BIN="${DEEPSPEED_BIN:-deepspeed}"
 PROMPT_MODE="${PROMPT_MODE:-default}"

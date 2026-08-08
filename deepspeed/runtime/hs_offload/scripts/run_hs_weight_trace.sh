@@ -1,11 +1,15 @@
 #!/bin/bash
 
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=_ashcache_paths.sh
+source "${SCRIPT_DIR}/_ashcache_paths.sh"
+
 MODEL_NAME="Llama-2-7b-hf"
 
-export PYTHONPATH="/home/jt/hs-offload-inference/third-party/DeepSpeed:/home/jt/hs-offload-inference/third-party/transformers/src:/home/jt/hs-offload-inference/third-party/lm-evaluation-harness"
-export MODEL="/home/share/models/${MODEL_NAME}"
-export OUT="/home/jt/hs-offload-inference/third-party/DeepSpeed/deepspeed/runtime/hs_offload/scripts/test/test_hs_weight_trace/${MODEL_NAME}"
-export NVME_DIR="/home/jt/hs-offload-inference/third-party/DeepSpeed/deepspeed/runtime/hs_offload/scripts/test/test_hs_weight_trace/${MODEL_NAME}/tmp/ds_nvme_offload"
+export PYTHONPATH="${ASH_PYTHONPATH}"
+export MODEL="${ASH_MODEL_ROOT}/${MODEL_NAME}"
+export OUT="${ASH_RUN_ROOT}/legacy/test_hs_weight_trace/${MODEL_NAME}"
+export NVME_DIR="${OUT}/tmp/ds_nvme_offload"
 
 mkdir -p "$OUT" "$NVME_DIR"
 LOG_FILE="$OUT/run_weight_trace_$(date +%Y%m%d_%H%M%S).log"

@@ -1,5 +1,9 @@
 #!/bin/bash
 
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=_ashcache_paths.sh
+source "${SCRIPT_DIR}/_ashcache_paths.sh"
+
 # """
 # HS_OUTLIER_K=64 ./run_lm_eval.sh
 # """
@@ -7,7 +11,7 @@
 MODEL_NAME="Llama-2-13b-hf"
 # MODEL_NAME="Llama-2-70b-hf"
 OUTLIER_K="${HS_OUTLIER_K:-${OUTLIER_K:-8}}"
-NVME_DIR="/home/jt/hs-offload-inference/third-party/DeepSpeed/deepspeed/runtime/hs_offload/scripts/test/test_codecs_performance/${MODEL_NAME}/tmp/ds_nvme_offload"
+NVME_DIR="${ASH_RUN_ROOT}/legacy/test_codecs_performance/${MODEL_NAME}/tmp/ds_nvme_offload"
 LIMIT="${LIMIT:-10}"
 
 if [ "$#" -eq 0 ]; then
@@ -44,7 +48,7 @@ else
     CODECS=("$@")
 fi
 
-BASE_DIR="/home/jt/hs-offload-inference/third-party/DeepSpeed/deepspeed/runtime/hs_offload/scripts/test/test_codecs_performance/test_int4_weight/${MODEL_NAME}"
+BASE_DIR="${ASH_RUN_ROOT}/legacy/test_codecs_performance/test_int4_weight/${MODEL_NAME}"
 mkdir -p "${BASE_DIR}" "${NVME_DIR}"
 
 for CODEC_NAME in "${CODECS[@]}"; do
@@ -59,7 +63,7 @@ for CODEC_NAME in "${CODECS[@]}"; do
     # FP16 weight in GPU
     # MODEL_ARGS="pretrained=/home/share/models/${MODEL_NAME},hs_offload=True,hs_device=cpu,hs_codec_name=${CODEC_NAME},dtype=float16,ds_batch_size=1"
     # INT4 weight in GPU
-    MODEL_ARGS="pretrained=/home/share/models/${MODEL_NAME},hs_offload=True,hs_device=cpu,hs_codec_name=${CODEC_NAME},dtype=float16,ds_batch_size=1,quant_bits=4,quant_group_size=64"
+    MODEL_ARGS="pretrained=${ASH_MODEL_ROOT}/${MODEL_NAME},hs_offload=True,hs_device=cpu,hs_codec_name=${CODEC_NAME},dtype=float16,ds_batch_size=1,quant_bits=4,quant_group_size=64"
     # FP16 weight in CPU
     # MODEL_ARGS="pretrained=/home/share/models/${MODEL_NAME},hs_offload=True,hs_device=cpu,hs_codec_name=${CODEC_NAME},dtype=float16,ds_batch_size=1,cpu_offload=True,pin_memory=1"
     # INT8 weight in CPU
@@ -78,7 +82,7 @@ for CODEC_NAME in "${CODECS[@]}"; do
     fi
 
     env HS_PROFILE=1 HS_PROFILE_OUTPUT="${PROFILE_OUT}" \
-    PYTHONPATH="/home/jt/hs-offload-inference/third-party/DeepSpeed:/home/jt/hs-offload-inference/third-party/transformers/src:/home/jt/hs-offload-inference/third-party/lm-evaluation-harness" \
+    PYTHONPATH="${ASH_PYTHONPATH}" \
     /usr/bin/time -p conda run -n deepspeed_v1 deepspeed \
     --num_gpus 1 --master_port 29614 --no_local_rank --module lm_eval \
     --model hs-offload-hf \

@@ -1,6 +1,10 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=../../hs_offload/scripts/_ashcache_paths.sh
+source "${SCRIPT_DIR}/../../hs_offload/scripts/_ashcache_paths.sh"
+
 # Pure-HuggingFace (no DeepSpeed) latency baseline sweep runner.
 #
 # Companion to run_qbclerp_batch_sweep.sh's qbclerp / ds_kv_offload_cpu_attn /
@@ -21,7 +25,7 @@ SCRIPT="${SCRIPT:-third-party/DeepSpeed/deepspeed/runtime/test/zero_inference/ru
 HS_USE_CONDA="${HS_USE_CONDA:-1}"
 HS_CONDA_ENV="${HS_CONDA_ENV:-deepspeed_v1}"
 HS_LOCAL_RANK="${HS_LOCAL_RANK:-1}"
-PYTHONPATH_VALUE="${PYTHONPATH:-/home/jt/hs-offload-inference/third-party/DeepSpeed:/home/jt/hs-offload-inference/third-party/transformers/src:/home/jt/hs-offload-inference/third-party/lm-evaluation-harness}"
+PYTHONPATH_VALUE="${PYTHONPATH_VALUE:-${ASH_PYTHONPATH}}"
 
 HS_MODELS="${HS_MODELS:-Llama-2-7b-hf opt-6.7b}"
 HS_PROMPT_LENS="${HS_PROMPT_LENS:-512}"
@@ -40,7 +44,7 @@ HS_WEIGHT_QUANT_BITS="${HS_WEIGHT_QUANT_BITS:-4}"
 HS_WEIGHT_GROUP_SIZE="${HS_WEIGHT_GROUP_SIZE:-64}"
 PROMPT_MODE="${PROMPT_MODE:-default}"
 
-HS_BASE_OUTPUT_DIR="${HS_BASE_OUTPUT_DIR:-/home/jt/hs-offload-inference/paper_latency_final}"
+HS_BASE_OUTPUT_DIR="${HS_BASE_OUTPUT_DIR:-${ASH_RUN_ROOT}/latency}"
 HS_OUTPUT_SUBDIR="${HS_OUTPUT_SUBDIR:-hf_baseline_latency_sweep}"
 HS_DRY_RUN="${HS_DRY_RUN:-0}"
 HS_CONTINUE_ON_ERROR="${HS_CONTINUE_ON_ERROR:-0}"

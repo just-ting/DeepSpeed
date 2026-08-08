@@ -1,12 +1,16 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=../../hs_offload/scripts/_ashcache_paths.sh
+source "${SCRIPT_DIR}/../../hs_offload/scripts/_ashcache_paths.sh"
+
 # Tiny LLaMA HS-offload BlockW4A2 rebuild smoke.
 # This intentionally uses --hs-decode-path rebuild; RoPE fused-kernel routing is guarded separately.
 
-MODEL="${MODEL:-/home/share/models/Llama-2-7b-hf}"
+MODEL="${MODEL:-${ASH_MODEL_ROOT}/Llama-2-7b-hf}"
 SCRIPT="${SCRIPT:-third-party/DeepSpeed/deepspeed/runtime/test/zero_inference/run_hs_offload_model.py}"
-PYTHONPATH_BASE="${PYTHONPATH_BASE:-/home/jt/hs-offload-inference/third-party/DeepSpeed:/home/jt/hs-offload-inference/third-party/transformers/src:/home/jt/hs-offload-inference/research/hs_offload/cpp_extensions/ggml_q4_cpu:/home/jt/hs-offload-inference/research/hs_offload/cpp_extensions/q4_cpu}"
+PYTHONPATH_BASE="${PYTHONPATH_BASE:-${ASH_PYTHONPATH}}"
 
 model_tag_from_path() {
     local raw
@@ -15,7 +19,7 @@ model_tag_from_path() {
 }
 
 MODEL_TAG="${MODEL_TAG:-$(model_tag_from_path "${MODEL}")}"
-BASE_ART="${BASE_ART:-/home/jt/hs-offload-inference/third-party/DeepSpeed/deepspeed/runtime/test/zero_inference/artifact/${MODEL_TAG}/block_codec_llama_rebuild_smoke}"
+BASE_ART="${BASE_ART:-${ASH_RUN_ROOT}/legacy/${MODEL_TAG}/block_codec_llama_rebuild_smoke}"
 BASE_OFFLOAD="${BASE_OFFLOAD:-${BASE_ART}/offload}"
 
 BATCH_SIZE="${BATCH_SIZE:-1}"

@@ -2,15 +2,15 @@
 import argparse
 import csv
 import json
+import os
 import sys
 from collections import defaultdict
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
 
-DEFAULT_BASE_ART = Path(
-    "/home/jt/hs-offload-inference/third-party/DeepSpeed/deepspeed/runtime/test/zero_inference/artifact/opt-6.7b/block_vs_sparse_ablation"
-)
+REPO_ROOT = Path(os.environ.get("ASH_REPO_ROOT", Path(__file__).resolve().parents[6]))
+DEFAULT_BASE_ART = REPO_ROOT / "runs" / "legacy" / "opt-6.7b" / "block_vs_sparse_ablation"
 
 SUMMARY_COLUMNS = [
     "case",

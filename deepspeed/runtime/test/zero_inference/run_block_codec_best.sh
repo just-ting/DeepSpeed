@@ -1,6 +1,10 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=../../hs_offload/scripts/_ashcache_paths.sh
+source "${SCRIPT_DIR}/../../hs_offload/scripts/_ashcache_paths.sh"
+
 # Best-known BlockW4A2 comparison script.
 # Defaults are intentionally overrideable from the shell.
 # Example override:
@@ -23,7 +27,7 @@ esac
 SCRIPT="${SCRIPT:-third-party/DeepSpeed/deepspeed/runtime/test/zero_inference/run_hs_offload_model.py}"
 VALIDATOR="${VALIDATOR:-third-party/DeepSpeed/deepspeed/runtime/test/zero_inference/validate_hs_profile.py}"
 PYTHON_BIN="${PYTHON_BIN:-python3}"
-PYTHONPATH_BASE="${PYTHONPATH_BASE:-/home/jt/hs-offload-inference/third-party/DeepSpeed:/home/jt/hs-offload-inference/third-party/transformers/src:/home/jt/hs-offload-inference/research/hs_offload/cpp_extensions/ggml_q4_cpu:/home/jt/hs-offload-inference/research/hs_offload/cpp_extensions/q4_cpu}"
+PYTHONPATH_BASE="${PYTHONPATH_BASE:-${ASH_PYTHONPATH}}"
 
 model_tag_from_path() {
     local raw
@@ -52,7 +56,7 @@ case "${MODE}" in
         ART_SUFFIX="block_codec_compare_test"
         ;;
 esac
-BASE_ART="${BASE_ART:-/home/jt/hs-offload-inference/third-party/DeepSpeed/deepspeed/runtime/test/zero_inference/artifact/${MODEL_TAG}/${ART_SUFFIX}}"
+BASE_ART="${BASE_ART:-${ASH_RUN_ROOT}/legacy/${MODEL_TAG}/${ART_SUFFIX}}"
 BASE_OFFLOAD="${BASE_OFFLOAD:-${BASE_ART}/offload}"
 RUN_BASELINES="${RUN_BASELINES:-0}"
 

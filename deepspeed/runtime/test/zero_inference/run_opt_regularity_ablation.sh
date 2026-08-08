@@ -1,6 +1,10 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=../../hs_offload/scripts/_ashcache_paths.sh
+source "${SCRIPT_DIR}/../../hs_offload/scripts/_ashcache_paths.sh"
+
 MODEL="${MODEL:-/home/share/models/opt-6.7b}"
 LOOPS="${LOOPS:-3}"
 PROMPT_SWEEP="${PROMPT_SWEEP:-512}"
@@ -12,9 +16,9 @@ SUMMARY_PARSER="${SUMMARY_PARSER:-third-party/DeepSpeed/deepspeed/runtime/test/z
 VALIDATOR="${VALIDATOR:-third-party/DeepSpeed/deepspeed/runtime/test/zero_inference/validate_hs_profile.py}"
 PYTHON_BIN="${PYTHON_BIN:-python3}"
 DEEPSPEED_BIN="${DEEPSPEED_BIN:-deepspeed}"
-PYTHONPATH_BASE="${PYTHONPATH_BASE:-/home/jt/hs-offload-inference/third-party/DeepSpeed:/home/jt/hs-offload-inference/third-party/transformers/src:/home/jt/hs-offload-inference/research/hs_offload/cpp_extensions/ggml_q4_cpu:/home/jt/hs-offload-inference/research/hs_offload/cpp_extensions/q4_cpu}"
+PYTHONPATH_BASE="${PYTHONPATH_BASE:-${ASH_PYTHONPATH}}"
 
-BASE_ART="${BASE_ART:-/home/jt/hs-offload-inference/third-party/DeepSpeed/deepspeed/runtime/test/zero_inference/artifact/opt-6.7b/block_vs_sparse_ablation}"
+BASE_ART="${BASE_ART:-${ASH_RUN_ROOT}/legacy/opt-6.7b/block_vs_sparse_ablation}"
 BASE_OFFLOAD="${BASE_OFFLOAD:-${BASE_ART}/offload}"
 SUMMARY_DIR="${BASE_ART}/summary"
 

@@ -1,6 +1,10 @@
 #!/bin/bash
 set -euo pipefail
 
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=_ashcache_paths.sh
+source "${SCRIPT_DIR}/_ashcache_paths.sh"
+
 # Paper-oriented generation-quality evaluation for HS anchor_delta_int4.
 # Runs generation tasks so HF generate()/decode cache is exercised.
 # Default comparison cases:
@@ -41,7 +45,7 @@ TASKS="${HS_TASKS:-coqa,gsm8k,truthfulqa_gen}"
 LIMIT="${HS_LIMIT:-100}"
 CASES_STR="${HS_EVAL_CASES:-fp16_rebuild anchor_delta_rebuild anchor_delta_fused nlerp_p0_g2 nlerp_p0_g4 nlerp_p0_g8 nlerp_p2_g2 nlerp_p2_g4 nlerp_p2_g8 nlerp_p4_g2 nlerp_p4_g4 nlerp_p4_g8}"
 
-BASE_OUTPUT_DIR="${HS_BASE_OUTPUT_DIR:-/home/jt/hs-offload-inference/paper_accuracy}"
+BASE_OUTPUT_DIR="${HS_BASE_OUTPUT_DIR:-${ASH_RUN_ROOT}/accuracy}"
 OUTPUT_SUBDIR="${HS_OUTPUT_SUBDIR:-anchor_delta_generation_quality}"
 WEIGHT_QUANT_BITS="${HS_WEIGHT_QUANT_BITS:-4}"
 WEIGHT_GROUP_SIZE="${HS_WEIGHT_GROUP_SIZE:-64}"
@@ -76,7 +80,7 @@ ASH_STATIC_COMPARE_REL_L2_TOL="${HS_ASH_STATIC_COMPARE_REL_L2_TOL:-0.0}"
 CPU_OFFLOAD="${HS_CPU_OFFLOAD:-1}"
 PIN_MEMORY="${HS_PIN_MEMORY:-1}"
 
-PYTHONPATH_VALUE="${PYTHONPATH:+${PYTHONPATH}:}/home/jt/hs-offload-inference/third-party/DeepSpeed:/home/jt/hs-offload-inference/third-party/transformers/src:/home/jt/hs-offload-inference/third-party/lm-evaluation-harness"
+PYTHONPATH_VALUE="${ASH_PYTHONPATH}"
 CONDA_ENV="${HS_CONDA_ENV:-deepspeed_v1}"
 MASTER_PORT_BASE="${HS_MASTER_PORT_BASE:-29640}"
 
@@ -103,7 +107,7 @@ hs_max_gen_len_arg() {
 case_model_args() {
     local model_name="$1"
     local case_name="$2"
-    local model_path="/home/share/models/${model_name}"
+    local model_path="${ASH_MODEL_ROOT}/${model_name}"
     local common="pretrained=${model_path},hs_offload=True,hs_device=${HS_DEVICE},dtype=float16,ds_batch_size=${DS_BATCH_SIZE},quant_bits=${WEIGHT_QUANT_BITS},quant_group_size=${WEIGHT_GROUP_SIZE},hs_compressed_staging=True,hs_decode_hidden_prefetch_overlap=True,hs_async_hidden_offload=True,hs_async_compression=False$(hs_max_gen_len_arg)$(model_needs_cpu_offload_arg)"
 
     if [[ "${case_name}" =~ ^ash_p([0-9]+)_b([0-9]+)_s([0-9]+)_k([0-9]+)(_prefixfp16)?(_dirfp16)?$ ]]; then

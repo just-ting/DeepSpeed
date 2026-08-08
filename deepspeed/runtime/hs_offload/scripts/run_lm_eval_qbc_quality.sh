@@ -1,6 +1,10 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=_ashcache_paths.sh
+source "${SCRIPT_DIR}/_ashcache_paths.sh"
+
 # QBC generation-quality evaluation through lm-eval's hs-offload-hf model.
 # HS_QBC_COMPARE=1 records global qbc_total_* and per-layer qbc_layer_<id>_total_* fields.
 
@@ -8,7 +12,7 @@ MODELS_STR="${HS_MODELS:-Llama-2-7b-hf}"
 TASKS="${HS_TASKS:-coqa,gsm8k,truthfulqa_gen}"
 LIMIT="${HS_LIMIT:-100}"
 CASES_STR="${HS_EVAL_CASES:-fp16_rebuild qbc_fp16_g4_single qbc_fp16_g6_single qbc_fp16_g8_single qbc_fp16_g8_two_s3 qbc_fp16_g8_two_s4 qbc_fp16_g8_mid_s3 qbc_fp16_g8_mid_s4 qbc_int4_g4_single qbc_int4_g6_single qbc_int4_g8_single qbc_int4_g8_two_s3 qbc_int4_g8_two_s4 qbc_int4_g8_mid_s3 qbc_int4_g8_mid_s4}"
-BASE_OUTPUT_DIR="${HS_BASE_OUTPUT_DIR:-/home/jt/hs-offload-inference/paper_accuracy}"
+BASE_OUTPUT_DIR="${HS_BASE_OUTPUT_DIR:-${ASH_RUN_ROOT}/accuracy}"
 OUTPUT_SUBDIR="${HS_OUTPUT_SUBDIR:-qbc_generation_quality}"
 WEIGHT_QUANT_BITS="${HS_WEIGHT_QUANT_BITS:-4}"
 WEIGHT_GROUP_SIZE="${HS_WEIGHT_GROUP_SIZE:-64}"
@@ -26,7 +30,7 @@ CPU_OFFLOAD="${HS_CPU_OFFLOAD:-0}"
 PIN_MEMORY="${HS_PIN_MEMORY:-0}"
 CONDA_ENV="${HS_CONDA_ENV:-deepspeed_v1}"
 MASTER_PORT_BASE="${HS_MASTER_PORT_BASE:-29840}"
-PYTHONPATH_VALUE="${PYTHONPATH:+${PYTHONPATH}:}/home/jt/hs-offload-inference/third-party/DeepSpeed:/home/jt/hs-offload-inference/third-party/transformers/src:/home/jt/hs-offload-inference/third-party/lm-evaluation-harness"
+PYTHONPATH_VALUE="${ASH_PYTHONPATH}"
 
 read -r -a MODELS <<< "${MODELS_STR}"
 read -r -a CASES <<< "${CASES_STR}"
@@ -48,7 +52,7 @@ qbc_args() {
 
 case_model_args() {
     local model_name="$1" case_name="$2"
-    local model_path="/home/share/models/${model_name}"
+    local model_path="${ASH_MODEL_ROOT}/${model_name}"
     local common="pretrained=${model_path},hs_offload=True,hs_device=${HS_DEVICE},dtype=float16,ds_batch_size=${DS_BATCH_SIZE},quant_bits=${WEIGHT_QUANT_BITS},quant_group_size=${WEIGHT_GROUP_SIZE},hs_compressed_staging=True,hs_decode_hidden_prefetch_overlap=True,hs_async_hidden_offload=True,hs_async_compression=False$(optional_model_args)"
     case "${case_name}" in
         fp16_rebuild)

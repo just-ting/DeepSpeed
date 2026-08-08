@@ -1,12 +1,16 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-BASE_ART="/home/jt/hs-offload-inference/third-party/DeepSpeed/deepspeed/runtime/test/zero_inference/artifact/opt-6.7b/breakdown"
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=../../hs_offload/scripts/_ashcache_paths.sh
+source "${SCRIPT_DIR}/../../hs_offload/scripts/_ashcache_paths.sh"
+
+BASE_ART="${BASE_ART:-${ASH_RUN_ROOT}/legacy/opt-6.7b/breakdown}"
 BASE_OFFLOAD="${BASE_ART}/offload"
-MODEL="/home/share/models/opt-6.7b"
+MODEL="${MODEL:-${ASH_MODEL_ROOT}/opt-6.7b}"
 SCRIPT="third-party/DeepSpeed/deepspeed/runtime/test/zero_inference/run_hs_offload_model.py"
 
-PYTHONPATH_BASE="/home/jt/hs-offload-inference/third-party/DeepSpeed:/home/jt/hs-offload-inference/third-party/transformers/src:/home/jt/hs-offload-inference/research/hs_offload/cpp_extensions/ggml_q4_cpu:/home/jt/hs-offload-inference/research/hs_offload/cpp_extensions/q4_cpu"
+PYTHONPATH_BASE="${PYTHONPATH_BASE:-${ASH_PYTHONPATH}}"
 
 mkdir -p "${BASE_ART}" "${BASE_OFFLOAD}"
 
