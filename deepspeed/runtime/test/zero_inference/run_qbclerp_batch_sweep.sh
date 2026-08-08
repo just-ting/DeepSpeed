@@ -50,14 +50,20 @@ set -euo pipefail
 #   HS_OUTPUT_SUBDIR="qbclerp_vs_kv_baselines" \
 #   bash third-party/DeepSpeed/deepspeed/runtime/test/zero_inference/run_qbclerp_batch_sweep.sh
 
-SCRIPT="${SCRIPT:-third-party/DeepSpeed/deepspeed/runtime/test/zero_inference/run_hs_offload_model.py}"
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+DEEPSPEED_ROOT="$(cd -- "${SCRIPT_DIR}/../../../.." && pwd)"
+SUPERPROJECT_ROOT="$(git -C "${DEEPSPEED_ROOT}" rev-parse --show-superproject-working-tree 2>/dev/null || true)"
+ASHCACHE_ROOT="${ASHCACHE_ROOT:-${SUPERPROJECT_ROOT:-$(cd -- "${DEEPSPEED_ROOT}/../.." && pwd)}}"
+MODEL_ROOT="${HS_MODEL_ROOT:-${ASH_MODEL_ROOT:-/home/share/models}}"
+
+SCRIPT="${SCRIPT:-${ASHCACHE_ROOT}/third-party/DeepSpeed/deepspeed/runtime/test/zero_inference/run_hs_offload_model.py}"
 DEEPSPEED_BIN="${DEEPSPEED_BIN:-deepspeed}"
 HS_USE_CONDA="${HS_USE_CONDA:-1}"
 HS_CONDA_ENV="${HS_CONDA_ENV:-deepspeed_v1}"
 HS_LOCAL_RANK="${HS_LOCAL_RANK:-1}"
 GPU_INCLUDE="${GPU_INCLUDE:-localhost:${HS_LOCAL_RANK}}"
 HS_MASTER_PORT_BASE="${HS_MASTER_PORT_BASE:-30600}"
-PYTHONPATH_VALUE="${PYTHONPATH:-/home/jt/hs-offload-inference/third-party/DeepSpeed:/home/jt/hs-offload-inference/third-party/transformers/src:/home/jt/hs-offload-inference/research/hs_offload/cpp_extensions/ggml_q4_cpu:/home/jt/hs-offload-inference/research/hs_offload/cpp_extensions/q4_cpu}"
+PYTHONPATH_VALUE="${ASHCACHE_ROOT}/third-party/DeepSpeed:${ASHCACHE_ROOT}/third-party/transformers/src:${ASHCACHE_ROOT}/third-party/lm-evaluation-harness:${ASHCACHE_ROOT}/research/hs_offload/cpp_extensions/ggml_q4_cpu:${ASHCACHE_ROOT}/research/hs_offload/cpp_extensions/q4_cpu${PYTHONPATH:+:${PYTHONPATH}}"
 
 HS_BENCH_MODES="${HS_BENCH_MODES:-qbclerp}"
 HS_MODELS="${HS_MODELS:-Llama-2-7b-hf opt-6.7b}"
@@ -129,7 +135,7 @@ HS_WEIGHT_QUANT_BITS="${HS_WEIGHT_QUANT_BITS:-4}"
 HS_WEIGHT_GROUP_SIZE="${HS_WEIGHT_GROUP_SIZE:-64}"
 PROMPT_MODE="${PROMPT_MODE:-default}"
 
-HS_BASE_OUTPUT_DIR="${HS_BASE_OUTPUT_DIR:-/home/jt/hs-offload-inference/paper_latency_final}"
+HS_BASE_OUTPUT_DIR="${HS_BASE_OUTPUT_DIR:-${ASHCACHE_ROOT}/runs/latency}"
 HS_OUTPUT_SUBDIR="${HS_OUTPUT_SUBDIR:-qbclerp_latency_sweep}"
 HS_DRY_RUN="${HS_DRY_RUN:-0}"
 HS_CONTINUE_ON_ERROR="${HS_CONTINUE_ON_ERROR:-0}"
@@ -209,11 +215,9 @@ canonical_mode() {
 
 model_path_for() {
     case "$1" in
-        Llama-2-7b-hf) echo "/home/share/models/Llama-2-7b-hf" ;;
-        Llama-2-13b-hf) echo "/home/share/models/Llama-2-13b-hf" ;;
-        Llama-2-70b-hf) echo "/home/share/models/Llama-2-70b-hf" ;;
-        opt-6.7b) echo "/home/share/models/opt-6.7b" ;;
-        opt-30b) echo "/home/share/models/opt-30b" ;;
+        Llama-2-7b-hf|Llama-2-13b-hf|Llama-2-70b-hf|opt-6.7b|opt-30b)
+            echo "${MODEL_ROOT}/$1"
+            ;;
         *) echo "$1" ;;
     esac
 }

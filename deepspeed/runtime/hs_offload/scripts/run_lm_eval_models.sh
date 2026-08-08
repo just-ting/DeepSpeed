@@ -1,4 +1,17 @@
-#!/bin/bash
+#!/usr/bin/env bash
+set -euo pipefail
+
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+DEEPSPEED_ROOT="$(cd -- "${SCRIPT_DIR}/../../../.." && pwd)"
+SUPERPROJECT_ROOT="$(git -C "${DEEPSPEED_ROOT}" rev-parse --show-superproject-working-tree 2>/dev/null || true)"
+ASHCACHE_ROOT="${ASHCACHE_ROOT:-${SUPERPROJECT_ROOT:-$(cd -- "${DEEPSPEED_ROOT}/../.." && pwd)}}"
+MODEL_ROOT="${HS_MODEL_ROOT:-${ASH_MODEL_ROOT:-/home/share/models}}"
+BASE_OUTPUT_DIR="${HS_BASE_OUTPUT_DIR:-${ASHCACHE_ROOT}/runs/accuracy}"
+NVME_ROOT="${HS_NVME_ROOT:-${ASHCACHE_ROOT}/runs/nvme}"
+CONDA_ENV="${HS_CONDA_ENV:-deepspeed_v1}"
+LOCAL_RANK="${HS_LOCAL_RANK:-0}"
+MASTER_PORT="${HS_MASTER_PORT:-29614}"
+PYTHONPATH_VALUE="${ASHCACHE_ROOT}/third-party/DeepSpeed:${ASHCACHE_ROOT}/third-party/transformers/src:${ASHCACHE_ROOT}/third-party/lm-evaluation-harness${PYTHONPATH:+:${PYTHONPATH}}"
 # Example: ./run_lm_eval_models.sh channel_asym_int4
 # DEFAULT_MODELS="opt-6.7b Llama-2-7b-hf Llama-2-13b-hf opt-30b Llama-2-70b-hf"
 # DEFAULT_MODELS="opt-6.7b Llama-2-7b-hf Llama-2-13b-hf"
@@ -10,7 +23,7 @@ LIMIT="${HS_LIMIT:-100}"
 OUTLIER_KS="${HS_OUTLIER_K:-0}"
 # OUTLIER_KS="${HS_OUTLIER_K:-1 2 4 8 10 20}" # default runs top-1/2/4 for group outlier
 # TASKS="coqa,gsm8k,truthfulqa_gen"
-TASKS="gsm8k"
+TASKS="${HS_TASKS:-gsm8k}"
 GROUP_SIZES="${HS_GROUP_SIZES:-${GROUP_SIZE:-$DEFAULT_GROUP_SIZES}}"
 WEIGHT_GROUP_SIZE="${HS_WEIGHT_GROUP_SIZE:-$DEFAULT_WEIGHT_GROUP_SIZE}"
 MODELS_STR="${HS_MODELS:-$DEFAULT_MODELS}"
@@ -125,12 +138,12 @@ for MODEL_NAME in "${MODELS[@]}"; do
     echo "Processing Model: ${MODEL_NAME}"
     echo "==================================="
 
-    NVME_DIR="/home/jt/hs-offload-inference/third-party/DeepSpeed/deepspeed/runtime/hs_offload/scripts/test/test_codecs_performance/${MODEL_NAME}/tmp/ds_nvme_offload"
+    NVME_DIR="${NVME_ROOT}/${MODEL_NAME}/ds_nvme_offload"
 
     mkdir -p "${NVME_DIR}"
 
     for OUTLIER_K in "${OUTLIER_K_LIST[@]}"; do
-        BASE_DIR="/home/jt/hs-offload-inference/paper_accuracy/${MODEL_NAME}/${HS_OUTPUT_SUBDIR}"
+        BASE_DIR="${BASE_OUTPUT_DIR}/${MODEL_NAME}/${HS_OUTPUT_SUBDIR}"
         mkdir -p "${BASE_DIR}"
 
         for CODEC_NAME in "${CODECS[@]}"; do
@@ -164,7 +177,7 @@ for MODEL_NAME in "${MODELS[@]}"; do
                     PROFILE_OUT="${BASE_DIR}/hs_codec_${CODEC_NAME}_accuracy_limit${LIMIT}${GROUP_TAG}${OUTLIER_TAG}.json"
                     OUTPUT_PATH="${BASE_DIR}/hs_codec_${CODEC_NAME}_accuracy_limit${LIMIT}${GROUP_TAG}${OUTLIER_TAG}_outputs"
 
-                    MODEL_ARGS="pretrained=/home/share/models/${MODEL_NAME},hs_offload=True,hs_device=cpu,hs_codec_name=${CODEC_NAME},hs_decode_path=rebuild,dtype=float16,ds_batch_size=1,quant_bits=4,quant_group_size=${EFFECTIVE_GROUP_SIZE},hs_compressed_staging=${COMPRESSED_STAGING},hs_decode_hidden_prefetch_overlap=${DECODE_PREFETCH_OVERLAP},hs_async_hidden_offload=${ASYNC_HIDDEN_OFFLOAD},hs_async_compression=${ASYNC_COMPRESSION}"
+                    MODEL_ARGS="pretrained=${MODEL_ROOT}/${MODEL_NAME},hs_offload=True,hs_device=cpu,hs_codec_name=${CODEC_NAME},hs_decode_path=rebuild,dtype=float16,ds_batch_size=1,quant_bits=4,quant_group_size=${EFFECTIVE_GROUP_SIZE},hs_compressed_staging=${COMPRESSED_STAGING},hs_decode_hidden_prefetch_overlap=${DECODE_PREFETCH_OVERLAP},hs_async_hidden_offload=${ASYNC_HIDDEN_OFFLOAD},hs_async_compression=${ASYNC_COMPRESSION}"
 
                     if model_needs_cpu_offload "${MODEL_NAME}"; then
                         MODEL_ARGS="${MODEL_ARGS},cpu_offload=True,pin_memory=1"
@@ -197,9 +210,9 @@ for MODEL_NAME in "${MODELS[@]}"; do
                     HS_COMPRESSED_ONLY_RESTORE=0 HS_ASH_FUSED_ATTN=0 \
                     HS_ANCHOR_DELTA_FUSED_ATTN=0 HS_BLOCK_W4A2_FUSED_ATTN=0 \
                     HS_BLOCK_W4A2_ROPE_ATTN=0 "${EXTRA_ENV[@]}" \
-                    PYTHONPATH="/home/jt/hs-offload-inference/third-party/DeepSpeed:/home/jt/hs-offload-inference/third-party/transformers/src:/home/jt/hs-offload-inference/third-party/lm-evaluation-harness" \
-                    /usr/bin/time -p conda run -n deepspeed_v1 deepspeed \
-                    --master_port 29614 --include localhost:0 --no_local_rank --module lm_eval \
+                    PYTHONPATH="${PYTHONPATH_VALUE}" \
+                    /usr/bin/time -p conda run -n "${CONDA_ENV}" deepspeed \
+                    --master_port "${MASTER_PORT}" --include localhost:"${LOCAL_RANK}" --no_local_rank --module lm_eval \
                     --model hs-offload-hf \
                     --model_args "${MODEL_ARGS}" \
                     --tasks ${TASKS} --device cuda:0 --batch_size 1 --limit ${LIMIT} \

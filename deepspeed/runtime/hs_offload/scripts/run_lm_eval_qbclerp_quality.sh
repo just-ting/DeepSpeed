@@ -5,11 +5,17 @@ set -euo pipefail
 # HS_QBCLERP_COMPARE=1 records reconstruction error plus adjacent-layer
 # fp16/reconstructed cosine fields under qbclerp_adjacent_layer_*.
 
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+DEEPSPEED_ROOT="$(cd -- "${SCRIPT_DIR}/../../../.." && pwd)"
+SUPERPROJECT_ROOT="$(git -C "${DEEPSPEED_ROOT}" rev-parse --show-superproject-working-tree 2>/dev/null || true)"
+ASHCACHE_ROOT="${ASHCACHE_ROOT:-${SUPERPROJECT_ROOT:-$(cd -- "${DEEPSPEED_ROOT}/../.." && pwd)}}"
+MODEL_ROOT="${HS_MODEL_ROOT:-${ASH_MODEL_ROOT:-/home/share/models}}"
+
 MODELS_STR="${HS_MODELS:-Llama-2-7b-hf}"
 TASKS="${HS_TASKS:-coqa,gsm8k,truthfulqa_gen}"
 LIMIT="${HS_LIMIT:-100}"
 CASES_STR="${HS_EVAL_CASES:-qbclerp_s3_p4_gs32 qbclerp_s4_p4_gs32 qbclerp_s7_p4_gs32}"
-BASE_OUTPUT_DIR="${HS_BASE_OUTPUT_DIR:-/home/jt/hs-offload-inference/paper_accuracy}"
+BASE_OUTPUT_DIR="${HS_BASE_OUTPUT_DIR:-${ASHCACHE_ROOT}/runs/accuracy}"
 OUTPUT_SUBDIR="${HS_OUTPUT_SUBDIR:-qbclerp_generation_quality}"
 WEIGHT_QUANT_BITS="${HS_WEIGHT_QUANT_BITS:-4}"
 WEIGHT_GROUP_SIZE="${HS_WEIGHT_GROUP_SIZE:-64}"
@@ -41,7 +47,7 @@ PIN_MEMORY="${HS_PIN_MEMORY:-0}"
 CONDA_ENV="${HS_CONDA_ENV:-deepspeed_v1}"
 MASTER_PORT_BASE="${HS_MASTER_PORT_BASE:-29920}"
 LOCAL_RANK="${HS_LOCAL_RANK:-0}"
-PYTHONPATH_VALUE="${PYTHONPATH:+${PYTHONPATH}:}/home/jt/hs-offload-inference/third-party/DeepSpeed:/home/jt/hs-offload-inference/third-party/transformers/src:/home/jt/hs-offload-inference/third-party/lm-evaluation-harness"
+PYTHONPATH_VALUE="${ASHCACHE_ROOT}/third-party/DeepSpeed:${ASHCACHE_ROOT}/third-party/transformers/src:${ASHCACHE_ROOT}/third-party/lm-evaluation-harness${PYTHONPATH:+:${PYTHONPATH}}"
 
 read -r -a MODELS <<< "${MODELS_STR}"
 read -r -a CASES <<< "${CASES_STR}"
@@ -79,7 +85,7 @@ qbclerp_args() {
 
 case_model_args() {
     local model_name="$1" case_name="$2"
-    local model_path="/home/share/models/${model_name}"
+    local model_path="${MODEL_ROOT}/${model_name}"
     local common="pretrained=${model_path},hs_offload=True,hs_device=${HS_DEVICE},dtype=float16,ds_batch_size=${DS_BATCH_SIZE},quant_bits=${WEIGHT_QUANT_BITS},quant_group_size=${WEIGHT_GROUP_SIZE},hs_compressed_staging=${COMPRESSED_STAGING},hs_decode_hidden_prefetch_overlap=${DECODE_PREFETCH_OVERLAP},hs_async_hidden_offload=${ASYNC_HIDDEN_OFFLOAD},hs_async_compression=False$(optional_model_args "${model_name}")"
     case "${case_name}" in
         fp16_rebuild)
