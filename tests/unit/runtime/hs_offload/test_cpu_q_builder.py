@@ -3,7 +3,7 @@ from __future__ import annotations
 import torch
 from torch import nn
 
-from deepspeed.runtime.test.zero_inference.run_model_cpu_q_projection import (
+from deepspeed.runtime.test.zero_inference.run_hs_offload_model import (
     _attach_hs_zero_trace_adapter,
     CPUQBuilder,
     CPUQProjection,

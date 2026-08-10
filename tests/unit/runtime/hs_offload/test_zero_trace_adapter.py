@@ -297,6 +297,7 @@ def _make_fetch_recording_coordinator():
         threading.Event
     )
     coordinator._PartitionedParameterCoordinator__leaf_module_lock = threading.Lock()
+    coordinator._PartitionedParameterCoordinator__hs_param_fetch_lock = threading.RLock()
     coordinator._PartitionedParameterCoordinator__leased_param_owner_counts = collections.defaultdict(
         collections.Counter
     )

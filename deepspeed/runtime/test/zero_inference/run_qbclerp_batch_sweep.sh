@@ -24,19 +24,6 @@ set -euo pipefail
 #   HS_QBCLERP_RUNTIME_FORCE_PREFIX=3 \
 #   bash third-party/DeepSpeed/deepspeed/runtime/test/zero_inference/run_qbclerp_batch_sweep.sh
 #
-# Compare QBCLERP rebuild vs future fused kernel:
-#   HS_BENCH_MODES="qbclerp" \
-#   HS_MODELS="Llama-2-7b-hf" \
-#   HS_PROMPT_LENS="1024 2048" \
-#   HS_GEN_LENS="128" \
-#   HS_BATCH_SIZES="1" \
-#   HS_QBCLERP_STRIDES="3 7" \
-#   HS_QBCLERP_PREFIX_LAYERS_LIST="4" \
-#   HS_QBCLERP_QUANT_GROUP_SIZES="32" \
-#   HS_DECODE_PATHS="rebuild fused_kv" \
-#   HS_OUTPUT_SUBDIR="qbclerp_kernel_compare" \
-#   bash third-party/DeepSpeed/deepspeed/runtime/test/zero_inference/run_qbclerp_batch_sweep.sh
-#
 # Compare QBCLERP against KV offload baselines:
 #   HS_BENCH_MODES="qbclerp ds_kv_cpu_attn kv_gpu_attn" \
 #   HS_MODELS="Llama-2-7b-hf opt-6.7b" \
@@ -108,7 +95,8 @@ HS_NSYS_SAMPLE="${HS_NSYS_SAMPLE:-none}"
 HS_NSYS_CPUCTXSW="${HS_NSYS_CPUCTXSW:-none}"
 HS_PROFILE_LAST_DECODE_STEPS="${HS_PROFILE_LAST_DECODE_STEPS:-${PROFILE_LAST_DECODE_STEPS:-0}}"
 
-HS_COMPRESSED_STAGINGS="${HS_COMPRESSED_STAGINGS:-0}"
+# Rebuild restores full hidden states. The historical `cs0` filename component
+# is retained so new runs remain comparable with the paper data.
 HS_DECODE_PREFETCH_OVERLAPS="${HS_DECODE_PREFETCH_OVERLAPS:-0}"
 HS_PAST_DECOMPRESS_SUBMIT="${HS_PAST_DECOMPRESS_SUBMIT:-layer_restore}"
 HS_PAST_KV_SUBMIT="${HS_PAST_KV_SUBMIT:-layer_restore}"
@@ -179,23 +167,17 @@ require_enum() {
 
 validate_decode_path() {
     case "$1" in
-        rebuild|fused_kv|fused_attn|rebuild_vdelayed) ;;
+        rebuild) ;;
         *)
-            echo "Invalid decode path: $1; expected rebuild, fused_kv, fused_attn, or rebuild_vdelayed." >&2
+            echo "Invalid decode path: $1; the AshCache release supports rebuild only." >&2
             exit 2
             ;;
     esac
 }
 
-# Maps the sweep's external decode_path name to the --hs-decode-path value
-# run_hs_offload_model.py / runtime.py expect. Echoes "" for anything not
-# wired up for qbclerp dispatch (e.g. fused_kv), which callers treat as
-# unsupported.
 qbclerp_runner_decode_path() {
     case "$1" in
         rebuild) echo "rebuild" ;;
-        fused_attn) echo "fused-kernel" ;;
-        rebuild_vdelayed) echo "rebuild_vdelayed" ;;
         *) echo "" ;;
     esac
 }
@@ -337,20 +319,6 @@ build_launcher_cmd() {
 
 build_env() {
     local raw_profile_path="$1"
-    # compressed_only_restore/qbclerp_fused_strict/qbclerp_vdelayed_strict
-    # default to "0" so existing call sites (rebuild, kv baselines) are
-    # unaffected. fused_attn dispatch passes compressed_only_restore=1 (the
-    # fused kernel needs a QBCLERPPastView, not a rematerialized hidden
-    # state) and qbclerp_fused_strict=1. rebuild_vdelayed dispatch keeps
-    # compressed_only_restore=0 (it hybridizes with rebuild's own full hidden
-    # restore) but passes qbclerp_vdelayed_strict=1. Both *_strict flags make
-    # any fallback-to-rebuild inside the runtime raise instead of silently
-    # recording rebuild's numbers under the requested decode_path (see
-    # _qbclerp_fused_route_fallback / _qbclerp_vdelayed_route_fallback in
-    # runtime.py).
-    local compressed_only_restore="${2:-0}"
-    local qbclerp_fused_strict="${3:-0}"
-    local qbclerp_vdelayed_strict="${4:-0}"
     local qbclerp_calibration_sample_tokens="${5:-${HS_QBCLERP_CALIBRATION_SAMPLE_TOKENS}}"
     RUN_ENV=(
         "HS_PROFILE=${HS_PROFILE}"
@@ -366,9 +334,6 @@ build_env() {
         "HS_QBCLERP_RUNTIME_FORCE_PREFIX=${HS_QBCLERP_RUNTIME_FORCE_PREFIX}"
         "HS_QBCLERP_RUNTIME_SAMPLE_TOKENS=${HS_QBCLERP_RUNTIME_SAMPLE_TOKENS}"
         "HS_QBCLERP_CALIBRATION_SAMPLE_TOKENS=${qbclerp_calibration_sample_tokens}"
-        "HS_COMPRESSED_ONLY_RESTORE=${compressed_only_restore}"
-        "HS_QBCLERP_FUSED_STRICT=${qbclerp_fused_strict}"
-        "HS_QBCLERP_VDELAYED_STRICT=${qbclerp_vdelayed_strict}"
         "HS_PAST_DECOMPRESS_SUBMIT=${HS_PAST_DECOMPRESS_SUBMIT}"
         "HS_PAST_KV_SUBMIT=${HS_PAST_KV_SUBMIT}"
         "HS_PAST_KV_NONRESIDENT=${HS_PAST_KV_NONRESIDENT}"
@@ -379,10 +344,6 @@ build_env() {
         "HS_PAST_KV_RESTORE_WORKERS=${HS_PAST_KV_RESTORE_WORKERS}"
         "HS_PAST_KV_RESTORE_ENQUEUE_TIMEOUT_MS=${HS_PAST_KV_RESTORE_ENQUEUE_TIMEOUT_MS}"
         "HS_PAST_KV_CHUNK_TOKENS=${HS_PAST_KV_CHUNK_TOKENS}"
-        "HS_ASH_FUSED_ATTN=0"
-        "HS_ANCHOR_DELTA_FUSED_ATTN=0"
-        "HS_BLOCK_W4A2_FUSED_ATTN=0"
-        "HS_BLOCK_W4A2_ROPE_ATTN=0"
         "PYTHONPATH=${PYTHONPATH_VALUE}"
     )
     if [[ "${HS_NSYS}" == "1" ]]; then
@@ -475,7 +436,6 @@ write_case_metadata() {
     META_CPU_Q_ASYNC="${META_CPU_Q_ASYNC}" \
     META_ASYNC_HIDDEN_OFFLOAD="${META_ASYNC_HIDDEN_OFFLOAD}" \
     META_ASYNC_COMPRESSION="${META_ASYNC_COMPRESSION}" \
-    META_COMPRESSED_STAGING="${META_COMPRESSED_STAGING}" \
     META_DECODE_PREFETCH_OVERLAP="${META_DECODE_PREFETCH_OVERLAP}" \
     META_PAST_DECOMPRESS_SUBMIT="${META_PAST_DECOMPRESS_SUBMIT}" \
     META_PAST_KV_SUBMIT="${META_PAST_KV_SUBMIT}" \
@@ -543,7 +503,6 @@ metadata = {
     "cpu_q_async": as_bool("META_CPU_Q_ASYNC"),
     "async_hidden_offload": as_bool("META_ASYNC_HIDDEN_OFFLOAD"),
     "async_compression": as_bool("META_ASYNC_COMPRESSION"),
-    "compressed_staging": as_bool("META_COMPRESSED_STAGING"),
     "decode_prefetch_overlap": as_bool("META_DECODE_PREFETCH_OVERLAP"),
     "past_decompress_submit": os.environ.get("META_PAST_DECOMPRESS_SUBMIT", "none"),
     "past_kv_submit": os.environ.get("META_PAST_KV_SUBMIT", "none"),
@@ -675,15 +634,6 @@ if isinstance(hs_runtime, dict):
         "qbclerp_cache_live_bytes",
         "qbclerp_cache_allocated_bytes",
         "qbclerp_stored_tensor_blocks",
-        "qbclerp_fused_route_calls",
-        "qbclerp_fused_kernel_calls",
-        "qbclerp_fused_fallback_count",
-        "qbclerp_fused_late_failures",
-        "qbclerp_vdelayed_route_calls",
-        "qbclerp_vdelayed_kernel_calls",
-        "qbclerp_vdelayed_fallback_count",
-        "qbclerp_vdelayed_late_failures",
-        "qbclerp_vdelayed_v_projection_calls",
         "past_kv_prefetch_enabled",
         "past_kv_prefetch_chunk_tokens",
         "past_kv_prefetch_submit_count",
@@ -697,65 +647,15 @@ if isinstance(hs_runtime, dict):
         if key in hs_runtime:
             values.setdefault(key, hs_runtime[key])
 
-# Step 3 no-silent-fallback gate: don't trust the pre-run provisional
-# actual_decode_path (set equal to the request before the process even ran).
-# Re-derive it from the runtime's own decode-backend counters and fail the
-# case outright if a fused_attn/rebuild_vdelayed request didn't actually
-# reach its own kernel cleanly.
-requested_path = values.get("requested_decode_path")
-if requested_path == "fused_attn":
-    fused_kernel_calls = float(values.get("qbclerp_fused_kernel_calls", 0) or 0)
-    fused_fallback_count = float(values.get("qbclerp_fused_fallback_count", 0) or 0)
-    if success and fused_kernel_calls > 0 and fused_fallback_count == 0:
-        verified_actual = "fused_attn"
-    elif fused_fallback_count > 0:
-        verified_actual = "rebuild"
-    else:
-        verified_actual = "unknown"
-    values["actual_decode_path"] = verified_actual
-    if verified_actual != "fused_attn":
-        values["success"] = False
-        reason = (
-            f"requested fused_attn but verified actual={verified_actual} "
-            f"(qbclerp_fused_kernel_calls={fused_kernel_calls}, "
-            f"qbclerp_fused_fallback_count={fused_fallback_count}, process_success={success})"
-        )
-        values["fallback_reason"] = values.get("fallback_reason") or reason
-        print(f"[FUSED-VERIFY-FAIL] {reason}", file=sys.stderr)
-elif requested_path == "rebuild_vdelayed":
-    vdelayed_kernel_calls = float(values.get("qbclerp_vdelayed_kernel_calls", 0) or 0)
-    vdelayed_fallback_count = float(values.get("qbclerp_vdelayed_fallback_count", 0) or 0)
-    v_projection_calls = float(values.get("qbclerp_vdelayed_v_projection_calls", 0) or 0)
-    if success and vdelayed_kernel_calls > 0 and vdelayed_fallback_count == 0 and v_projection_calls == 0:
-        verified_actual = "rebuild_vdelayed"
-    elif vdelayed_fallback_count > 0 or v_projection_calls > 0:
-        verified_actual = "rebuild"
-    else:
-        verified_actual = "unknown"
-    values["actual_decode_path"] = verified_actual
-    if verified_actual != "rebuild_vdelayed":
-        values["success"] = False
-        reason = (
-            f"requested rebuild_vdelayed but verified actual={verified_actual} "
-            f"(qbclerp_vdelayed_kernel_calls={vdelayed_kernel_calls}, "
-            f"qbclerp_vdelayed_fallback_count={vdelayed_fallback_count}, "
-            f"qbclerp_vdelayed_v_projection_calls={v_projection_calls}, process_success={success})"
-        )
-        values["fallback_reason"] = values.get("fallback_reason") or reason
-        print(f"[VDELAYED-VERIFY-FAIL] {reason}", file=sys.stderr)
-
 final_path.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n")
-
-if requested_path in ("fused_attn", "rebuild_vdelayed") and values.get("actual_decode_path") != requested_path:
-    sys.exit(1)
 PY
 }
 
 print_case_banner() {
     local bench_mode="$1" model="$2" case_name="$3" prompt_len="$4" gen_len="$5" batch_size="$6"
     local decode_path="$7" cpu_offload="$8" pin_memory="$9" cpu_q="${10}"
-    local async_hidden_offload="${11}" async_compression="${12}" compressed_staging="${13}"
-    local prefetch_overlap="${14}" master_port="${15}" case_output_dir="${16}"
+    local async_hidden_offload="${11}" async_compression="${12}"
+    local prefetch_overlap="${13}" master_port="${14}" case_output_dir="${15}"
 
     echo "============================================================"
     echo "QBCLERP latency sweep"
@@ -768,7 +668,7 @@ print_case_banner() {
     echo "Decode path: ${decode_path}"
     echo "CPU offload: ${cpu_offload}, pin_memory=${pin_memory}, cpu_q=${cpu_q}"
     echo "Async      : hidden_offload=${async_hidden_offload}, compression=${async_compression}"
-    echo "Staging    : compressed=${compressed_staging}, prefetch_overlap=${prefetch_overlap}, past_decompress_submit=${HS_PAST_DECOMPRESS_SUBMIT}, past_kv_submit=${HS_PAST_KV_SUBMIT}, past_kv_nonresident=${HS_PAST_KV_NONRESIDENT}, past_kv_nonresident_async_submit=${HS_PAST_KV_NONRESIDENT_ASYNC_SUBMIT}, past_kv_nonresident_workers=${HS_PAST_KV_NONRESIDENT_WORKERS}, past_kv_nonresident_enqueue_timeout_ms=${HS_PAST_KV_NONRESIDENT_ENQUEUE_TIMEOUT_MS}, past_kv_restore_async_submit=${HS_PAST_KV_RESTORE_ASYNC_SUBMIT}, past_kv_restore_workers=${HS_PAST_KV_RESTORE_WORKERS}, past_kv_restore_enqueue_timeout_ms=${HS_PAST_KV_RESTORE_ENQUEUE_TIMEOUT_MS}, past_kv_chunk_tokens=${HS_PAST_KV_CHUNK_TOKENS}"
+    echo "Staging    : prefetch_overlap=${prefetch_overlap}, past_decompress_submit=${HS_PAST_DECOMPRESS_SUBMIT}, past_kv_submit=${HS_PAST_KV_SUBMIT}, past_kv_nonresident=${HS_PAST_KV_NONRESIDENT}, past_kv_nonresident_async_submit=${HS_PAST_KV_NONRESIDENT_ASYNC_SUBMIT}, past_kv_nonresident_workers=${HS_PAST_KV_NONRESIDENT_WORKERS}, past_kv_nonresident_enqueue_timeout_ms=${HS_PAST_KV_NONRESIDENT_ENQUEUE_TIMEOUT_MS}, past_kv_restore_async_submit=${HS_PAST_KV_RESTORE_ASYNC_SUBMIT}, past_kv_restore_workers=${HS_PAST_KV_RESTORE_WORKERS}, past_kv_restore_enqueue_timeout_ms=${HS_PAST_KV_RESTORE_ENQUEUE_TIMEOUT_MS}, past_kv_chunk_tokens=${HS_PAST_KV_CHUNK_TOKENS}"
     echo "Profile    : ${HS_PROFILE}, compare=${HS_COMPARE}, qbclerp_timing=${HS_QBCLERP_TIMING}"
     echo "Runtime    : qbclerp_rel_l2_max=${HS_QBCLERP_RUNTIME_REL_L2}, N=${HS_QBCLERP_RUNTIME_N}, budget_pct=${HS_QBCLERP_RUNTIME_BUDGET_PCT}, outlier_pct=${HS_QBCLERP_RUNTIME_OUTLIER_PCT}, force_prefix=${HS_QBCLERP_RUNTIME_FORCE_PREFIX}, sample_tokens=${HS_QBCLERP_RUNTIME_SAMPLE_TOKENS}, calibration_sample_tokens=${HS_QBCLERP_CALIBRATION_SAMPLE_TOKENS}"
     echo "Nsys       : ${HS_NSYS}, last_decode_steps=${HS_PROFILE_LAST_DECODE_STEPS}"
@@ -824,7 +724,7 @@ run_command_for_case() {
     merge_profile_metadata "${raw_profile_path}" "${final_profile_path}" "${metadata_path}" "${metrics_path}" "$([[ "${run_rc}" == "0" ]] && echo 1 || echo 0)"
     local merge_rc=$?
     if [[ "${run_rc}" == "0" && "${merge_rc}" != "0" ]]; then
-        echo "[ERROR] ${case_name}: process exited 0 but decode_path verification failed (see [FUSED-VERIFY-FAIL] above / ${final_profile_path})." >&2
+        echo "[ERROR] ${case_name}: process exited 0 but profile metadata merge failed (${final_profile_path})." >&2
         run_rc="${merge_rc}"
     fi
     return "${run_rc}"
@@ -841,36 +741,16 @@ prepare_case_files() {
 run_qbclerp_case() {
     local model="$1" model_path="$2" model_tag="$3" prompt_len="$4" gen_len="$5" batch_size="$6"
     local decode_path="$7" cpu_offload="$8" pin_memory="$9" cpu_q="${10}" cpu_q_async="${11}"
-    local resident_kv="${12}" compressed_staging="${13}" prefetch_overlap="${14}"
-    local async_hidden_offload="${15}" async_compression="${16}" stride="${17}" prefix_layers="${18}" hidden_gs="${19}"
+    local resident_kv="${12}" prefetch_overlap="${13}"
+    local async_hidden_offload="${14}" async_compression="${15}" stride="${16}" prefix_layers="${17}" hidden_gs="${18}"
 
     local bench_mode="qbclerp"
     local qbclerp_runner_path
     qbclerp_runner_path="$(qbclerp_runner_decode_path "${decode_path}")"
 
-    # fused_attn requires the compressed-only restore view; rebuild_vdelayed
-    # hybridizes with rebuild's own full hidden restore and never builds (or
-    # needs) the compressed view at all. Auto-force the value each path
-    # actually needs, but treat an explicit conflicting value as a genuine
-    # user conflict and stop the whole sweep rather than silently overriding
-    # it.
-    if [[ "${decode_path}" == "fused_attn" ]]; then
-        if [[ "${compressed_staging}" == "0" ]]; then
-            echo "ERROR: decode_path=fused_attn requires compressed_staging=1 (the qbclerp fused kernel consumes the compressed QBCLERPPastView; it cannot run off a rebuilt/uncompressed restore). Got compressed_staging=0. Remove 0 from HS_COMPRESSED_STAGINGS when sweeping fused_attn, or drop fused_attn from HS_DECODE_PATHS." >&2
-            exit 3
-        fi
-        compressed_staging=1
-    elif [[ "${decode_path}" == "rebuild_vdelayed" ]]; then
-        if [[ "${compressed_staging}" == "1" ]]; then
-            echo "ERROR: decode_path=rebuild_vdelayed requires compressed_staging=0 (it hybridizes with rebuild's own full hidden restore and never reads the compressed view). Got compressed_staging=1. Remove 1 from HS_COMPRESSED_STAGINGS when sweeping rebuild_vdelayed, or drop rebuild_vdelayed from HS_DECODE_PATHS." >&2
-            exit 3
-        fi
-        compressed_staging=0
-    fi
-
     local runtime_suffix
     runtime_suffix="$(qbclerp_runtime_case_suffix)"
-    local case_name="qbclerp_s${stride}_p${prefix_layers}_gs${hidden_gs}${runtime_suffix}_pl${prompt_len}_gl${gen_len}_bs${batch_size}_dp${decode_path}_co${cpu_offload}_pin${pin_memory}_cq${cpu_q}_cqa${cpu_q_async}_wkv${resident_kv}_cs${compressed_staging}_pf${prefetch_overlap}_pds${HS_PAST_DECOMPRESS_SUBMIT}_pks${HS_PAST_KV_SUBMIT}_pknr${HS_PAST_KV_NONRESIDENT}_pknra${HS_PAST_KV_NONRESIDENT_ASYNC_SUBMIT}_pknrw${HS_PAST_KV_NONRESIDENT_WORKERS}_pknto${HS_PAST_KV_NONRESIDENT_ENQUEUE_TIMEOUT_MS}_pkvra${HS_PAST_KV_RESTORE_ASYNC_SUBMIT}_pkvrw${HS_PAST_KV_RESTORE_WORKERS}_pkvrto${HS_PAST_KV_RESTORE_ENQUEUE_TIMEOUT_MS}_pkvc${HS_PAST_KV_CHUNK_TOKENS}_aho${async_hidden_offload}_ac${async_compression}"
+    local case_name="qbclerp_s${stride}_p${prefix_layers}_gs${hidden_gs}${runtime_suffix}_pl${prompt_len}_gl${gen_len}_bs${batch_size}_dp${decode_path}_co${cpu_offload}_pin${pin_memory}_cq${cpu_q}_cqa${cpu_q_async}_wkv${resident_kv}_cs0_pf${prefetch_overlap}_pds${HS_PAST_DECOMPRESS_SUBMIT}_pks${HS_PAST_KV_SUBMIT}_pknr${HS_PAST_KV_NONRESIDENT}_pknra${HS_PAST_KV_NONRESIDENT_ASYNC_SUBMIT}_pknrw${HS_PAST_KV_NONRESIDENT_WORKERS}_pknto${HS_PAST_KV_NONRESIDENT_ENQUEUE_TIMEOUT_MS}_pkvra${HS_PAST_KV_RESTORE_ASYNC_SUBMIT}_pkvrw${HS_PAST_KV_RESTORE_WORKERS}_pkvrto${HS_PAST_KV_RESTORE_ENQUEUE_TIMEOUT_MS}_pkvc${HS_PAST_KV_CHUNK_TOKENS}_aho${async_hidden_offload}_ac${async_compression}"
     CASE_OUTPUT_DIR="${HS_BASE_OUTPUT_DIR}/${HS_OUTPUT_SUBDIR}/${model_tag}/${case_name}"
     OFFLOAD_DIR="${CASE_OUTPUT_DIR}/offload"
     RAW_PROFILE_PATH="${CASE_OUTPUT_DIR}/hs_profile.json"
@@ -881,7 +761,7 @@ run_qbclerp_case() {
 
     print_case_banner "${bench_mode}" "${model}" "${case_name}" "${prompt_len}" "${gen_len}" "${batch_size}" \
         "${decode_path}" "${cpu_offload}" "${pin_memory}" "${cpu_q}" "${async_hidden_offload}" \
-        "${async_compression}" "${compressed_staging}" "${prefetch_overlap}" "${MASTER_PORT}" "${CASE_OUTPUT_DIR}"
+        "${async_compression}" "${prefetch_overlap}" "${MASTER_PORT}" "${CASE_OUTPUT_DIR}"
 
     if [[ -z "${qbclerp_runner_path}" ]]; then
         echo "unsupported decode path: ${decode_path}" >&2
@@ -901,7 +781,7 @@ run_qbclerp_case() {
             META_FALLBACK_REASON="unsupported decode path: ${decode_path}" META_CPU_OFFLOAD="${cpu_offload}" \
             META_PIN_MEMORY="${pin_memory}" META_CPU_Q="${cpu_q}" META_CPU_Q_ASYNC="${cpu_q_async}" \
             META_ASYNC_HIDDEN_OFFLOAD="${async_hidden_offload}" META_ASYNC_COMPRESSION="${async_compression}" \
-            META_COMPRESSED_STAGING="${compressed_staging}" META_DECODE_PREFETCH_OVERLAP="${prefetch_overlap}" \
+            META_DECODE_PREFETCH_OVERLAP="${prefetch_overlap}" \
             META_PAST_DECOMPRESS_SUBMIT="${HS_PAST_DECOMPRESS_SUBMIT}" META_PAST_KV_SUBMIT="${HS_PAST_KV_SUBMIT}" META_PAST_KV_NONRESIDENT="${HS_PAST_KV_NONRESIDENT}" \
             META_PAST_KV_NONRESIDENT_ASYNC_SUBMIT="${HS_PAST_KV_NONRESIDENT_ASYNC_SUBMIT}" META_PAST_KV_NONRESIDENT_WORKERS="${HS_PAST_KV_NONRESIDENT_WORKERS}" \
             META_PAST_KV_NONRESIDENT_ENQUEUE_TIMEOUT_MS="${HS_PAST_KV_NONRESIDENT_ENQUEUE_TIMEOUT_MS}" \
@@ -939,7 +819,6 @@ run_qbclerp_case() {
     META_CPU_Q_ASYNC="${cpu_q_async}"
     META_ASYNC_HIDDEN_OFFLOAD="${async_hidden_offload}"
     META_ASYNC_COMPRESSION="${async_compression}"
-    META_COMPRESSED_STAGING="${compressed_staging}"
     META_DECODE_PREFETCH_OVERLAP="${prefetch_overlap}"
     META_PAST_DECOMPRESS_SUBMIT="${HS_PAST_DECOMPRESS_SUBMIT}"
     META_PAST_KV_SUBMIT="${HS_PAST_KV_SUBMIT}"
@@ -970,16 +849,7 @@ run_qbclerp_case() {
     META_LOCAL_RANK="${HS_LOCAL_RANK}"
     prepare_case_files
 
-    local compressed_only_restore_flag=0
-    local qbclerp_fused_strict_flag=0
-    local qbclerp_vdelayed_strict_flag=0
-    if [[ "${decode_path}" == "fused_attn" ]]; then
-        compressed_only_restore_flag=1
-        qbclerp_fused_strict_flag=1
-    elif [[ "${decode_path}" == "rebuild_vdelayed" ]]; then
-        qbclerp_vdelayed_strict_flag=1
-    fi
-    build_env "${RAW_PROFILE_PATH}" "${compressed_only_restore_flag}" "${qbclerp_fused_strict_flag}" "${qbclerp_vdelayed_strict_flag}"
+    build_env "${RAW_PROFILE_PATH}"
     build_base_args "${model_path}" "${HS_BENCH_ITERS}" "${batch_size}" "${prompt_len}" "${gen_len}" "${CASE_OUTPUT_DIR}" "${OFFLOAD_DIR}"
     ARGS+=(
         --method-name "${bench_mode}"
@@ -994,7 +864,6 @@ run_qbclerp_case() {
         --hs-qbclerp-quant-group-size "${hidden_gs}"
         --hs-qbclerp-block-tokens "${HS_QBCLERP_BLOCK_TOKENS}"
     )
-    append_hs_bool_flag --hs-compressed-staging "${compressed_staging}"
     append_hs_bool_flag --hs-hidden-prefetch-overlap "${prefetch_overlap}"
     append_hs_bool_flag --hs-async-hidden-offload "${async_hidden_offload}"
     append_hs_bool_flag --hs-async-hidden-compression "${async_compression}"
@@ -1049,7 +918,7 @@ run_kv_baseline_case() {
 
     echo "[INFO] ${bench_mode} ignores HS_DECODE_PATHS and uses the runner KV path."
     print_case_banner "${bench_mode}" "${model}" "${case_name}" "${prompt_len}" "${gen_len}" "${batch_size}" \
-        "${decode_path}" "${cpu_offload}" "${pin_memory}" "${cpu_q}" "0" "0" "0" "0" "${MASTER_PORT}" "${CASE_OUTPUT_DIR}"
+        "${decode_path}" "${cpu_offload}" "${pin_memory}" "${cpu_q}" "0" "0" "0" "${MASTER_PORT}" "${CASE_OUTPUT_DIR}"
 
     META_BENCH_MODE="${bench_mode}"
     META_MODEL="${model}"
@@ -1069,7 +938,6 @@ run_kv_baseline_case() {
     META_CPU_Q_ASYNC="${cpu_q_async}"
     META_ASYNC_HIDDEN_OFFLOAD="0"
     META_ASYNC_COMPRESSION="0"
-    META_COMPRESSED_STAGING="0"
     META_DECODE_PREFETCH_OVERLAP="0"
     META_PAST_DECOMPRESS_SUBMIT="none"
     META_PAST_KV_SUBMIT="none"
@@ -1168,7 +1036,6 @@ for value in ${HS_BATCH_SIZES}; do require_uint_ge HS_BATCH_SIZES "${value}" 1; 
 for value in ${HS_QBCLERP_STRIDES}; do require_uint_ge HS_QBCLERP_STRIDES "${value}" 1; done
 for value in ${HS_QBCLERP_PREFIX_LAYERS_LIST}; do require_uint_ge HS_QBCLERP_PREFIX_LAYERS_LIST "${value}" 0; done
 for value in ${HS_QBCLERP_QUANT_GROUP_SIZES}; do require_uint_ge HS_QBCLERP_QUANT_GROUP_SIZES "${value}" 1; done
-for value in ${HS_COMPRESSED_STAGINGS}; do require_bool HS_COMPRESSED_STAGINGS "${value}"; done
 for value in ${HS_DECODE_PREFETCH_OVERLAPS}; do require_bool HS_DECODE_PREFETCH_OVERLAPS "${value}"; done
 require_enum HS_PAST_DECOMPRESS_SUBMIT "${HS_PAST_DECOMPRESS_SUBMIT}" "layer_restore gate_proj none"
 require_enum HS_PAST_KV_SUBMIT "${HS_PAST_KV_SUBMIT}" "layer_restore down_proj none"
@@ -1214,19 +1081,18 @@ for raw_mode in ${HS_BENCH_MODES}; do
                                         case "${bench_mode}" in
                                             qbclerp)
                                                 for decode_path in ${HS_DECODE_PATHS}; do
-                                                    for compressed_staging in ${HS_COMPRESSED_STAGINGS}; do
-                                                        for prefetch_overlap in ${HS_DECODE_PREFETCH_OVERLAPS}; do
+                                                    for prefetch_overlap in ${HS_DECODE_PREFETCH_OVERLAPS}; do
                                                             for async_hidden_offload in ${HS_ASYNC_HIDDEN_OFFLOADS}; do
                                                                 for async_compression in ${HS_ASYNC_COMPRESSIONS}; do
                                                                     for stride in ${HS_QBCLERP_STRIDES}; do
                                                                         for prefix_layers in ${HS_QBCLERP_PREFIX_LAYERS_LIST}; do
                                                                             for hidden_gs in ${HS_QBCLERP_QUANT_GROUP_SIZES}; do
                                                                                 runtime_suffix="$(qbclerp_runtime_case_suffix)"
-                                                                                case_name="qbclerp_s${stride}_p${prefix_layers}_gs${hidden_gs}${runtime_suffix}_pl${prompt_len}_gl${gen_len}_bs${batch_size}_dp${decode_path}_co${cpu_offload}_pin${pin_memory}_cq${cpu_q}_cqa${cpu_q_async}_wkv${resident_kv}_cs${compressed_staging}_pf${prefetch_overlap}_pds${HS_PAST_DECOMPRESS_SUBMIT}_pks${HS_PAST_KV_SUBMIT}_pknr${HS_PAST_KV_NONRESIDENT}_pknra${HS_PAST_KV_NONRESIDENT_ASYNC_SUBMIT}_pknrw${HS_PAST_KV_NONRESIDENT_WORKERS}_pknto${HS_PAST_KV_NONRESIDENT_ENQUEUE_TIMEOUT_MS}_pkvra${HS_PAST_KV_RESTORE_ASYNC_SUBMIT}_pkvrw${HS_PAST_KV_RESTORE_WORKERS}_pkvrto${HS_PAST_KV_RESTORE_ENQUEUE_TIMEOUT_MS}_pkvc${HS_PAST_KV_CHUNK_TOKENS}_aho${async_hidden_offload}_ac${async_compression}"
+                                                                                case_name="qbclerp_s${stride}_p${prefix_layers}_gs${hidden_gs}${runtime_suffix}_pl${prompt_len}_gl${gen_len}_bs${batch_size}_dp${decode_path}_co${cpu_offload}_pin${pin_memory}_cq${cpu_q}_cqa${cpu_q_async}_wkv${resident_kv}_cs0_pf${prefetch_overlap}_pds${HS_PAST_DECOMPRESS_SUBMIT}_pks${HS_PAST_KV_SUBMIT}_pknr${HS_PAST_KV_NONRESIDENT}_pknra${HS_PAST_KV_NONRESIDENT_ASYNC_SUBMIT}_pknrw${HS_PAST_KV_NONRESIDENT_WORKERS}_pknto${HS_PAST_KV_NONRESIDENT_ENQUEUE_TIMEOUT_MS}_pkvra${HS_PAST_KV_RESTORE_ASYNC_SUBMIT}_pkvrw${HS_PAST_KV_RESTORE_WORKERS}_pkvrto${HS_PAST_KV_RESTORE_ENQUEUE_TIMEOUT_MS}_pkvc${HS_PAST_KV_CHUNK_TOKENS}_aho${async_hidden_offload}_ac${async_compression}"
                                                                                 run_or_record "${case_name}" run_qbclerp_case \
                                                                                     "${model}" "${model_path}" "${model_tag}" "${prompt_len}" "${gen_len}" "${batch_size}" \
                                                                                     "${decode_path}" "${cpu_offload}" "${pin_memory}" "${cpu_q}" "${cpu_q_async}" \
-                                                                                    "${resident_kv}" "${compressed_staging}" "${prefetch_overlap}" \
+                                                                                    "${resident_kv}" "${prefetch_overlap}" \
                                                                                     "${async_hidden_offload}" "${async_compression}" "${stride}" "${prefix_layers}" "${hidden_gs}"
                                                                                 RUN_INDEX=$((RUN_INDEX + 1))
                                                                             done
@@ -1235,7 +1101,6 @@ for raw_mode in ${HS_BENCH_MODES}; do
                                                                 done
                                                             done
                                                         done
-                                                    done
                                                 done
                                                 ;;
                                             ds_kv_offload_cpu_attn)

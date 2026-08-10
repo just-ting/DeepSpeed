@@ -31,11 +31,6 @@ QBCLERP_RUNTIME_OUTLIER_PCT="${HS_QBCLERP_RUNTIME_OUTLIER_PCT:-99}"
 QBCLERP_RUNTIME_FORCE_PREFIX="${HS_QBCLERP_RUNTIME_FORCE_PREFIX:-0}"
 QBCLERP_RUNTIME_SAMPLE_TOKENS="${HS_QBCLERP_RUNTIME_SAMPLE_TOKENS:-0}"
 QBCLERP_CALIBRATION_SAMPLE_TOKENS="${HS_QBCLERP_CALIBRATION_SAMPLE_TOKENS:-0}"
-# rebuild's own full hidden restore never reads the compressed view, so these
-# default off to match hs_decode_path=rebuild's requirements in
-# run_qbclerp_batch_sweep.sh (HS_COMPRESSED_STAGINGS/HS_DECODE_PREFETCH_OVERLAPS/
-# HS_ASYNC_HIDDEN_OFFLOADS all default 0 there).
-COMPRESSED_STAGING="${HS_COMPRESSED_STAGING:-False}"
 DECODE_PREFETCH_OVERLAP="${HS_DECODE_PREFETCH_OVERLAP:-False}"
 ASYNC_HIDDEN_OFFLOAD="${HS_ASYNC_HIDDEN_OFFLOAD:-False}"
 BATCH_SIZE="${HS_BATCH_SIZE:-1}"
@@ -79,17 +74,17 @@ optional_model_args() {
 
 qbclerp_args() {
     local common="$1" stride="$2" prefix_layers="$3" quant_group_size="$4"
-    printf '%s,hs_codec_name=qbclerp,hs_decode_path=rebuild,hs_qbclerp_stride=%s,hs_qbclerp_prefix_layers=%s,hs_qbclerp_quant_group_size=%s,hs_qbclerp_block_tokens=%s' \
+    printf '%s,hs_codec_name=qbclerp,hs_qbclerp_stride=%s,hs_qbclerp_prefix_layers=%s,hs_qbclerp_quant_group_size=%s,hs_qbclerp_block_tokens=%s' \
         "${common}" "${stride}" "${prefix_layers}" "${quant_group_size}" "${QBCLERP_BLOCK_TOKENS}"
 }
 
 case_model_args() {
     local model_name="$1" case_name="$2"
     local model_path="${MODEL_ROOT}/${model_name}"
-    local common="pretrained=${model_path},hs_offload=True,hs_device=${HS_DEVICE},dtype=float16,ds_batch_size=${DS_BATCH_SIZE},quant_bits=${WEIGHT_QUANT_BITS},quant_group_size=${WEIGHT_GROUP_SIZE},hs_compressed_staging=${COMPRESSED_STAGING},hs_decode_hidden_prefetch_overlap=${DECODE_PREFETCH_OVERLAP},hs_async_hidden_offload=${ASYNC_HIDDEN_OFFLOAD},hs_async_compression=False$(optional_model_args "${model_name}")"
+    local common="pretrained=${model_path},hs_offload=True,hs_device=${HS_DEVICE},dtype=float16,ds_batch_size=${DS_BATCH_SIZE},quant_bits=${WEIGHT_QUANT_BITS},quant_group_size=${WEIGHT_GROUP_SIZE},hs_decode_hidden_prefetch_overlap=${DECODE_PREFETCH_OVERLAP},hs_async_hidden_offload=${ASYNC_HIDDEN_OFFLOAD},hs_async_compression=False$(optional_model_args "${model_name}")"
     case "${case_name}" in
         fp16_rebuild)
-            printf '%s,hs_codec_name=fp16,hs_decode_path=rebuild' "${common}"
+            printf '%s,hs_codec_name=fp16' "${common}"
             ;;
         qbclerp_env)
             qbclerp_args "${common}" "${QBCLERP_STRIDE}" "${QBCLERP_PREFIX_LAYERS}" "${QBCLERP_QUANT_GROUP_SIZE}"
@@ -206,9 +201,7 @@ for model_name in "${MODELS[@]}"; do
             env HS_PROFILE=1 "HS_PROFILE_OUTPUT=${profile_out}" \
                 "HS_QBCLERP_COMPARE=${QBCLERP_COMPARE}" \
                 "${runtime_env[@]}" \
-                HS_COMPRESSED_ONLY_RESTORE=0 HS_ASH_FUSED_ATTN=0 \
-                HS_ANCHOR_DELTA_FUSED_ATTN=0 HS_BLOCK_W4A2_FUSED_ATTN=0 \
-                HS_BLOCK_W4A2_ROPE_ATTN=0 PYTHONPATH="${PYTHONPATH_VALUE}" \
+                PYTHONPATH="${PYTHONPATH_VALUE}" \
                 /usr/bin/time -p conda run -n "${CONDA_ENV}" deepspeed \
                 --master_port "${master_port}" --include localhost:"${LOCAL_RANK}" --no_local_rank --module lm_eval \
                 --model hs-offload-hf --model_args "${model_args}" \

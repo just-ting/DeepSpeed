@@ -9,7 +9,7 @@ import pytest
 import torch
 from torch import nn
 
-from deepspeed.runtime.test.zero_inference.run_model_cpu_q_projection import DecodeResidencyController
+from deepspeed.runtime.test.zero_inference.run_hs_offload_model import DecodeResidencyController
 from deepspeed.runtime.zero.partitioned_param_coordinator import (
     HSCompleteTrace,
     PartitionedParameterCoordinator,
@@ -321,6 +321,7 @@ def _make_partial_coordinator():
         threading.Event
     )
     coordinator._PartitionedParameterCoordinator__leaf_module_lock = threading.Lock()
+    coordinator._PartitionedParameterCoordinator__hs_param_fetch_lock = threading.RLock()
     coordinator._PartitionedParameterCoordinator__leased_param_owner_counts = collections.defaultdict(
         collections.Counter
     )

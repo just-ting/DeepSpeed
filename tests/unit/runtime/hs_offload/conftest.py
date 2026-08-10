@@ -11,6 +11,8 @@ Example:
 
 from __future__ import annotations
 
+from types import SimpleNamespace
+
 import pytest
 import torch
 
@@ -61,6 +63,7 @@ class FakeAttentionModule(torch.nn.Module):
         self.num_key_value_groups = num_heads // num_key_value_heads
         self.head_dim = hidden_dim // num_heads
         self.layer_idx = layer_idx
+        self.config = SimpleNamespace(model_type="llama")
         self.q_proj = torch.nn.Linear(hidden_dim, num_heads * self.head_dim, bias=False).cuda().half()
         self.k_proj = torch.nn.Linear(hidden_dim, num_key_value_heads * self.head_dim, bias=False).cuda().half()
         self.v_proj = torch.nn.Linear(hidden_dim, num_key_value_heads * self.head_dim, bias=False).cuda().half()

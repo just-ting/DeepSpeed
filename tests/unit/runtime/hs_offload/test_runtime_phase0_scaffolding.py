@@ -13,6 +13,7 @@ import torch
 from deepspeed.runtime.hs_offload.runtime import (
     HSDecodeContext,
     HSDecodeRequest,
+    HSDecodeStepState,
     HSOffloadRuntime,
     HSRestoreTicket,
     HSWorkTicket,
@@ -89,7 +90,8 @@ def test_get_step_rope_uses_rotary_buffers_without_module_forward(hs_test_config
     assert sin.dtype == torch.float16
 
 
-def test_begin_decode_step_respects_hidden_prefetch_overlap_toggle(hs_test_config):
+def test_begin_decode_step_respects_hidden_prefetch_overlap_toggle(hs_test_config, monkeypatch):
+    monkeypatch.setenv("HS_PAST_DECOMPRESS_SUBMIT", "layer_restore")
     runtime = HSOffloadRuntime(hs_test_config)
     prefetched_layers = []
     runtime._issue_prefetch = lambda layer_idx: prefetched_layers.append(int(layer_idx))
@@ -112,7 +114,8 @@ def test_profiler_summary_exposes_configured_num_layers(hs_test_config):
     assert summary["num_layers"] == 17.0
 
 
-def test_wait_restore_ticket_respects_hidden_prefetch_overlap_toggle(hs_test_config):
+def test_wait_restore_ticket_respects_hidden_prefetch_overlap_toggle(hs_test_config, monkeypatch):
+    monkeypatch.setenv("HS_PAST_DECOMPRESS_SUBMIT", "layer_restore")
     runtime = HSOffloadRuntime(hs_test_config)
     runtime.staging.sync_compute_stream = lambda slot_idx: None
 
@@ -152,6 +155,16 @@ def test_submit_consume_decode_layer_work_roundtrip(hs_test_config, fake_attn_mo
     runtime.position_ids_history = (
         torch.arange(past_len + 1, device="cuda", dtype=torch.long).unsqueeze(0).repeat(batch_size, 1)
     )
+    position_ids = torch.full((batch_size, 1), past_len, device="cuda", dtype=torch.long)
+    cache_seqlens = torch.full((batch_size,), past_len, device="cuda", dtype=torch.long)
+    runtime._decode_step_state = HSDecodeStepState(
+        bsz=batch_size,
+        q_len=1,
+        past_key_values_length=past_len,
+        cache_seqlens=cache_seqlens,
+        cache_position=position_ids.clone(),
+        position_ids_history=runtime.position_ids_history,
+    )
     runtime.store._seq_lens = torch.full((batch_size,), past_len, dtype=torch.long)
     runtime.store._seq_len = past_len
 
@@ -176,7 +189,6 @@ def test_submit_consume_decode_layer_work_roundtrip(hs_test_config, fake_attn_mo
 
     runtime.wait_restore_ticket = _wait_restore_ticket
 
-    position_ids = torch.full((batch_size, 1), past_len, device="cuda", dtype=torch.long)
     attention_mask = torch.zeros((batch_size, 1, 1, past_len + 1), device="cuda", dtype=torch.float16)
 
     layer_work = runtime.submit_decode_layer_work(
@@ -223,7 +235,6 @@ def test_finish_decode_attention_defers_query_wait_until_after_kv_rebuild(hs_tes
         h_gpu_past=torch.randn(batch_size, past_len, hs_test_config.hidden_dim, device="cuda", dtype=torch.float16),
         past_lens=torch.full((batch_size,), past_len, device="cuda", dtype=torch.long),
         restored_past_len=past_len,
-        selected_backend="rebuild",
     )
 
     wait_log = []

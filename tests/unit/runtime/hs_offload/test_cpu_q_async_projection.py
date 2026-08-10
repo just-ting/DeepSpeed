@@ -5,7 +5,7 @@ from __future__ import annotations
 import pytest
 import torch
 
-from deepspeed.runtime.test.zero_inference.run_model_cpu_q_projection import CPUQProjection
+from deepspeed.runtime.test.zero_inference.run_hs_offload_model import CPUQProjection
 
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="CPU-Q async tests require CUDA.")

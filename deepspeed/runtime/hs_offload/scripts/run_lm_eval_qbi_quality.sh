@@ -46,15 +46,6 @@ QBI_EXACT_LAYERS="${HS_QBI_EXACT_LAYERS:-${HS_QBI_EXACT_LAYER:-}}"
 QBI_REL_L2_THRESHOLD="${HS_QBI_REL_L2_THRESHOLD:-}"
 # test QBI comparison mode: 1=compare QBI vs FP16, 0=run QBI only
 QBI_COMPARE="${HS_QBI_COMPARE:-1}"
-# decode_path=rebuild's own full hidden restore never reads the async-prefetched
-# view, so these default off to match run_qbi_batch_sweep.sh (which only passes
-# --hs-compressed-staging for rebuild) and run_qbclerp_batch_sweep.sh's
-# HS_COMPRESSED_STAGINGS/HS_DECODE_PREFETCH_OVERLAPS/HS_ASYNC_HIDDEN_OFFLOADS
-# defaults. Forcing prefetch-overlap+async-hidden-offload on together with
-# rebuild (the old hardcoded True/True/True here) corrupts past_lens at certain
-# anchor-tail layouts (e.g. qbi stride=3 on a 32-layer model) with a
-# "[HSOffload] attention_mask shape does not match HS decode expectations" crash.
-COMPRESSED_STAGING="${HS_COMPRESSED_STAGING:-True}"
 DECODE_PREFETCH_OVERLAP="${HS_DECODE_PREFETCH_OVERLAP:-False}"
 ASYNC_HIDDEN_OFFLOAD="${HS_ASYNC_HIDDEN_OFFLOAD:-False}"
 BATCH_SIZE="${HS_BATCH_SIZE:-1}"
@@ -85,10 +76,10 @@ optional_model_args() {
 case_model_args() {
     local model_name="$1" case_name="$2"
     local model_path="${MODEL_ROOT}/${model_name}"
-    local common="pretrained=${model_path},hs_offload=True,hs_device=${HS_DEVICE},dtype=float16,ds_batch_size=${DS_BATCH_SIZE},quant_bits=${WEIGHT_QUANT_BITS},quant_group_size=${WEIGHT_GROUP_SIZE},hs_compressed_staging=${COMPRESSED_STAGING},hs_decode_hidden_prefetch_overlap=${DECODE_PREFETCH_OVERLAP},hs_async_hidden_offload=${ASYNC_HIDDEN_OFFLOAD},hs_async_compression=False$(optional_model_args)"
+    local common="pretrained=${model_path},hs_offload=True,hs_device=${HS_DEVICE},dtype=float16,ds_batch_size=${DS_BATCH_SIZE},quant_bits=${WEIGHT_QUANT_BITS},quant_group_size=${WEIGHT_GROUP_SIZE},hs_decode_hidden_prefetch_overlap=${DECODE_PREFETCH_OVERLAP},hs_async_hidden_offload=${ASYNC_HIDDEN_OFFLOAD},hs_async_compression=False$(optional_model_args)"
     case "${case_name}" in
         fp16_rebuild)
-            printf '%s,hs_codec_name=fp16,hs_decode_path=rebuild' "${common}"
+            printf '%s,hs_codec_name=fp16' "${common}"
             ;;
         qbi_adaptive_s*)
             local stride="${case_name#qbi_adaptive_s}"
@@ -99,7 +90,7 @@ case_model_args() {
             local adaptive_args=""
             [[ -n "${QBI_EXACT_LAYERS}" ]] && adaptive_args+=",hs_qbi_exact_layers=${QBI_EXACT_LAYERS}"
             [[ -n "${QBI_REL_L2_THRESHOLD}" ]] && adaptive_args+=",hs_qbi_rel_l2_threshold=${QBI_REL_L2_THRESHOLD}"
-            printf '%s,hs_codec_name=qbi_adaptive,hs_decode_path=rebuild,hs_qbi_stride=%s,hs_qbi_quant_group_size=%s%s' "${common}" "${stride}" "${QBI_QUANT_GROUP_SIZE}" "${adaptive_args}"
+            printf '%s,hs_codec_name=qbi_adaptive,hs_qbi_stride=%s,hs_qbi_quant_group_size=%s%s' "${common}" "${stride}" "${QBI_QUANT_GROUP_SIZE}" "${adaptive_args}"
             ;;
         qbi_s*)
             local stride="${case_name#qbi_s}"
@@ -107,7 +98,7 @@ case_model_args() {
                 echo "Invalid QBI case: ${case_name}; expected qbi_s<positive integer>." >&2
                 return 2
             }
-            printf '%s,hs_codec_name=qbi,hs_decode_path=rebuild,hs_qbi_stride=%s,hs_qbi_quant_group_size=%s' \
+            printf '%s,hs_codec_name=qbi,hs_qbi_stride=%s,hs_qbi_quant_group_size=%s' \
                 "${common}" "${stride}" "${QBI_QUANT_GROUP_SIZE}"
             ;;
         *)
@@ -166,8 +157,6 @@ for model_name in "${MODELS[@]}"; do
             echo "============================================================"
             env HS_PROFILE=1 "HS_PROFILE_OUTPUT=${profile_out}" \
                 "HS_QBI_COMPARE=${QBI_COMPARE}" \
-                HS_COMPRESSED_ONLY_RESTORE=0 HS_ASH_FUSED_ATTN=0 \
-                HS_ANCHOR_DELTA_FUSED_ATTN=0 HS_BLOCK_W4A2_FUSED_ATTN=0 \
                 PYTHONPATH="${PYTHONPATH_VALUE}" \
                 /usr/bin/time -p conda run -n "${CONDA_ENV}" deepspeed \
                 --master_port "${master_port}" --include localhost:"${LOCAL_RANK}" --no_local_rank --module lm_eval \
